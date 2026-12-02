@@ -430,25 +430,39 @@ async fn compositor_doctor_lines(d: &Daemon) -> Vec<String> {
 /// doctor 的 Shell Extension 行（GNOME 会话专用）。安装/启用状态来自
 /// mutter `install` 模块真值，缺失/未启用时给出可执行命令提示。
 fn extension_doctor_line() -> String {
+    use agent_shell_compositor_mutter::install::{self, EnableProbe};
     const LABEL: &str = "Shell 扩展";
-    let installed = agent_shell_compositor_mutter::install::is_installed();
-    let enabled = agent_shell_compositor_mutter::install::is_enabled();
+    let installed = install::is_installed();
+    let enabled = if installed {
+        install::probe_enabled_for_installed()
+    } else {
+        EnableProbe::Disabled
+    };
     match (installed, enabled) {
-        (true, true) => {
+        (true, EnableProbe::Enabled) => {
             format!("✓ {LABEL:<12}: agent-shell-bridge@tsic.top (installed, enabled)")
         }
-        (true, false) => {
+        (true, EnableProbe::Disabled) => {
             format!("⚠ {LABEL:<12}: installed but not enabled — run `agent-shell extension enable`")
         }
+        (true, EnableProbe::Unreachable(reason)) => format!(
+            "⚠ {LABEL:<12}: installed; GNOME Shell extension channel unavailable ({reason}) — \
+             restart the GNOME session, then run `agent-shell extension enable`"
+        ),
         (false, _) => format!("✗ {LABEL:<12}: not installed — run `agent-shell extension install`"),
     }
 }
 
 /// 组装 `extension.*` 的线格式状态（同步，供 handler 与 doctor 复用）。
 fn extension_status_sync() -> ExtensionStatus {
-    use agent_shell_compositor_mutter::install;
+    use agent_shell_compositor_mutter::install::{self, EnableProbe};
     let installed = install::is_installed();
-    let enabled = install::is_enabled();
+    let enabled = if installed {
+        install::probe_enabled_for_installed()
+    } else {
+        EnableProbe::Disabled
+    };
+    let is_enabled = matches!(enabled, EnableProbe::Enabled);
     let note = if !installed {
         if install::shell_version_mismatch() {
             Some(
@@ -458,15 +472,22 @@ fn extension_status_sync() -> ExtensionStatus {
         } else {
             Some("not installed — run `agent-shell extension install`".to_string())
         }
-    } else if !enabled {
-        Some("installed but not enabled — run `agent-shell extension enable`".to_string())
     } else {
-        None
+        match enabled {
+            EnableProbe::Enabled => None,
+            EnableProbe::Disabled => {
+                Some("installed but not enabled — run `agent-shell extension enable`".to_string())
+            }
+            EnableProbe::Unreachable(reason) => Some(format!(
+                "installed but GNOME Shell extension channel unavailable ({reason}); \
+                 restart the GNOME session, then run `agent-shell extension enable`"
+            )),
+        }
     };
     ExtensionStatus {
         id: agent_shell_compositor_mutter::EXTENSION_ID.to_string(),
         installed,
-        enabled,
+        enabled: is_enabled,
         dir: install::installed_dir().map(|d| d.display().to_string()),
         note,
     }
@@ -485,23 +506,51 @@ async fn extension_status() -> RpcResult {
 
 /// extension.install — 落盘 extension.js + metadata.json 并标记 user-enabled。
 ///
-/// 文件落盘成功但启用失败（无 `gnome-extensions`/`dconf` 或 shell 未运行）
-/// 时不硬失败：返回 `installed=true, enabled=false` + `note` 提示手动启用。
+/// 文件落盘成功但启用失败（无 `gnome-extensions`/`dconf`、shell 未运行或
+/// 扩展通道不答）：通道不答按后端不可用回传可执行错误，其余保留
+/// `installed=true, enabled=false` 状态 + 可执行 `note`。整段受
+/// `EXTENSION_DAEMON_BUDGET` 约束，超时不交给 CLI 传输预算。
 async fn extension_install() -> RpcResult {
-    let enable_err = tokio::task::spawn_blocking(|| {
-        let install = agent_shell_compositor_mutter::install::install();
-        match install {
-            Ok(_) => agent_shell_compositor_mutter::install::enable().err(),
-            Err(e) => Some(e),
-        }
-    })
-    .await
-    .map_err(|e| (RpcErrorCode::InternalError, e.to_string()))?;
+    let outcome = tokio::time::timeout(
+        agent_shell_core::fallback::EXTENSION_DAEMON_BUDGET,
+        tokio::task::spawn_blocking(extension_install_sync),
+    )
+    .await;
+    match outcome {
+        Ok(joined) => joined.map_err(|e| (RpcErrorCode::InternalError, e.to_string()))?,
+        Err(_) => Err((
+            RpcErrorCode::BackendUnavailable,
+            format!(
+                "extension install did not complete within {:?}; \
+                 GNOME Shell extension channel unavailable — restart the GNOME session, then retry",
+                agent_shell_core::fallback::EXTENSION_DAEMON_BUDGET
+            ),
+        )),
+    }
+}
+
+/// 安装+启用的同步段（连同状态回读），由 `extension_install` 统一套端到端预算。
+fn extension_install_sync() -> RpcResult {
+    let enable_failure = agent_shell_compositor_mutter::install::install_and_enable().err();
     let mut status = extension_status_sync();
-    if let Some(e) = enable_err {
-        status.note = Some(format!(
-            "{e}; run `agent-shell extension enable` after installing"
-        ));
+    extension_install_failure(&mut status, enable_failure)
+}
+
+/// 启用失败 → `extension.install` 的线格式结果：通道不可用是失败（文件已
+/// 落盘的提示在消息里），其余失败保留结构化状态供 CLI exit 0。
+fn extension_install_failure(
+    status: &mut ExtensionStatus,
+    failure: Option<agent_shell_compositor_mutter::install::EnableFailure>,
+) -> RpcResult {
+    if let Some(failure) = failure {
+        let note = failure.install_note();
+        if matches!(
+            failure,
+            agent_shell_compositor_mutter::install::EnableFailure::ChannelUnavailable(_)
+        ) {
+            return Err((RpcErrorCode::BackendUnavailable, note));
+        }
+        status.note = Some(note);
     }
     Ok(serde_json::to_value(status).expect("ExtensionStatus serializable"))
 }
@@ -511,15 +560,23 @@ async fn extension_install() -> RpcResult {
 /// 未安装时返回状态（`installed:false` + note）而非后端错误——CLI 据此与
 /// `status` 对齐 exit 2（「未就绪」而非 daemon 后端失败）。
 async fn extension_enable() -> RpcResult {
-    let result = tokio::task::spawn_blocking(|| {
+    let failure = tokio::task::spawn_blocking(|| {
         if !agent_shell_compositor_mutter::install::is_installed() {
-            return Ok(()); // 未安装：非错误，交由 status 报告 installed:false。
+            return None; // 未安装：非错误，交由 status 报告 installed:false。
         }
-        agent_shell_compositor_mutter::install::enable()
+        agent_shell_compositor_mutter::install::enable_result().err()
     })
     .await
     .map_err(|e| (RpcErrorCode::InternalError, e.to_string()))?;
-    result.map_err(|e| (RpcErrorCode::BackendError, e))?;
+    if let Some(failure) = failure {
+        let code = match failure {
+            agent_shell_compositor_mutter::install::EnableFailure::ChannelUnavailable(_) => {
+                RpcErrorCode::BackendUnavailable
+            }
+            _ => RpcErrorCode::BackendError,
+        };
+        return Err((code, failure.to_string()));
+    }
     extension_status().await
 }
 
@@ -2449,6 +2506,55 @@ mod tests {
             !s.installed,
             "uninstalled extension must report installed:false"
         );
+    }
+
+    #[test]
+    fn extension_install_channel_failure_is_backend_unavailable() {
+        use agent_shell_compositor_mutter::install::EnableFailure;
+        let mut status = ExtensionStatus {
+            id: String::new(),
+            installed: true,
+            enabled: false,
+            dir: None,
+            note: None,
+        };
+        let (code, message) = extension_install_failure(
+            &mut status,
+            Some(EnableFailure::ChannelUnavailable(
+                "gnome-extensions did not respond within 800ms".into(),
+            )),
+        )
+        .expect_err("an unanswered shell channel must not look like a successful install");
+        assert_eq!(code, RpcErrorCode::BackendUnavailable);
+        assert!(message.contains("channel unavailable"), "{message}");
+        assert!(message.contains("restart the GNOME session"), "{message}");
+        assert!(
+            message.contains("agent-shell extension enable"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn extension_install_other_failure_keeps_structured_status() {
+        use agent_shell_compositor_mutter::install::EnableFailure;
+        let mut status = ExtensionStatus {
+            id: "agent-shell-bridge@tsic.top".into(),
+            installed: true,
+            enabled: false,
+            dir: None,
+            note: None,
+        };
+        let value = extension_install_failure(
+            &mut status,
+            Some(EnableFailure::Other("dconf write failed".into())),
+        )
+        .expect("non-channel failures keep the installed status");
+        let status: ExtensionStatus = serde_json::from_value(value).expect("ExtensionStatus");
+        assert!(status.installed);
+        assert!(!status.enabled);
+        let note = status.note.expect("actionable note");
+        assert!(note.contains("dconf write failed"), "{note}");
+        assert!(note.contains("agent-shell extension enable"), "{note}");
     }
 
     #[tokio::test]

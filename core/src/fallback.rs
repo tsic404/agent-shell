@@ -16,6 +16,20 @@ pub const DEFAULT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// D-Bus 调用超时：3s。
 pub const DBUS_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// GNOME Shell 扩展外部命令的单次预算：`gnome-extensions`/`dconf`/版本探测
+/// 在 shell 或 D-Bus 侧不答时不得阻塞到服务激活默认超时。状态查询最多
+/// 串行两条此预算，安装+启用连同状态回读仍须落在 [`EXTENSION_DAEMON_BUDGET`]
+/// 之内。
+pub const EXTENSION_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// `extension.*` 的 daemon 端到端预算：handler 在此之内必须产出可区分的
+/// 结论（含 shell/扩展通道不可用的提示），不把裁剪交给 CLI 传输层。
+pub const EXTENSION_DAEMON_BUDGET: std::time::Duration = std::time::Duration::from_millis(4000);
+
+/// daemon 结论回传的余量：CLI 预算必须严格大于端到端预算加本余量，
+/// 否则结论还没回传就被传输层截断成裸超时。
+pub const EXTENSION_RETURN_MARGIN: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// D-Bus 调用（窗口查询）：默认超时 5s。
 pub const DBUS_WINDOW_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// D-Bus 调用（窗口查询）：重试次数 2，间隔 500ms ×2。
