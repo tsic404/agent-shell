@@ -136,6 +136,7 @@ fn command_call_timeout(command: &Command) -> std::time::Duration {
             );
             std::time::Duration::from_millis(wait_ms) + SCREENSHOT_RPC_MARGIN
         }
+        Command::Extension(_) => EXTENSION_RPC_TIMEOUT,
         Command::Log(_) => LOG_QUERY_TIMEOUT,
         Command::Service(_)
         | Command::Fs(_)
@@ -151,6 +152,10 @@ fn command_call_timeout(command: &Command) -> std::time::Duration {
 /// 截图命令的 RPC 余量：覆盖静默方法调用的 1s 与进程/RPC 往返；
 /// 默认 `--wait 3` 时整条命令仍是 5s 预算。
 const SCREENSHOT_RPC_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `extension.*` 的单命令预算：daemon 端到端预算（4s）加返回余量（500ms）
+/// 仍在 C-154 的 5s 默认内；不得整体放宽其它命令的默认预算。
+const EXTENSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ───────────────────────── doctor / info ─────────────────────────
 
@@ -1374,7 +1379,7 @@ mod tests {
         pkg_failed_job_line, process_rootd_error, render_capability, render_doctor,
         render_extension_status, render_info, security_audit_params, security_request,
         socket_endpoint, sysctl_rpc_error, sysctl_set_accepted_line, validate_area,
-        wait_for_job_impl, JobStatusSource, LOG_QUERY_TIMEOUT,
+        wait_for_job_impl, JobStatusSource, EXTENSION_RPC_TIMEOUT, LOG_QUERY_TIMEOUT,
     };
     use crate::client::CallError;
     use crate::{CapabilityStatus, OutputFormat, RpcErrorCode};
@@ -2103,6 +2108,37 @@ mod tests {
                 client >= daemon + agent_shell_capture::CAPTURE_RETURN_MARGIN,
                 "wait {wait_s}s: CLI budget {client:?} must keep the daemon's return margin over \
                  {daemon:?}"
+            );
+        }
+    }
+
+    /// extension 的 daemon 结论必须先于 CLI 预算到达。
+    ///
+    /// 状态/启用/安装的 daemon 端到端预算须严格小于同一次调用的 RPC 预算，
+    /// 且差额能容下结论回传余量；否则 shell 不答时传输层会先把可执行提示
+    /// 截断成 `command budget exhausted`。同时确认没有放宽 C-154 的 5s 默认。
+    #[test]
+    fn extension_command_budget_outlives_the_daemon_end_to_end_budget() {
+        use agent_shell_core::fallback::{EXTENSION_DAEMON_BUDGET, EXTENSION_RETURN_MARGIN};
+        assert!(
+            EXTENSION_RPC_TIMEOUT > EXTENSION_DAEMON_BUDGET + EXTENSION_RETURN_MARGIN,
+            "CLI budget {EXTENSION_RPC_TIMEOUT:?} must keep the daemon return margin over \
+             {EXTENSION_DAEMON_BUDGET:?}"
+        );
+        assert_eq!(
+            EXTENSION_RPC_TIMEOUT,
+            crate::client::DEFAULT_COMMAND_TIMEOUT,
+            "extension must not widen the C-154 5s default"
+        );
+        for command in [
+            crate::cli::ExtensionCommand::Status,
+            crate::cli::ExtensionCommand::Install,
+            crate::cli::ExtensionCommand::Enable,
+            crate::cli::ExtensionCommand::Uninstall,
+        ] {
+            assert_eq!(
+                command_call_timeout(&crate::cli::Command::Extension(command)),
+                EXTENSION_RPC_TIMEOUT
             );
         }
     }
