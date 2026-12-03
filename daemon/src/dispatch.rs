@@ -3,7 +3,7 @@
 //! 每个方法对应 rpc crate 的一个 `method::` 常量；doctor 的组件行在此
 //! 异步收集（合成器 doctor_lines + a11y 探测），CLI 只做渲染。
 
-use crate::state::Daemon;
+use crate::state::{Daemon, ASSEMBLY_RECOVERY_HINT, ASSEMBLY_RECOVERY_HINT_EN};
 use agent_shell_core::component::{ComponentHealth, DesktopComponent, SystemComponent};
 use agent_shell_core::error::AgentShellError;
 use agent_shell_core::security::{Operation, PermissionDecision, PermissionLevel, SecurityManager};
@@ -337,6 +337,10 @@ fn params_of(req: &Request) -> Result<&Value, (RpcErrorCode, String)> {
 // ───────────────────────── doctor / info ─────────────────────────
 
 async fn doctor(d: &mut Daemon) -> RpcResult {
+    // 会话组件常晚于 daemon 就绪：报告前先按与命令路径相同的判定刷新空槽，
+    // 健康行不得停留在启动瞬间的失败快照（C-034①）。
+    d.ensure_compositor().await;
+    d.ensure_input().await;
     let mut lines = Vec::new();
     // 1. DE 检测（core 证据化报告）。
     lines.push(format!(
@@ -350,7 +354,12 @@ async fn doctor(d: &mut Daemon) -> RpcResult {
             let comp_lines = compositor_doctor_lines(d).await;
             lines.extend(comp_lines);
         }
-        Err(()) => lines.push(format!("✗ 合成器         : {}", d.compositor_report())),
+        Err(()) => {
+            lines.push(format!("✗ 合成器         : {}", d.compositor_report()));
+            if let Some(reason) = d.compositor_error.as_deref() {
+                lines.push(format!("    装配失败：{reason}；{ASSEMBLY_RECOVERY_HINT}"));
+            }
+        }
     }
     // 3. AT-SPI 存活性（分级探测：session bus → a11y bus → Registry）。
     lines.push(crate::a11y::atspi_line().await);
@@ -358,6 +367,9 @@ async fn doctor(d: &mut Daemon) -> RpcResult {
     lines.push(agent_shell_capture::doctor_line(d.capture.as_ref()).await);
     // 5. input 组件（libei → ydotool → uinput → XTest 降级链，§12）。
     lines.push(input_doctor_line(d).await);
+    if d.input.is_none() && d.input_error.is_some() {
+        lines.push(format!("    恢复：{ASSEMBLY_RECOVERY_HINT}"));
+    }
     // 6. GNOME 47+ 合成器唯一通道是 Shell Extension：缺安装机制即窗口
     //    语义整体缺失。仅 GNOME 会话渲染该行，缺失/未启用时给出可执行提示
     //    （其它 DE 无此扩展，不输出噪声）。
@@ -599,7 +611,10 @@ fn capability_status(lazy: &'static [&'static str], name: &str, enabled: bool) -
     }
 }
 
-async fn info(d: &Daemon) -> RpcResult {
+async fn info(d: &mut Daemon) -> RpcResult {
+    // 能力位表读的是当前装配真值；会话组件晚于 daemon 就绪时不得把启动
+    // 快照当作永久状态（与 doctor 共用同一判定）。
+    d.ensure_compositor().await;
     let detection = agent_shell_core::de_detection::detect_report_for_doctor();
     // 能力位表逐字段来自合成器声明（不得硬编码）。
     // capture 组件独立于 compositor（纯 X11 会话仍可截图），native_capture
@@ -683,6 +698,8 @@ async fn windows_list(d: &mut Daemon, req: &Request) -> RpcResult {
             )
         })?,
     };
+    // 会话组件晚于 daemon 就绪时按需恢复通道（与 doctor 同一判定）。
+    d.ensure_compositor().await;
     let (wins, from_cache) = d.list_windows().await?;
     // 预编译 regex 一次，供逐窗口过滤复用（`windows wait` 200ms 轮询也走此路径）。
     let matcher = filter.map(|f| TitleMatcher::new(mode, f));
@@ -748,6 +765,7 @@ async fn window_info(d: &mut Daemon, req: &Request) -> RpcResult {
         .get("target")
         .and_then(Value::as_str)
         .ok_or((RpcErrorCode::InvalidParams, "params.target required".into()))?;
+    d.ensure_compositor().await;
     let w = d.window_info(native_id).await?;
     Ok(serde_json::to_value(&w).expect("WindowInfo serializable"))
 }
@@ -761,6 +779,7 @@ async fn window_op(d: &mut Daemon, req: &Request) -> RpcResult {
         p.width.unwrap_or(0),
         p.height.unwrap_or(0),
     );
+    d.ensure_compositor().await;
     d.window_op(&p.target, p.op, x, y, w, h).await?;
     Ok(json!({ "ok": true }))
 }
@@ -775,7 +794,8 @@ struct WindowOpParamsDe {
     height: Option<i32>,
 }
 
-async fn workspaces_list(d: &Daemon) -> RpcResult {
+async fn workspaces_list(d: &mut Daemon) -> RpcResult {
+    d.ensure_compositor().await;
     let list = d.list_workspaces().await?;
     let items: Vec<Value> = list.iter().map(workspace_entry_json).collect();
     Ok(json!({ "workspaces": items }))
@@ -795,11 +815,12 @@ fn workspace_entry_json(w: &WorkspaceInfo) -> Value {
     })
 }
 
-async fn workspace_switch(d: &Daemon, req: &Request) -> RpcResult {
+async fn workspace_switch(d: &mut Daemon, req: &Request) -> RpcResult {
     let ws = params_of(req)?
         .get("id")
         .and_then(Value::as_str)
         .ok_or((RpcErrorCode::InvalidParams, "params.id required".into()))?;
+    d.ensure_compositor().await;
     d.activate_workspace(ws).await?;
     Ok(json!({ "ok": true }))
 }
@@ -813,12 +834,16 @@ async fn input_send(d: &mut Daemon, req: &Request) -> RpcResult {
     let p: InputParams = serde_json::from_value(params_of(req)?.clone())
         .map_err(|e| (RpcErrorCode::InvalidParams, format!("bad params: {e}")))?;
     let op = crate::input::prepare(p.kind, &p.payload)?;
+    // 会话组件可能晚于 daemon 就绪：命令路径与 doctor 共用同一可用性判定与
+    // 有界重试（C-034①），首次使用时即可恢复，不必重启 daemon。
+    d.ensure_input().await;
     let input = d.input.as_ref().ok_or_else(|| {
-        let msg = d
-            .input_error
-            .as_deref()
-            .unwrap_or("input unavailable in this session");
-        (RpcErrorCode::BackendUnavailable, msg.to_string())
+        let msg = match d.input_error.as_deref() {
+            // 有根因时原文透出并给出恢复动作，不退化成语义更弱的通用文案。
+            Some(reason) => format!("{reason}; {ASSEMBLY_RECOVERY_HINT_EN}"),
+            None => "input unavailable in this session".to_string(),
+        };
+        (RpcErrorCode::BackendUnavailable, msg)
     })?;
     // C-154：整条命令（含 click --at 的 move+click）必须在默认调用预算内回包。
     // 输入链的通道建立可能等 portal 授权弹窗；超过预算时给出可归因错误，而不是
@@ -991,7 +1016,7 @@ async fn a11y_query(d: &Daemon, req: &Request) -> RpcResult {
 /// 时按 path 匹配，歧义（多 bus 同 path）返回 NotFound 而非静默取第一个。
 /// 参数校验先于后端可用性判定——坏载荷恒返回 InvalidParams，不被 AT-SPI
 /// 是否可达掩盖（CI/headless 环境回归锚定）。
-async fn a11y_action(d: &Daemon, req: &Request) -> RpcResult {
+async fn a11y_action(d: &mut Daemon, req: &Request) -> RpcResult {
     let params = params_of(req)?;
     let path = match params.get("path") {
         None | Some(Value::Null) => {
@@ -1025,6 +1050,8 @@ async fn a11y_action(d: &Daemon, req: &Request) -> RpcResult {
             ))
         }
     };
+    // 坐标降级走输入链：与 input.send 同一可用性判定（C-034①）。
+    d.ensure_input().await;
     // C-154：整条动作（定位遍历 + 主动作/坐标降级的输入链）必须在命令预算内
     // 回包。AT-SPI 单次调用与输入链各自有固定超时，但没有整体上限时仍可能被
     // 逐次放大到 CLI 的 5s 之外。
@@ -1416,6 +1443,8 @@ fn require_systemd(
 /// 均有真实归一化事件。
 async fn events_subscribe(d: &mut Daemon, req: &Request) -> RpcResult {
     let filter = parse_event_filter(req)?;
+    // 会话组件晚于 daemon 就绪时先恢复合成器，否则管线会装配到空槽上。
+    d.ensure_compositor().await;
     // 先惰性装配管线：失败（KWin 脚本启动失败等）返回 BackendUnavailable，
     // 不创建悬空订阅、不假报成功——否则客户端拿到 subscriber_id 却永远
     // 收不到事件、replay 恒空（验收标准 2 静默失败）。
@@ -1449,6 +1478,7 @@ async fn events_unsubscribe(d: &mut Daemon, req: &Request) -> RpcResult {
 
 async fn events_replay(d: &mut Daemon, req: &Request) -> RpcResult {
     let filter = parse_event_filter(req)?;
+    d.ensure_compositor().await;
     let events = d
         .replay_events(&filter)
         .await
@@ -2767,11 +2797,12 @@ mod tests {
     #[tokio::test]
     async fn input_send_surfaces_assembly_error_reason() {
         // 装配失败（如 portal 缺 ConnectToEIS）时 input=None，input_send 必须
-        // 透出 state 保存的首选后端探测根因，而非笼统 "input unavailable"。
+        // 透出 state 保存的首选后端探测根因，并给出可执行恢复动作，而非笼统
+        // "input unavailable"。
         let mut d = test_daemon().await;
-        d.input = None;
-        d.input_error =
-            Some("portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing".into());
+        const REASON: &str =
+            "portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing";
+        d.install_acceptance_input_unavailable(Some(REASON));
         let resp = dispatch(
             &mut d,
             &req(
@@ -2782,9 +2813,11 @@ mod tests {
         .await;
         let err = resp.error.expect("error");
         assert_eq!(err.code, RpcErrorCode::BackendUnavailable as i32);
+        assert!(err.message.starts_with(REASON), "{}", err.message);
         assert!(
-            err.message.contains("ConnectToEIS missing"),
-            "{}",
+            err.message
+                .contains("systemctl --user restart agent-shell-daemon"),
+            "recovery action missing: {}",
             err.message
         );
     }
@@ -2792,14 +2825,29 @@ mod tests {
     #[tokio::test]
     async fn doctor_input_line_surfaces_assembly_error_reason() {
         // input=None 时 doctor 输入后端行透出 state 保存的探测根因
-        // （含 ConnectToEIS missing），而非笼统「不可用」。
+        // （含 ConnectToEIS missing），而非笼统「不可用」；并给出恢复动作。
         let mut d = test_daemon().await;
-        d.input = None;
-        d.input_error =
-            Some("portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing".into());
-        let line = input_doctor_line(&d).await;
+        d.install_acceptance_input_unavailable(Some(
+            "portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing",
+        ));
+        let resp = dispatch(&mut d, &req(method::DOCTOR, None)).await;
+        let r: DoctorResult =
+            serde_json::from_value(resp.result.expect("doctor ok")).expect("DoctorResult");
+        let line = r
+            .lines
+            .iter()
+            .find(|line| !line.starts_with(' ') && line.contains("输入后端"))
+            .expect("input row");
         assert!(line.starts_with("✗ 输入后端"), "got: {line}");
         assert!(line.contains("ConnectToEIS missing"), "got: {line}");
+        assert!(
+            r.lines.iter().any(|line| {
+                line.starts_with("    恢复：")
+                    && line.contains("systemctl --user restart agent-shell-daemon")
+            }),
+            "doctor must carry the recovery action: {:?}",
+            r.lines
+        );
     }
 
     #[tokio::test]
@@ -2807,10 +2855,66 @@ mod tests {
         // 无探测根因（纯 TTY：libei 前置探测被跳过，detect_with_reason 返回
         // None）回退友好文案，而非透出裸英文内部消息。该状态生产可达。
         let mut d = test_daemon().await;
-        d.input = None;
-        d.input_error = None;
+        d.install_acceptance_input_unavailable(None);
         let line = input_doctor_line(&d).await;
         assert!(line.contains("不可用（TTY 或无注入后端）"), "got: {line}");
+        assert!(!line.contains("恢复："), "TTY 缺能力不附恢复动作: {line}");
+    }
+
+    #[tokio::test]
+    async fn doctor_compositor_line_surfaces_assembly_error_reason() {
+        // 合成器装配失败时顶层行保持统一的值形状，根因与恢复动作放在
+        // 紧随其后的明细行（C-034②：空槽必须可归因）。
+        let mut d = test_daemon().await;
+        d.install_acceptance_compositor_unavailable(Some("org.gnome.Shell.Eval unavailable"));
+        let resp = dispatch(&mut d, &req(method::DOCTOR, None)).await;
+        let r: DoctorResult =
+            serde_json::from_value(resp.result.expect("doctor ok")).expect("DoctorResult");
+        let row = r
+            .lines
+            .iter()
+            .find(|line| !line.starts_with(' ') && line.contains("合成器"))
+            .expect("compositor row");
+        assert!(row.starts_with("✗ 合成器"), "got: {row}");
+        assert!(
+            !row.contains("org.gnome.Shell.Eval"),
+            "root cause belongs to the detail line: {row}"
+        );
+        let detail = r
+            .lines
+            .iter()
+            .find(|line| line.starts_with("    装配失败"))
+            .expect("assembly failure detail line");
+        assert!(
+            detail.contains("org.gnome.Shell.Eval unavailable"),
+            "got: {detail}"
+        );
+        assert!(
+            detail.contains("systemctl --user restart agent-shell-daemon"),
+            "recovery action missing: {detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_list_surfaces_compositor_assembly_reason() {
+        // 有根因的合成器空槽不得退化成通用文案（1002 语义不变，仅补根因与
+        // 恢复动作）。
+        let mut d = test_daemon().await;
+        d.install_acceptance_compositor_unavailable(Some("org.gnome.Shell.Eval unavailable"));
+        let resp = dispatch(&mut d, &req(method::WINDOWS_LIST, None)).await;
+        let err = resp.error.expect("error");
+        assert_eq!(err.code, RpcErrorCode::BackendUnavailable as i32);
+        assert!(
+            err.message.contains("org.gnome.Shell.Eval unavailable"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("systemctl --user restart agent-shell-daemon"),
+            "{}",
+            err.message
+        );
     }
 
     #[tokio::test]

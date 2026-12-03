@@ -160,9 +160,27 @@ impl Fixture {
     }
 
     /// 让输入组件缺席并给出装配根因（doctor/input.send 的错误透出面）。
+    ///
+    /// 同时结束按需重试：判定面是固定状态，不随后续命令重新探测本机环境
+    /// （重试恢复另有专门用例，见 `stage_input_recovery`）。
+    #[cfg(debug_assertions)]
     pub fn set_input_unavailable(&mut self, reason: Option<&str>) {
-        self.daemon.input = None;
-        self.daemon.input_error = reason.map(str::to_string);
+        self.daemon.install_acceptance_input_unavailable(reason);
+    }
+
+    /// 模拟「daemon 先于会话组件就绪」：输入槽启动时装配失败并留下根因，
+    /// 下一次使用时装配成功——同一次 daemon 生命周期内恢复，不重启。
+    #[cfg(debug_assertions)]
+    pub async fn stage_input_recovery(
+        &mut self,
+        de_type: DesktopEnvironment,
+        candidates: Vec<Box<dyn agent_shell_input::InputService>>,
+        boot_reason: &str,
+    ) {
+        let handle = agent_shell_input::InputComponentHandle::from_candidates(de_type, candidates)
+            .await
+            .expect("fixture chain must have at least one available candidate");
+        self.daemon.stage_input_recovery(handle, boot_reason);
     }
 
     /// 注入验收夹具合成器；后续窗口、工作区与 doctor 语义走真实 dispatch。
@@ -172,6 +190,23 @@ impl Fixture {
             std::sync::Arc::new(compositor.clone()),
             de_type,
             event::EventSource::KWinWayland,
+        );
+    }
+
+    /// 模拟「daemon 先于会话组件就绪」：合成器槽启动时装配失败并留下根因，
+    /// 下一次使用时装配成功——同一次 daemon 生命周期内恢复，不重启。
+    #[cfg(debug_assertions)]
+    pub fn stage_compositor_recovery(
+        &mut self,
+        compositor: &FakeCompositor,
+        de_type: DesktopEnvironment,
+        boot_reason: &str,
+    ) {
+        self.daemon.stage_compositor_recovery(
+            std::sync::Arc::new(compositor.clone()),
+            de_type,
+            event::EventSource::KWinWayland,
+            boot_reason,
         );
     }
 

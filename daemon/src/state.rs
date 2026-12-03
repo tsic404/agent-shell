@@ -267,6 +267,67 @@ pub const INPUT_COMMAND_BUDGET: Duration = Duration::from_millis(4000);
 /// `a11y.action` 命令预算：定位/遍历与动作（含坐标降级的输入链）整体封顶。
 pub const A11Y_ACTION_BUDGET: Duration = Duration::from_millis(4000);
 
+/// 空槽的按需重试次数上限。
+///
+/// 会话组件（Shell 扩展、portal、`/dev/uinput` 权限）常晚于 daemon 就绪，
+/// 一次装配失败不应让能力直到重启都不可用；但永久不可用时也不能让每条命令
+/// 都重新探测。启动装配不计入该预算，之后的每次使用最多补试一次，总数有界。
+const ASSEMBLY_LAZY_RETRIES: u8 = 5;
+
+/// 两次按需重试之间的最小间隔：连续命令不重复探测同一空槽。
+const ASSEMBLY_RETRY_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// 空槽的恢复动作（doctor 行）。
+pub(crate) const ASSEMBLY_RECOVERY_HINT: &str =
+    "待会话组件（Shell 扩展/portal/uinput）就绪后重试；\
+仍不可用则重启守护进程（systemctl --user restart agent-shell-daemon）";
+
+/// 空槽的恢复动作（命令错误面统一英文，与现有错误文案同语种）。
+pub(crate) const ASSEMBLY_RECOVERY_HINT_EN: &str =
+    "the session component (shell extension/portal/uinput) \
+may not be ready yet; retry after it becomes available, or restart the daemon with \
+`systemctl --user restart agent-shell-daemon`";
+
+/// 会话组件空槽的有界按需重试状态。
+///
+/// `is_retryable == false` 表示结构性空槽（TTY、无对应后端）或已装配成功，
+/// 后续使用不再探测；装配失败保留预算，等待会话组件就绪后的下一次使用。
+#[derive(Debug)]
+pub(crate) struct AssemblyRetry {
+    is_retryable: bool,
+    remaining: u8,
+    last_attempt: Option<Instant>,
+}
+
+impl AssemblyRetry {
+    fn new(remaining: u8) -> Self {
+        Self {
+            is_retryable: true,
+            remaining,
+            last_attempt: None,
+        }
+    }
+
+    /// 取一次重试额度：结构性空槽、预算耗尽或处于冷却窗口时返回 false。
+    fn take(&mut self, cooldown: Duration) -> bool {
+        if !self.is_retryable || self.remaining == 0 {
+            return false;
+        }
+        if self.last_attempt.is_some_and(|at| at.elapsed() < cooldown) {
+            return false;
+        }
+        self.remaining -= 1;
+        self.last_attempt = Some(Instant::now());
+        true
+    }
+
+    /// 槽已就绪或结构性不提供：后续使用不再探测。
+    fn stop(&mut self) {
+        self.is_retryable = false;
+        self.remaining = 0;
+    }
+}
+
 /// daemon 会话状态。
 pub struct Daemon {
     compositor: Option<std::sync::Arc<CompositorBackend>>,
@@ -282,6 +343,21 @@ pub struct Daemon {
     /// None = 装配成功，或无具体根因的纯 TTY/空链。`input_send` 在
     /// `input == None` 时透出；doctor 对 None 回退友好文案。
     pub input_error: Option<String>,
+    /// 合成器装配失败的最新根因（结构性空槽或就绪时为 None）。doctor 行透出。
+    pub(crate) compositor_error: Option<String>,
+    /// 合成器/输入空槽的按需重试状态（有界；见 [`AssemblyRetry`]）。
+    pub(crate) compositor_retry: AssemblyRetry,
+    pub(crate) input_retry: AssemblyRetry,
+    /// 验收夹具：下一次装配尝试时交付的输入/合成器（模拟会话组件晚于
+    /// daemon 就绪）。只在 debug 构建存在。
+    #[cfg(debug_assertions)]
+    pub(crate) pending_acceptance_compositor: Option<(
+        std::sync::Arc<dyn CompositorComponent>,
+        agent_shell_core::types::DesktopEnvironment,
+        event::EventSource,
+    )>,
+    #[cfg(debug_assertions)]
+    pub(crate) pending_acceptance_input: Option<agent_shell_input::InputComponentHandle>,
     /// Portal 会话管理器（§22.6 D5）。
     pub portal_sessions: std::sync::Arc<crate::portal_sessions::PortalSessionManager>,
     /// IME 会话（§22.8 D7）。
@@ -342,68 +418,6 @@ impl Daemon {
         idle_timeout: Duration,
         state_dir: std::path::PathBuf,
     ) -> Self {
-        let compositor = match session_kind().as_str() {
-            "kde" => if is_wayland_session() {
-                KWinCompositor::new_wayland().await
-            } else {
-                KWinCompositor::new_x11().await
-            }
-            .map(Box::new)
-            .map(CompositorBackend::Kwin)
-            .map_err(|e| tracing::warn!("compositor assemble failed: {e}"))
-            .ok(),
-            "dde" => DdeCompositor::connect()
-                .await
-                .map(CompositorBackend::Dde)
-                .map_err(|e| tracing::warn!("dde compositor assemble failed: {e}"))
-                .ok(),
-            "gnome" => if is_wayland_session() {
-                MutterCompositor::new_wayland().await
-            } else {
-                MutterCompositor::new_x11().await
-            }
-            .map(Box::new)
-            .map(CompositorBackend::Mutter)
-            .map_err(|e| tracing::warn!("mutter compositor assemble failed: {e}"))
-            .ok(),
-            other => {
-                tracing::warn!(
-                    "no compositor component for {other:?} (implemented: KDE, DDE, GNOME)"
-                );
-                None
-            }
-        }
-        .map(std::sync::Arc::new);
-        // 输入降级链（DE 原生通道 → libei → ydotool → uinput → XTest/xdotool）：
-        // 与 compositor 独立装配。原生候选取自 KWin 的 org_kde_kwin_fake_input
-        // 句柄——协议直达 KWin 输入栈，是 KDE Wayland 唯一保证生效的注入路径
-        // （无 portal 弹窗、无需 /dev/uinput 权限、不受 XWayland XTEST 被忽略影响）。
-        // detect_with_reason_and_native 返回 (装配结果, 首选后端探测根因)：有具体
-        // 根因（如 portal 缺 ConnectToEIS）时保存供 doctor/input_send 透出；纯
-        // TTY/空链（无根因）存 None，doctor 回退友好文案而非裸英文内部消息。
-        let de_type = agent_shell_core::de_detection::detect_desktop_environment();
-        let native_input = compositor
-            .as_deref()
-            .and_then(CompositorBackend::kwin_native_input);
-        // 传「几何来源」而非一次性快照：输入链在每次移动注入前重取，避免显示布局
-        // 变化后按过期包围盒换算 `--at`（rc=0 且位置错）。
-        let desktop_geometry = compositor
-            .as_ref()
-            .and_then(CompositorBackend::desktop_geometry_source);
-        let (input, input_error) = match agent_shell_input::detect_with_reason_and_native(
-            de_type,
-            native_input,
-            desktop_geometry,
-        )
-        .await
-        {
-            (Ok(handle), _) => (Some(handle), None),
-            (Err(e), reason) => {
-                tracing::warn!("input assemble failed: {e}");
-                (None, reason)
-            }
-        };
-
         // PortalSessionManager 先建——注入 CaptureDispatcher 作 TokenStore，
         // 使 ScreenCast 能 restore_token 静默恢复（§22.7 D5）。
         let portal_sessions =
@@ -438,11 +452,18 @@ impl Daemon {
                     agent_shell_core::security::AgentShellConfig::default(),
                 )
             });
-        Self {
-            compositor,
+        let mut daemon = Self {
+            compositor: None,
+            compositor_error: None,
+            compositor_retry: AssemblyRetry::new(ASSEMBLY_LAZY_RETRIES),
+            input: None,
+            input_error: None,
+            input_retry: AssemblyRetry::new(ASSEMBLY_LAZY_RETRIES),
+            #[cfg(debug_assertions)]
+            pending_acceptance_compositor: None,
+            #[cfg(debug_assertions)]
+            pending_acceptance_input: None,
             capture: CaptureDispatcher::with_token_store(Some(token_store)).await,
-            input,
-            input_error,
             cache: Vec::new(),
             cached_at: None,
             idle_timeout,
@@ -476,18 +497,173 @@ impl Daemon {
             input_budget: INPUT_COMMAND_BUDGET,
             a11y_action_budget: A11Y_ACTION_BUDGET,
             event_pipeline_started: false,
-        }
+        };
+        // 启动装配一次；失败后由使用路径在预算内按需补试（会话组件可能
+        // 晚于 daemon 就绪）。
+        daemon.refresh_compositor().await;
+        daemon.refresh_input().await;
+        daemon
     }
 
     fn require_compositor(
         &self,
     ) -> Result<&dyn CompositorComponent, (agent_shell_rpc::RpcErrorCode, String)> {
         self.compositor.as_ref().map(|c| c.as_dyn()).ok_or_else(|| {
-            (
-                agent_shell_rpc::RpcErrorCode::BackendUnavailable,
-                "compositor channel unavailable in this session".into(),
-            )
+            let msg = match self.compositor_error.as_deref() {
+                Some(reason) => format!(
+                    "compositor channel unavailable in this session ({reason}); \
+                     {ASSEMBLY_RECOVERY_HINT_EN}"
+                ),
+                None => "compositor channel unavailable in this session".into(),
+            };
+            (agent_shell_rpc::RpcErrorCode::BackendUnavailable, msg)
         })
+    }
+
+    /// 合成器通道的可用性判定与按需装配（C-034①：命令路径与 doctor 共用）。
+    ///
+    /// 空槽只在本预算内补试一次：会话组件可能晚于 daemon 就绪，单次启动失败
+    /// 不应把能力永久钉死；结构性空槽与冷却窗口内不重复探测。
+    pub async fn ensure_compositor(&mut self) {
+        if self.compositor.is_some() || !self.compositor_retry.take(ASSEMBLY_RETRY_COOLDOWN) {
+            return;
+        }
+        self.refresh_compositor().await;
+    }
+
+    /// 输入通道的可用性判定与按需装配（C-034①：命令路径与 doctor 共用）。
+    pub async fn ensure_input(&mut self) {
+        if self.input.is_some() || !self.input_retry.take(ASSEMBLY_RETRY_COOLDOWN) {
+            return;
+        }
+        self.refresh_input().await;
+    }
+
+    /// 单次合成器装配：成功装槽，结构性缺席或失败保留可归因状态。
+    async fn refresh_compositor(&mut self) {
+        #[cfg(debug_assertions)]
+        if let Some((component, de_type, event_source)) = self.pending_acceptance_compositor.take()
+        {
+            self.install_compositor_backend(CompositorBackend::Acceptance(AcceptanceCompositor {
+                component,
+                de_type,
+                event_source,
+                doctor_lines: std::sync::Mutex::new(Vec::new()),
+                raw_source: std::sync::Mutex::new(None),
+                raw_source_taken: std::sync::atomic::AtomicUsize::new(0),
+            }));
+            return;
+        }
+        let assembled = match session_kind().as_str() {
+            "kde" => if is_wayland_session() {
+                KWinCompositor::new_wayland().await
+            } else {
+                KWinCompositor::new_x11().await
+            }
+            .map(Box::new)
+            .map(CompositorBackend::Kwin)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+            "dde" => DdeCompositor::connect()
+                .await
+                .map(CompositorBackend::Dde)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            "gnome" => if is_wayland_session() {
+                MutterCompositor::new_wayland().await
+            } else {
+                MutterCompositor::new_x11().await
+            }
+            .map(Box::new)
+            .map(CompositorBackend::Mutter)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+            other => {
+                tracing::warn!(
+                    "no compositor component for {other:?} (implemented: KDE, DDE, GNOME)"
+                );
+                Ok(None)
+            }
+        };
+        match assembled {
+            Ok(Some(backend)) => self.install_compositor_backend(backend),
+            Ok(None) => {
+                self.compositor = None;
+                self.compositor_error = None;
+                self.compositor_retry.stop();
+            }
+            Err(reason) => {
+                tracing::warn!("compositor assemble failed: {reason}");
+                self.compositor = None;
+                self.compositor_error = Some(reason);
+            }
+        }
+    }
+
+    /// 单次输入装配：成功装槽；TTY/未知会话的缺输入是结构性的（C-033），
+    /// 其余失败保留真实根因供 doctor 与 `input_send` 透出。
+    async fn refresh_input(&mut self) {
+        #[cfg(debug_assertions)]
+        if let Some(handle) = self.pending_acceptance_input.take() {
+            self.input = Some(handle);
+            self.input_error = None;
+            self.input_retry.stop();
+            return;
+        }
+        // 输入降级链（DE 原生通道 → libei → ydotool → uinput → XTest/xdotool）：
+        // 与 compositor 独立装配。原生候选取自 KWin 的 org_kde_kwin_fake_input
+        // 句柄——协议直达 KWin 输入栈，是 KDE Wayland 唯一保证生效的注入路径
+        // （无 portal 弹窗、无需 /dev/uinput 权限、不受 XWayland XTEST 被忽略影响）。
+        let de_type = agent_shell_core::de_detection::detect_desktop_environment();
+        let native_input = self
+            .compositor
+            .as_deref()
+            .and_then(CompositorBackend::kwin_native_input);
+        // 传「几何来源」而非一次性快照：输入链在每次移动注入前重取，避免显示布局
+        // 变化后按过期包围盒换算 `--at`（rc=0 且位置错）。
+        let desktop_geometry = self
+            .compositor
+            .as_ref()
+            .and_then(CompositorBackend::desktop_geometry_source);
+        let (assembled, reason) = agent_shell_input::detect_with_reason_and_native(
+            de_type,
+            native_input,
+            desktop_geometry,
+        )
+        .await;
+        match assembled {
+            Ok(handle) => {
+                self.input = Some(handle);
+                self.input_error = None;
+                self.input_retry.stop();
+            }
+            Err(e) => {
+                tracing::warn!("input assemble failed: {e}");
+                self.input = None;
+                if matches!(
+                    de_type,
+                    agent_shell_core::types::DesktopEnvironment::Tty
+                        | agent_shell_core::types::DesktopEnvironment::Unknown
+                ) {
+                    // 结构性缺能力：重试只会重复同一个结论（C-033）。
+                    self.input_error = None;
+                    self.input_retry.stop();
+                } else {
+                    // 有首选后端探测根因时优先透出；否则保留链装配错误原文，
+                    // 不把可归因的空槽退化成通用文案。
+                    self.input_error = Some(reason.unwrap_or_else(|| e.to_string()));
+                }
+            }
+        }
+    }
+
+    /// 装入合成器后端并清掉窗口缓存（恢复后不得复用旧会话的窗口快照）。
+    fn install_compositor_backend(&mut self, backend: CompositorBackend) {
+        self.compositor = Some(std::sync::Arc::new(backend));
+        self.compositor_error = None;
+        self.compositor_retry.stop();
+        self.cache.clear();
+        self.cached_at = None;
     }
 
     /// 事件回放（`events replay`）：先刷新窗口缓存，再按过滤器快照 ring。
@@ -830,6 +1006,8 @@ impl Daemon {
     #[cfg(test)]
     pub(crate) fn with_compositor_none(mut self) -> Self {
         self.compositor = None;
+        self.compositor_error = None;
+        self.compositor_retry.stop();
         self
     }
 
@@ -845,18 +1023,62 @@ impl Daemon {
         de_type: agent_shell_core::types::DesktopEnvironment,
         event_source: event::EventSource,
     ) {
-        self.compositor = Some(std::sync::Arc::new(CompositorBackend::Acceptance(
-            AcceptanceCompositor {
-                component,
-                de_type,
-                event_source,
-                doctor_lines: std::sync::Mutex::new(Vec::new()),
-                raw_source: std::sync::Mutex::new(None),
-                raw_source_taken: std::sync::atomic::AtomicUsize::new(0),
-            },
-        )));
+        self.install_compositor_backend(CompositorBackend::Acceptance(AcceptanceCompositor {
+            component,
+            de_type,
+            event_source,
+            doctor_lines: std::sync::Mutex::new(Vec::new()),
+            raw_source: std::sync::Mutex::new(None),
+            raw_source_taken: std::sync::atomic::AtomicUsize::new(0),
+        }));
+    }
+
+    /// 验收夹具：模拟「daemon 先于会话组件就绪」——输入槽启动时装配失败并
+    /// 留下根因，下一次使用时装配成功（无需重启 daemon）。
+    #[cfg(debug_assertions)]
+    pub fn stage_input_recovery(
+        &mut self,
+        handle: agent_shell_input::InputComponentHandle,
+        boot_reason: &str,
+    ) {
+        self.input = None;
+        self.input_error = Some(boot_reason.to_string());
+        self.input_retry = AssemblyRetry::new(ASSEMBLY_LAZY_RETRIES);
+        self.pending_acceptance_input = Some(handle);
+    }
+
+    /// 验收夹具：同 [`Self::stage_input_recovery`]，用于合成器槽。
+    #[cfg(debug_assertions)]
+    pub fn stage_compositor_recovery(
+        &mut self,
+        component: std::sync::Arc<dyn CompositorComponent>,
+        de_type: agent_shell_core::types::DesktopEnvironment,
+        event_source: event::EventSource,
+        boot_reason: &str,
+    ) {
+        self.compositor = None;
+        self.compositor_error = Some(boot_reason.to_string());
+        self.compositor_retry = AssemblyRetry::new(ASSEMBLY_LAZY_RETRIES);
+        self.pending_acceptance_compositor = Some((component, de_type, event_source));
         self.cache.clear();
         self.cached_at = None;
+    }
+
+    /// 验收夹具：把输入槽固定为装配失败并结束按需重试（判定面是固定状态，
+    /// 不依赖本机能否探测到真实输入后端）。
+    #[cfg(debug_assertions)]
+    pub fn install_acceptance_input_unavailable(&mut self, reason: Option<&str>) {
+        self.input = None;
+        self.input_error = reason.map(str::to_string);
+        self.input_retry.stop();
+    }
+
+    /// 验收夹具：把合成器槽固定为装配失败并结束按需重试。
+    #[cfg(debug_assertions)]
+    pub fn install_acceptance_compositor_unavailable(&mut self, reason: Option<&str>) {
+        self.compositor = None;
+        self.compositor_error = reason.map(str::to_string);
+        self.compositor_retry.stop();
     }
 
     /// 验收夹具：事件管线是否已由首次订阅装配。
@@ -1130,12 +1352,19 @@ mod tests {
     fn bare_daemon(sandbox: &Sandbox) -> Daemon {
         Daemon {
             compositor: None,
+            compositor_error: None,
+            compositor_retry: AssemblyRetry::new(0),
             cache: Vec::new(),
             cached_at: None,
             idle_timeout: Duration::from_secs(1),
             capture: None,
             input: None,
             input_error: None,
+            input_retry: AssemblyRetry::new(0),
+            #[cfg(debug_assertions)]
+            pending_acceptance_compositor: None,
+            #[cfg(debug_assertions)]
+            pending_acceptance_input: None,
             portal_sessions: sandbox.portal_sessions(),
             ime_session: crate::ime_session::ImeSession::new(),
             security: sandbox.security(),
@@ -1166,6 +1395,24 @@ mod tests {
         let sandbox = Sandbox::new();
         let d = bare_daemon(&sandbox);
         assert_eq!(d.compositor_report(), "unavailable in this session");
+    }
+
+    #[test]
+    fn assembly_retry_budget_and_cooldown_are_bounded() {
+        // 首次使用可取一次额度；冷却窗口内不重复探测；预算耗尽后不再探测。
+        let mut retry = AssemblyRetry::new(2);
+        assert!(retry.take(Duration::ZERO));
+        assert!(!retry.take(Duration::from_secs(60)));
+        assert!(retry.take(Duration::ZERO));
+        assert!(!retry.take(Duration::ZERO));
+    }
+
+    #[test]
+    fn assembly_retry_stop_is_terminal() {
+        // 结构性空槽或已就绪：预算再大也不再探测（C-033 / 恢复后不重装）。
+        let mut retry = AssemblyRetry::new(5);
+        retry.stop();
+        assert!(!retry.take(Duration::ZERO));
     }
 
     #[test]
