@@ -38,7 +38,9 @@ portal-screencast 依赖 libspa-sys 0.10.1 的 `_libspa_rs` shim 符号与 relea
 ## 常驻服务
 
 安装包附带 user 单元 `agent-shell-daemon.service`（`graphical-session.target`），
-以显式套接字形态拉起常驻 daemon：
+Arch 与 Debian 包在安装/升级时以 `systemctl --global enable` 启用该单元——装完
+即随桌面会话启动，无需手工 `systemctl --user enable`。单元以显式套接字形态拉起
+常驻 daemon：
 
 - 端点：`$XDG_RUNTIME_DIR/agent-shell.sock`——客户端用 `--socket` 或
   `AGENT_SHELL_SOCKET` 指向它接入常驻实例
