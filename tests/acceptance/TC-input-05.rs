@@ -4,7 +4,7 @@
 //! - 判据：候选链符合门控；XWayland 会话不出现 XTest；全链不可用时报错
 //! - 执行：`cargo test -p agent-shell-acceptance --test TC-input-05`
 //!
-//! 门控谓词（xdotool 的 `DISPLAY`+PATH 判定、XTest 仅 X11Generic 候选）用
+//! 门控谓词（xdotool 的 `DISPLAY`+PATH 判定、XTest 仅原生 X11 候选）用
 //! `InputDispatcher::new_with_native` 的真实装配路径驱动：夹具环境可按门控
 //! 需要构造（PATH 里的 xdotool stub、DISPLAY/WAYLAND_DISPLAY 组合），libei 与
 //! uinput 的宿主探测不可离线复现，链形断言只取「候选名是否出现」这一层。

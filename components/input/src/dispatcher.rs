@@ -322,6 +322,42 @@ fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
 }
 
+/// 原生 X11 会话（C-054 的「原生 X11」侧）：DE 兜底判定为 `X11Generic`，或
+/// 显示端点只有 X11（`DISPLAY` 存在且无 Wayland 端点）。
+///
+/// 不能只看 `WAYLAND_DISPLAY` 反推 Wayland：经门户/EIS 注入的会话（含由
+/// systemd 拉起、环境里没有 `WAYLAND_DISPLAY` 的 Wayland 服务形态）仍属
+/// Wayland 系，libei/uinput 候选必须保留；也不能只看 DE 名——DDE/XFCE 等
+/// 的 X11 会话 de_type 是各自 DE，会被误判成 Wayland 系。
+fn is_native_x11_session(de_type: DesktopEnvironment) -> bool {
+    is_native_x11_session_for(
+        de_type,
+        std::env::var_os("DISPLAY").is_some(),
+        is_wayland_session(),
+    )
+}
+
+/// [`is_native_x11_session`] 的纯逻辑（脱离环境变量，供测试覆盖判定矩阵）。
+fn is_native_x11_session_for(
+    de_type: DesktopEnvironment,
+    has_display: bool,
+    is_wayland: bool,
+) -> bool {
+    !is_wayland && (de_type == DesktopEnvironment::X11Generic || has_display)
+}
+
+/// XTest 是否应入链：原生 X11 会话（`DISPLAY` 存在且非 Wayland）即压入，
+/// **不按 DE 名限定**——DDE/XFCE/MATE 等 DE 的 X11 会话同样是 XTest 主通道，
+/// 只有 Wayland 会话（含 KWin Wayland 的 XWayland）按 [`x11_injection_usable_for`]
+/// 排除。`DISPLAY` 缺失（TTY）或 Wayland 会话不压入。
+fn xtest_candidate(
+    de_type: DesktopEnvironment,
+    display: Option<&std::ffi::OsStr>,
+    is_wayland: bool,
+) -> bool {
+    display.is_some() && !is_wayland && x11_injection_usable_for(de_type, is_wayland)
+}
+
 /// 通道建立失败是否值得重试（瞬时故障 vs 需人工干预）。
 ///
 /// 可重试：DBus/EIS/进程命令的瞬时故障（会话尚未 STARTED、socket 竞争、命令超时）
@@ -374,8 +410,10 @@ impl InputDispatcher {
         }
 
         // 1. libei/EIS（Wayland 首选）：portal RemoteDesktop → EI 协议。
-        //    探测失败（无 portal / 缺 ConnectToEIS / 非 Wayland）不阻塞后续候选。
-        if de_type != DesktopEnvironment::X11Generic && !de_type.is_tty() {
+        //    仅非原生 X11 会话（C-054「libei 仅 Wayland 系」）。不能以 DE 名
+        //    代称，也不能只看 `WAYLAND_DISPLAY`：DDE 25 X11 的 de_type 是 DDE，
+        //    而无显示端点的门户会话仍属 Wayland 系。探测失败不阻塞后续候选。
+        if !is_native_x11_session(de_type) && !de_type.is_tty() {
             match super::libei::LibeiInput::new().await {
                 Ok(libei) => backends.push(Box::new(libei)),
                 Err(e) => {
@@ -393,15 +431,15 @@ impl InputDispatcher {
         }
 
         // 3. uinput 直写（Wayland 无 ydotool 时的跨 DE 保底）：直接写
-        //    /dev/uinput，不依赖 ydotool 二进制/ydotoold。仅 Wayland 会话压入
-        //    （与 libei 同条件）——X11Generic 由 XTest/xdotool 以像素坐标原生
-        //    处理，uinput 的 [0,0x7fff] 设备坐标会改退 move 语义（审查 #3）。
+        //    /dev/uinput，不依赖 ydotool 二进制/ydotoold。仅非原生 X11 会话压入
+        //    （C-054；判定同 libei）——原生 X11 由 XTest/xdotool 以像素坐标处理，
+        //    uinput 的 [0,0x7fff] 设备坐标会改变 move 语义（审查 #3）。
         //    绝对坐标定位另需桌面几何来源（`desktop`）：合成器把设备轴映射到整块
         //    桌面，没有尺寸就无法换算，故几何缺失时该候选对 move 声明能力缺口
         //    （有来源则在每次注入前重取，布局变化不会用到过期包围盒）。
         //    探测 /dev/uinput 可写性，不可写/权限不足跳过候选；失败原因保存
         //    供整链空链时透出可诊断错误。
-        if de_type != DesktopEnvironment::X11Generic && !de_type.is_tty() {
+        if !is_native_x11_session(de_type) && !de_type.is_tty() {
             let uinput = match desktop {
                 Some(source) => super::uinput::UinputInput::with_geometry_source(source),
                 None => super::uinput::UinputInput::with_desktop(None),
@@ -420,10 +458,15 @@ impl InputDispatcher {
             }
         }
 
-        // 4. XTest 扩展（X11 原生）：连接失败不压入。
-        //    该候选只在 `X11Generic`（原生 X11 会话）入链，故 KDE Wayland 的
-        //    X11 注入排除（`x11_injection_usable`）无需在此重复判定。
-        if de_type == DesktopEnvironment::X11Generic {
+        // 4. XTest 扩展（原生 X11）：X11 会话即压入，不按 DE 名限定——
+        //    DDE 等 X11 桌面的 X11 主通道就是 XTest（此前只认 `X11Generic`，
+        //    真实 DDE X11 会话因此整链无候选），Wayland 会话（含 KWin 的
+        //    XWayland）由 `xtest_candidate` 排除。
+        if xtest_candidate(
+            de_type,
+            std::env::var_os("DISPLAY").as_deref(),
+            is_wayland_session(),
+        ) {
             if let Ok(xtest) = super::xtest::XTestInput::new() {
                 backends.push(Box::new(xtest));
             }
@@ -1638,6 +1681,75 @@ mod tests {
         assert!(x11_injection_usable_for(DesktopEnvironment::Hyprland, true));
         assert!(x11_injection_usable_for(
             DesktopEnvironment::X11Generic,
+            false
+        ));
+    }
+
+    #[test]
+    fn xtest_candidate_covers_native_x11_sessions_of_any_de() {
+        use std::ffi::OsStr;
+        // DDE 25 X11：de_type 是 DDE 而非 X11Generic，XTest 仍须入链，
+        // 否则 ydotool/uinput 都不可用时整链为空（doctor ✗、input 报不可用）。
+        assert!(xtest_candidate(
+            DesktopEnvironment::DDE,
+            Some(OsStr::new(":0")),
+            false
+        ));
+        for de in [
+            DesktopEnvironment::X11Generic,
+            DesktopEnvironment::XFCE,
+            DesktopEnvironment::MATE,
+            DesktopEnvironment::Cinnamon,
+        ] {
+            assert!(
+                xtest_candidate(de, Some(OsStr::new(":0")), false),
+                "{de} native X11 session must keep the XTest channel"
+            );
+        }
+        // TTY（无 DISPLAY）与 Wayland 会话（XWayland 的 XTEST 不可信）不压入。
+        assert!(!xtest_candidate(DesktopEnvironment::DDE, None, false));
+        assert!(!xtest_candidate(
+            DesktopEnvironment::DDE,
+            Some(OsStr::new(":0")),
+            true
+        ));
+        assert!(!xtest_candidate(
+            DesktopEnvironment::KDE,
+            Some(OsStr::new(":1")),
+            true
+        ));
+    }
+
+    #[test]
+    fn native_x11_gate_keeps_portal_sessions_wayland_capable() {
+        // DDE 25 X11 真实会话：原生 X11，不得压入 Wayland 专属的 libei/uinput。
+        assert!(is_native_x11_session_for(
+            DesktopEnvironment::DDE,
+            true,
+            false
+        ));
+        assert!(is_native_x11_session_for(
+            DesktopEnvironment::X11Generic,
+            true,
+            false
+        ));
+        // 门户/EIS 会话（XDG_SESSION_TYPE=wayland、无 WAYLAND_DISPLAY、无
+        // DISPLAY）仍属 Wayland 系：libei/uinput 候选必须保留，否则授权未完成
+        // 会被折叠成「输入不可用」而不是 1004。
+        assert!(!is_native_x11_session_for(
+            DesktopEnvironment::GNOME,
+            false,
+            false
+        ));
+        // XWayland 会话不是原生 X11；TTY 无显示端点，由 is_tty 另行排除。
+        assert!(!is_native_x11_session_for(
+            DesktopEnvironment::DDE,
+            true,
+            true
+        ));
+        assert!(!is_native_x11_session_for(
+            DesktopEnvironment::Tty,
+            false,
             false
         ));
     }
