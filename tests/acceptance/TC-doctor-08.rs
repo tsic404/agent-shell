@@ -12,7 +12,8 @@
 
 use acceptance::portal::serve_screenshot_portal;
 use acceptance::{
-    sample_png, FakeCompositor, Fixture, PrivateBus, RecordingInput, ScreenshotMock, SetupBehaviour,
+    sample_png, window, FakeCompositor, Fixture, PrivateBus, RecordingInput, ScreenshotMock,
+    SetupBehaviour,
 };
 use agent_shell_core::types::DesktopEnvironment;
 use agent_shell_rpc::{method, DoctorResult, InfoResult, RpcErrorCode};
@@ -500,4 +501,70 @@ fn running_shell_major() -> Option<u32> {
 async fn extension_status(fixture: &mut Fixture) -> agent_shell_rpc::ExtensionStatus {
     serde_json::from_value(fixture.call_ok(method::EXTENSION_STATUS, None).await)
         .expect("ExtensionStatus")
+}
+
+/// AC-110 / C-034①：daemon 先于会话组件就绪时，空槽在首次使用时恢复，
+/// 无需重启 daemon；恢复后 doctor、info 与命令路径读同一装配真值。
+#[tokio::test]
+async fn late_session_components_recover_on_first_use() {
+    let boot_reason = "org.gnome.Shell.Eval unavailable";
+    let mut fixture = Fixture::start().await;
+    let compositor = FakeCompositor::with_windows(vec![window(
+        "w1",
+        "terminal",
+        "org.gnome.Terminal",
+        10,
+        20,
+        800,
+        600,
+    )]);
+    fixture.stage_compositor_recovery(&compositor, DesktopEnvironment::GNOME, boot_reason);
+    fixture
+        .stage_input_recovery(
+            DesktopEnvironment::GNOME,
+            vec![Box::new(RecordingInput::new("libei"))],
+            boot_reason,
+        )
+        .await;
+
+    // 启动快照：两个槽都为空（装配失败），但组件随后已就绪。
+    assert!(!fixture.daemon().has_compositor());
+    assert!(fixture.daemon().input.is_none());
+
+    // 首次使用时按需装配成功——不需要重启 daemon。
+    let windows = fixture.call_ok(method::WINDOWS_LIST, None).await;
+    assert_eq!(
+        windows["windows"][0]["native_id"], "w1",
+        "windows.list must recover on first use: {windows}"
+    );
+    let sent = fixture
+        .call_ok(
+            method::INPUT_SEND,
+            Some(json!({"kind": "key", "payload": {"combo": "a"}})),
+        )
+        .await;
+    assert_eq!(
+        sent["backend"], "libei",
+        "input.send must recover on first use: {sent}"
+    );
+    assert!(fixture.daemon().input_error.is_none());
+
+    // 健康报告与执行路径同源：doctor 行就绪，info 后端与 doctor 同值。
+    let info_value = fixture.call_ok(method::INFO, None).await;
+    let report = doctor_of(fixture.call_ok(method::DOCTOR, None).await);
+    assert!(
+        compositor_row(&report).starts_with("✓ 合成器"),
+        "recovered compositor must be reported ready: {:?}",
+        report.lines
+    );
+    assert_info_backend_tracks_doctor(&info_value, &report);
+    let input_row = report
+        .lines
+        .iter()
+        .find(|line| !line.starts_with(' ') && line.contains("输入后端"))
+        .expect("input row");
+    assert!(
+        input_row.starts_with("✓ 输入后端") && input_row.contains("选中 libei"),
+        "recovered input must be reported ready: {input_row}"
+    );
 }

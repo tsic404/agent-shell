@@ -50,13 +50,27 @@ async fn input_row_reports_chain_selection_and_unavailable_reason() {
         "selected backend {selected} must belong to the chain"
     );
 
-    // 不可用态：带根因；与 input.send 的错误同源。
+    // 不可用态：带根因；与 input.send 的错误同源，并给出恢复动作。
     let reason = "portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing";
     fixture.set_input_unavailable(Some(reason));
-    let row = input_row(fixture.call_ok(method::DOCTOR, None).await);
+    let report: DoctorResult =
+        serde_json::from_value(fixture.call_ok(method::DOCTOR, None).await).expect("DoctorResult");
+    let row = report
+        .lines
+        .iter()
+        .find(|line| !line.starts_with(' ') && line.contains("输入后端"))
+        .expect("input row");
     assert!(
         row.starts_with("✗ 输入后端") && row.contains(reason),
         "unavailable row must carry the probe reason: {row}"
+    );
+    assert!(
+        report.lines.iter().any(|line| {
+            line.starts_with("    恢复：")
+                && line.contains("systemctl --user restart agent-shell-daemon")
+        }),
+        "unavailable doctor report must carry the recovery action: {:?}",
+        report.lines
     );
     let error = fixture
         .call_err(
@@ -65,9 +79,17 @@ async fn input_row_reports_chain_selection_and_unavailable_reason() {
         )
         .await;
     assert_eq!(error.code, RpcErrorCode::BackendUnavailable as i32);
-    assert_eq!(
-        error.message, reason,
-        "input.send must surface the same root cause as doctor"
+    assert!(
+        error.message.starts_with(reason),
+        "input.send must surface the same root cause as doctor: {}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("systemctl --user restart agent-shell-daemon"),
+        "input.send must carry the recovery action: {}",
+        error.message
     );
 
     // 无具体根因时回退到友好文案（TTY/无注入后端）。
