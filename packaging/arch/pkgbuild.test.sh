@@ -111,6 +111,43 @@ check "aarch64 build() 带 --no-default-features（恒 BE）" \
 check "build() 不调用 pkg-config（门槛已移除）" \
     "$(grep -c 'called' "$PKGCONFIG_CALLED_FILE")" "0"
 
+# ── 用例 4：agent-shell 包声明 .install 钩子，且文件与 PKGBUILD 同目录 ──
+# makepkg 只从 PKGBUILD 所在目录取 $install，缺失即打包失败。以空 install
+# 命令替代真实文件安装，驱动真实 package_agent-shell 读取它设置的 install 变量。
+install() { :; }
+pkgdir="$WORK/pkgdir"
+package_agent-shell > "$WORK/out4" 2>&1
+check "agent-shell 包声明 install 钩子" "${install:-}" "agent-shell.install"
+check "install 钩子与 PKGBUILD 同目录" \
+    "$([ -f "$SCRIPT_DIR/$install" ] && echo present)" "present"
+unset -f install
+
+# ── 用例 5：钩子全局启用/禁用 user 单元（消除手工 systemctl --user enable）──
+# post_install 覆盖新装、post_upgrade 覆盖从无钩子版本升级；pre_remove 在单元
+# 文件仍存在时对称移除全局链接。stub systemctl 记录参数，不起真实服务。
+HOOK_BIN="$WORK/hook-bin"
+mkdir -p "$HOOK_BIN"
+cat > "$HOOK_BIN/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${SYSTEMCTL_LOG:?}"
+EOF
+chmod +x "$HOOK_BIN/systemctl"
+SYSTEMCTL_LOG="$WORK/systemctl.log"
+export SYSTEMCTL_LOG
+: > "$SYSTEMCTL_LOG"
+(
+    PATH="$HOOK_BIN:$PATH"
+    export PATH
+    . "$SCRIPT_DIR/$install"
+    post_install
+    post_upgrade
+    pre_remove
+)
+check "post_install/post_upgrade 全局启用 user 单元" \
+    "$(grep -c -- '--global enable agent-shell-daemon.service' "$SYSTEMCTL_LOG")" "2"
+check "pre_remove 全局禁用 user 单元" \
+    "$(grep -c -- '--global disable agent-shell-daemon.service' "$SYSTEMCTL_LOG")" "1"
+
 echo
 echo "pkgbuild.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

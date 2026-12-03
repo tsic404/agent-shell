@@ -1,0 +1,23 @@
+# agent-shell 的 pacman 安装钩子（§20.2 打包）
+#
+# AC-113 要求安装完成后无需手工装配即可经桌面会话取得用户级服务。pacman 不会
+# 自动应用 user preset：Arch 的 systemd 只带 /usr/lib/systemd/user-preset/
+# 90-systemd.preset，且没有对用户单元执行 preset-all 的触发点，因此单装
+# /usr/lib/systemd/user/agent-shell-daemon.service 之后单元仍是 disabled。
+#
+# 这里在安装/升级时为所有用户建立 graphical-session.target.wants 符号链接
+# （systemctl --global enable），与打包/debian/postinst 同口径；卸载前对称
+# 移除，避免悬挂链接。systemd 是 agent-shell 的硬依赖，systemctl 必然可用；
+# 失败不吞，由 pacman 打印脚本输出以便定位。
+
+post_install() {
+    systemctl --global enable agent-shell-daemon.service
+}
+
+post_upgrade() {
+    systemctl --global enable agent-shell-daemon.service
+}
+
+pre_remove() {
+    systemctl --global disable agent-shell-daemon.service
+}

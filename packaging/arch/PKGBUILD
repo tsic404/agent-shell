@@ -32,6 +32,8 @@ package_agent-shell() {
     depends=('systemd' 'xdg-desktop-portal' 'pipewire' 'hicolor-icon-theme')
     optdepends=('ydotool: input injection fallback (/dev/uinput)'
                 'gnome-shell: GNOME Shell Extension host')
+    # 安装钩子在安装/升级时全局启用 user 单元（AC-113：无需手工 enable）。
+    install=agent-shell.install
 
     cd "$srcdir/agent-shell"
     # 二进制
