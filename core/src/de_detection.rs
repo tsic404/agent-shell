@@ -1,10 +1,12 @@
 //! 桌面环境检测与后端装配入口（设计文档 §16.1–§16.3）。
 //!
-//! 基于 XDG 环境变量 × D-Bus 服务探测的优先级判定链，判定顺序（§16.1，不可调换）：
-//! `XDG_CURRENT_DESKTOP` 环境变量 → D-Bus 服务名兜底（SSH 无显示会话也能连 session
-//! bus）→ X11 `_NET_SUPPORTING_WM_CHECK` → 纯终端（tty 且无 WAYLAND_DISPLAY/DISPLAY）。
+//! 判定顺序（C-030，不可调换）：`XDG_CURRENT_DESKTOP` 环境变量 → 合成器实例签名
+//! → 会话总线服务名兜底（SSH 无显示会话也能连 session bus）→ X11
+//! `_NET_SUPPORTING_WM_CHECK` → 纯终端（tty 且无 WAYLAND_DISPLAY/DISPLAY）。
 //! **DDE 判断必须在 KDE 之前**——deepin-kwin 注册 `org.kde.KWin` 但
 //! `XDG_CURRENT_DESKTOP=Deepin`。全部失败兜底返回 [`DesktopEnvironment::Unknown`]。
+//! 总线服务可能来自已退出的另一桌面环境（用户级服务残留），原生 X11 会话里
+//! 命中须与窗口管理器一致才采信，见 [`dbus_hit_matches_wm`]。
 
 use std::env;
 use std::path::Path;
@@ -43,7 +45,8 @@ trait DetectionContext {
     fn env(&self, key: &str) -> Option<String>;
     fn dbus_service_exists(&self, name: &str) -> bool;
     fn session_bus_reachable(&self) -> bool;
-    fn x11_wm(&self) -> DesktopEnvironment;
+    /// X11 窗口管理器身份；None = 探测不到（xprop 缺失或无 EWMH 窗口管理器）。
+    fn x11_wm(&self) -> Option<DesktopEnvironment>;
     fn is_tty(&self) -> bool;
 }
 
@@ -71,7 +74,7 @@ impl DetectionContext for SystemContext {
             .unwrap_or(false)
     }
 
-    fn x11_wm(&self) -> DesktopEnvironment {
+    fn x11_wm(&self) -> Option<DesktopEnvironment> {
         detect_x11_wm()
     }
 
@@ -90,31 +93,11 @@ pub fn detect_report_for_doctor() -> String {
     detect_report(&SystemContext).summary_with(&SystemContext)
 }
 
-/// 按 §16.1 判定顺序执行检测，返回带信号来源的报告。
+/// 按 C-030 判定顺序执行检测，返回带信号来源的报告。
 fn detect_report(ctx: &dyn DetectionContext) -> DetectionReport {
     // 1. XDG_CURRENT_DESKTOP 环境变量（首要信号）
     if let Some(current) = ctx.env("XDG_CURRENT_DESKTOP") {
-        let lower = current.to_lowercase();
-        let from_xdg = [
-            ("deepin", DesktopEnvironment::DDE), // DDE 优先！deepin-kwin 同名 KDE
-            ("dde", DesktopEnvironment::DDE),
-            ("kde", DesktopEnvironment::KDE),
-            ("plasma", DesktopEnvironment::KDE),
-            ("gnome", DesktopEnvironment::GNOME),
-            ("hyprland", DesktopEnvironment::Hyprland),
-            ("sway", DesktopEnvironment::Sway),
-            ("cosmic", DesktopEnvironment::Cosmic),
-            ("xfce", DesktopEnvironment::XFCE),
-            ("cinnamon", DesktopEnvironment::Cinnamon),
-            ("budgie", DesktopEnvironment::Budgie),
-            ("lxqt", DesktopEnvironment::LXQt),
-            ("mate", DesktopEnvironment::MATE),
-        ]
-        .into_iter()
-        .find(|(needle, _)| lower.contains(needle))
-        .map(|(_, de)| de);
-
-        if let Some(de) = from_xdg {
+        if let Some(de) = desktop_from_xdg(&current) {
             return DetectionReport {
                 de,
                 source: "XDG_CURRENT_DESKTOP",
@@ -122,56 +105,47 @@ fn detect_report(ctx: &dyn DetectionContext) -> DetectionReport {
         }
     }
 
-    // 2. D-Bus 服务名探测兜底（不依赖 WAYLAND_DISPLAY/DISPLAY——SSH 无显示
-    //    会话也能连 session bus 探测）。DDE 判断必须在 KDE 之前：
-    //    deepin-kwin 注册 org.kde.KWin 但属于 DDE（§16.1 / §10.2）。
+    // 2. 合成器实例签名（Wayland 合成器自报，无需显示连接）。
     if ctx.env("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         return DetectionReport {
             de: DesktopEnvironment::Hyprland,
             source: "HYPRLAND_INSTANCE_SIGNATURE",
         };
     }
-    // session bus 可达才探测——TTY/CI 无 user bus 时零子进程，避免无效 fork+exec
-    // （busctl --user 经 $DBUS_SESSION_BUS_ADDRESS / $XDG_RUNTIME_DIR/bus 解析）。
+
+    // 3. 会话总线服务名兜底（不依赖 WAYLAND_DISPLAY/DISPLAY——SSH 无显示
+    //    会话也能连 session bus 探测）。DDE 判断必须在 KDE 之前：
+    //    deepin-kwin 注册 org.kde.KWin 但属于 DDE（§16.1 / §10.2）。
+    //    session bus 可达才探测——TTY/CI 无 user bus 时零子进程，避免无效
+    //    fork+exec（busctl --user 经 $DBUS_SESSION_BUS_ADDRESS /
+    //    $XDG_RUNTIME_DIR/bus 解析）。
+    let is_native_x11 = ctx.env("DISPLAY").is_some() && ctx.env("WAYLAND_DISPLAY").is_none();
+    // WM 身份只探测一次：矛盾的总线命中被拒后，X11 分支复用同一结果。
+    let mut wm_identity: Option<Option<DesktopEnvironment>> = None;
     if ctx.session_bus_reachable() {
-        // DDE 双名 session-bus 服务（§21.36：DDE25 org.deepin.dde.*，
-        // DDE20 com.deepin.daemon.*）；音频服务在 session bus。
-        if ctx.dbus_service_exists("org.deepin.dde.Audio1") {
-            return DetectionReport {
-                de: DesktopEnvironment::DDE,
-                source: "dbus:org.deepin.dde.Audio1",
+        if let Some((de, source)) = dbus_desktop(ctx) {
+            let is_confirmed = !is_native_x11 || {
+                let wm = *wm_identity.get_or_insert_with(|| ctx.x11_wm());
+                dbus_hit_matches_wm(de, wm)
             };
-        }
-        if ctx.dbus_service_exists("com.deepin.daemon.Audio") {
-            return DetectionReport {
-                de: DesktopEnvironment::DDE,
-                source: "dbus:com.deepin.daemon.Audio",
-            };
-        }
-        if ctx.dbus_service_exists("org.kde.KWin") {
-            return DetectionReport {
-                de: DesktopEnvironment::KDE,
-                source: "dbus:org.kde.KWin",
-            }; // deepin-kwin 同名（DDE 已在上方优先判定）
-        }
-        if ctx.dbus_service_exists("org.gnome.Shell") {
-            return DetectionReport {
-                de: DesktopEnvironment::GNOME,
-                source: "dbus:org.gnome.Shell",
-            };
+            if is_confirmed {
+                return DetectionReport { de, source };
+            }
         }
     }
 
-    // 3. X11 会话：检查 DISPLAY + WM
+    // 4. X11 会话：检查 DISPLAY + WM
     if ctx.env("DISPLAY").is_some() {
-        let de = ctx.x11_wm();
+        let de = wm_identity
+            .unwrap_or_else(|| ctx.x11_wm())
+            .unwrap_or(DesktopEnvironment::X11Generic);
         return DetectionReport {
             de,
             source: "_NET_SUPPORTING_WM_CHECK",
         };
     }
 
-    // 4. 纯终端（TTY）：无 Wayland/X11，无 DE
+    // 5. 纯终端（TTY）：无 Wayland/X11，无 DE
     //    判据：stdin/stdout 是 tty 且无 WAYLAND_DISPLAY/DISPLAY
     //    注：此处 WAYLAND_DISPLAY/DISPLAY 检查相对上方分支冗余（照抄 §16.1
     //    原文），保留以保证本分支独立成立、不依赖上游分支顺序。
@@ -185,6 +159,73 @@ fn detect_report(ctx: &dyn DetectionContext) -> DetectionReport {
     DetectionReport {
         de: DesktopEnvironment::Unknown,
         source: "none",
+    }
+}
+
+/// XDG_CURRENT_DESKTOP 值 → 受支持桌面环境（大小写不敏感子串匹配）。
+///
+/// 顺序即优先级：deepin/dde 必须先于 kde，deepin-kwin 与 KWin 共享合成器名。
+fn desktop_from_xdg(current: &str) -> Option<DesktopEnvironment> {
+    let lower = current.to_lowercase();
+    [
+        ("deepin", DesktopEnvironment::DDE),
+        ("dde", DesktopEnvironment::DDE),
+        ("kde", DesktopEnvironment::KDE),
+        ("plasma", DesktopEnvironment::KDE),
+        ("gnome", DesktopEnvironment::GNOME),
+        ("hyprland", DesktopEnvironment::Hyprland),
+        ("sway", DesktopEnvironment::Sway),
+        ("cosmic", DesktopEnvironment::Cosmic),
+        ("xfce", DesktopEnvironment::XFCE),
+        ("cinnamon", DesktopEnvironment::Cinnamon),
+        ("budgie", DesktopEnvironment::Budgie),
+        ("lxqt", DesktopEnvironment::LXQt),
+        ("mate", DesktopEnvironment::MATE),
+    ]
+    .into_iter()
+    .find(|(needle, _)| lower.contains(needle))
+    .map(|(_, de)| de)
+}
+
+/// 会话总线服务名 → 桌面环境，按判定优先级返回首个命中。
+///
+/// DDE 双名服务优先（DDE25 `org.deepin.dde.*`、DDE20 `com.deepin.daemon.*`），
+/// 其后 KDE、GNOME；deepin-kwin 同名 `org.kde.KWin` 由 DDE 先判覆盖。
+fn dbus_desktop(ctx: &dyn DetectionContext) -> Option<(DesktopEnvironment, &'static str)> {
+    [
+        (
+            "org.deepin.dde.Audio1",
+            DesktopEnvironment::DDE,
+            "dbus:org.deepin.dde.Audio1",
+        ),
+        (
+            "com.deepin.daemon.Audio",
+            DesktopEnvironment::DDE,
+            "dbus:com.deepin.daemon.Audio",
+        ),
+        ("org.kde.KWin", DesktopEnvironment::KDE, "dbus:org.kde.KWin"),
+        (
+            "org.gnome.Shell",
+            DesktopEnvironment::GNOME,
+            "dbus:org.gnome.Shell",
+        ),
+    ]
+    .into_iter()
+    .find(|(name, _, _)| ctx.dbus_service_exists(name))
+    .map(|(_, de, source)| (de, source))
+}
+
+/// 原生 X11 会话的总线命中是否被窗口管理器证实。
+///
+/// 会话总线上的服务可能来自已退出的另一桌面环境（用户级服务残留），单凭服务名
+/// 会把非 DDE 会话判成 DDE。原生 X11 会话里 `_NET_SUPPORTING_WM_CHECK` 是当前
+/// 会话的直接证据：命中须与 WM 一致才采信；探测不到 WM（无 xprop/无 EWMH）时
+/// 保留命中。deepin-kwin 对外报 KWin 的 WM 名，故 DDE 命中允许 KDE 的 WM 名
+/// （DDE 先于 KDE 的既有判定规则）。
+fn dbus_hit_matches_wm(de: DesktopEnvironment, wm: Option<DesktopEnvironment>) -> bool {
+    match wm {
+        None => true,
+        Some(wm) => wm == de || (de == DesktopEnvironment::DDE && wm == DesktopEnvironment::KDE),
     }
 }
 
@@ -204,8 +245,8 @@ pub fn dbus_service_exists(name: &str) -> bool {
 /// 读 `_NET_SUPPORTING_WM_CHECK` 原子属性识别 X11 窗口管理器。
 ///
 /// 经 `xprop -root` 读取 `_NET_SUPPORTING_WM_CHECK` → 子窗口 `_NET_WM_NAME`；
-/// 无法识别时兜底 [`DesktopEnvironment::X11Generic`]。
-pub fn detect_x11_wm() -> DesktopEnvironment {
+/// 无法识别时返回 None（调用方按 [`DesktopEnvironment::X11Generic`] 兜底）。
+pub fn detect_x11_wm() -> Option<DesktopEnvironment> {
     let wm_name = || -> Option<String> {
         // 第一步：root 窗口属性给出 WM 所属的管理窗口 ID。
         // 不能带 `-id ""`（xprop 报 Invalid window id format 恒失败）。
@@ -228,7 +269,7 @@ pub fn detect_x11_wm() -> DesktopEnvironment {
         parse_wm_name(&String::from_utf8_lossy(&out.stdout))
     }();
 
-    classify_wm_name(wm_name.as_deref())
+    wm_name.as_deref().map(classify_wm_name)
 }
 
 /// 从 `xprop -root -notype _NET_SUPPORTING_WM_CHECK` 输出取窗口 ID。
@@ -254,14 +295,14 @@ fn parse_wm_name(output: &str) -> Option<String> {
 }
 /// WM 名 → DE 分类。deepin/dde 分支必须在 kwin 之前：
 /// deepin-kwin 的 `_NET_WM_NAME` 同样含 "kwin"（§16.1 DDE 先于 KDE）。
-fn classify_wm_name(name: Option<&str>) -> DesktopEnvironment {
-    let lower = name.map(str::to_lowercase);
-    match lower.as_deref() {
-        Some(n) if n.contains("deepin") || n.contains("dde") => DesktopEnvironment::DDE,
-        Some(n) if n.contains("kwin") => DesktopEnvironment::KDE,
-        Some(n) if n.contains("gnome shell") || n.contains("mutter") => DesktopEnvironment::GNOME,
-        Some(n) if n.contains("hyprland") => DesktopEnvironment::Hyprland,
-        Some(n) if n.contains("sway") => DesktopEnvironment::Sway,
+fn classify_wm_name(name: &str) -> DesktopEnvironment {
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        n if n.contains("deepin") || n.contains("dde") => DesktopEnvironment::DDE,
+        n if n.contains("kwin") => DesktopEnvironment::KDE,
+        n if n.contains("gnome shell") || n.contains("mutter") => DesktopEnvironment::GNOME,
+        n if n.contains("hyprland") => DesktopEnvironment::Hyprland,
+        n if n.contains("sway") => DesktopEnvironment::Sway,
         _ => DesktopEnvironment::X11Generic,
     }
 }
@@ -320,7 +361,7 @@ mod tests {
         dbus: Vec<&'static str>,
         bus_reachable: bool,
         tty: bool,
-        x11_wm: DesktopEnvironment,
+        x11_wm: Option<DesktopEnvironment>,
     }
 
     impl FakeCtx {
@@ -330,7 +371,7 @@ mod tests {
                 dbus: Vec::new(),
                 bus_reachable: false,
                 tty: false,
-                x11_wm: DesktopEnvironment::X11Generic,
+                x11_wm: None,
             }
         }
 
@@ -361,7 +402,7 @@ mod tests {
             self.bus_reachable
         }
 
-        fn x11_wm(&self) -> DesktopEnvironment {
+        fn x11_wm(&self) -> Option<DesktopEnvironment> {
             self.x11_wm
         }
 
@@ -452,14 +493,62 @@ mod tests {
     }
 
     #[test]
-    fn x11_session_dbus_beats_wm_check_when_gnome_shell_on_bus() {
-        // X11 会话（DISPLAY=:0）但 session bus 上存在 org.gnome.Shell——
-        // D-Bus 兜底先于 _NET_SUPPORTING_WM_CHECK 命中（§16.1「最终以 D-Bus 为准」）。
+    fn x11_gnome_shell_bus_hit_is_confirmed_by_gnome_wm() {
+        // X11 会话（DISPLAY=:0）且 WM 同为 GNOME：总线命中被证实，来源仍报总线。
         let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]).with_dbus(&["org.gnome.Shell"]);
-        ctx.x11_wm = DesktopEnvironment::X11Generic; // 即便 xprop 判不出 GNOME
+        ctx.x11_wm = Some(DesktopEnvironment::GNOME);
         let report = detect_report(&ctx);
         assert_eq!(report.de, DesktopEnvironment::GNOME);
         assert_eq!(report.source, "dbus:org.gnome.Shell");
+    }
+
+    #[test]
+    fn x11_stale_dde_bus_services_do_not_override_wm() {
+        // 复现：Xorg + openbox，XDG_CURRENT_DESKTOP 未设置，同一 user bus 上
+        // 残留 DDE 服务。WM 是 openbox（X11Generic）→ 不得判 DDE。
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":2")]).with_dbus(&["org.deepin.dde.Audio1"]);
+        ctx.x11_wm = Some(DesktopEnvironment::X11Generic);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::X11Generic);
+        assert_eq!(report.source, "_NET_SUPPORTING_WM_CHECK");
+    }
+
+    #[test]
+    fn x11_stale_gnome_bus_service_does_not_override_wm() {
+        // 同类残留对非 DDE 服务同样成立：WM 判 KDE 时不得报 GNOME。
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]).with_dbus(&["org.gnome.Shell"]);
+        ctx.x11_wm = Some(DesktopEnvironment::KDE);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::KDE);
+        assert_eq!(report.source, "_NET_SUPPORTING_WM_CHECK");
+    }
+
+    #[test]
+    fn x11_deepin_wm_confirms_dde_bus_hit() {
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]).with_dbus(&["org.deepin.dde.Audio1"]);
+        ctx.x11_wm = Some(DesktopEnvironment::DDE);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::DDE);
+        assert_eq!(report.source, "dbus:org.deepin.dde.Audio1");
+    }
+
+    #[test]
+    fn x11_deepin_kwin_wm_name_keeps_dde_bus_hit() {
+        // deepin-kwin 对外报 KWin 的 WM 名：DDE 命中允许 KDE 的 WM 名。
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]).with_dbus(&["org.deepin.dde.Audio1"]);
+        ctx.x11_wm = Some(DesktopEnvironment::KDE);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::DDE);
+        assert_eq!(report.source, "dbus:org.deepin.dde.Audio1");
+    }
+
+    #[test]
+    fn x11_unreadable_wm_keeps_dde_bus_hit() {
+        // 无 xprop / 无 EWMH 的 X11 会话只能靠总线兜底，命中不得被丢弃。
+        let ctx = FakeCtx::new(&[("DISPLAY", ":0")]).with_dbus(&["org.deepin.dde.Audio1"]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::DDE);
+        assert_eq!(report.source, "dbus:org.deepin.dde.Audio1");
     }
 
     #[test]
@@ -480,7 +569,7 @@ mod tests {
     #[test]
     fn x11_display_uses_wm_check_result() {
         let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]);
-        ctx.x11_wm = DesktopEnvironment::KDE;
+        ctx.x11_wm = Some(DesktopEnvironment::KDE);
         assert_eq!(detect(&ctx), DesktopEnvironment::KDE);
     }
 
@@ -583,30 +672,14 @@ mod tests {
     #[test]
     fn classify_wm_name_prefers_deepin_over_kwin() {
         // deepin-kwin 的 _NET_WM_NAME 含 "kwin"——DDE 判断必须先于 KDE（§16.1）。
-        assert_eq!(
-            classify_wm_name(Some("deepin-kwin")),
-            DesktopEnvironment::DDE
-        );
-        assert_eq!(
-            classify_wm_name(Some("dde-desktop")),
-            DesktopEnvironment::DDE
-        );
-        assert_eq!(classify_wm_name(Some("kwin")), DesktopEnvironment::KDE);
-        assert_eq!(
-            classify_wm_name(Some("GNOME Shell")),
-            DesktopEnvironment::GNOME
-        );
-        assert_eq!(classify_wm_name(Some("mutter")), DesktopEnvironment::GNOME);
-        assert_eq!(
-            classify_wm_name(Some("Hyprland")),
-            DesktopEnvironment::Hyprland
-        );
-        assert_eq!(classify_wm_name(Some("sway")), DesktopEnvironment::Sway);
-        // 未知名与探测失败均兜底 X11Generic。
-        assert_eq!(
-            classify_wm_name(Some("icewm")),
-            DesktopEnvironment::X11Generic
-        );
-        assert_eq!(classify_wm_name(None), DesktopEnvironment::X11Generic);
+        assert_eq!(classify_wm_name("deepin-kwin"), DesktopEnvironment::DDE);
+        assert_eq!(classify_wm_name("dde-desktop"), DesktopEnvironment::DDE);
+        assert_eq!(classify_wm_name("kwin"), DesktopEnvironment::KDE);
+        assert_eq!(classify_wm_name("GNOME Shell"), DesktopEnvironment::GNOME);
+        assert_eq!(classify_wm_name("mutter"), DesktopEnvironment::GNOME);
+        assert_eq!(classify_wm_name("Hyprland"), DesktopEnvironment::Hyprland);
+        assert_eq!(classify_wm_name("sway"), DesktopEnvironment::Sway);
+        // 未知名兜底 X11Generic。
+        assert_eq!(classify_wm_name("icewm"), DesktopEnvironment::X11Generic);
     }
 }
