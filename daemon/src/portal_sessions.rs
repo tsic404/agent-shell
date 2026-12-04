@@ -168,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_set_get_token() {
+    fn portal_session_token_set_then_get_returns_stored_token() {
         let tmp = std::env::temp_dir().join(format!("as-test-{}", std::process::id()));
         let mgr = PortalSessionManager::new(tmp.clone());
         mgr.set_token("screencast", "token123".into(), 3).unwrap();
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn test_persist_and_reload() {
+    fn portal_session_token_persists_across_manager_instances() {
         let tmp = std::env::temp_dir().join(format!("as-test-reload-{}", std::process::id()));
         let mgr = PortalSessionManager::new(tmp.clone());
         mgr.set_token("remotedesktop", "tok".into(), 3).unwrap();
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_token() {
+    fn portal_session_token_remove_clears_the_token() {
         let tmp = std::env::temp_dir().join(format!("as-test-rm-{}", std::process::id()));
         let mgr = PortalSessionManager::new(tmp.clone());
         mgr.set_token("clipboard", "c".into(), 3).unwrap();
@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn test_list_sessions() {
+    fn portal_session_list_returns_every_stored_kind() {
         let tmp = std::env::temp_dir().join(format!("as-test-ls-{}", std::process::id()));
         let mgr = PortalSessionManager::new(tmp.clone());
         mgr.set_token("screencast", "t1".into(), 3).unwrap();
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn test_now_iso_year_is_real() {
+    fn session_timestamp_is_real_utc_iso_8601() {
         // 审查项 #5：now_iso 必须产生真实时间戳（年份 >= 2026）。
         let iso = now_iso();
         let year: i64 = iso[..4].parse().expect("year prefix");

@@ -401,5 +401,5 @@ name = "TC-mcp-01"
 path = "TC-mcp-01.rs"
 
 [[test]]
-name = "TC-uat-04"
-path = "TC-uat-04.rs"
+name = "a11y-click-fallback"
+path = "a11y_click_fallback.rs"

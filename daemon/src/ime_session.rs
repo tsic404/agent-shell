@@ -63,7 +63,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ascii_skips_ime() {
+    fn ime_type_text_ascii_commits_verbatim_and_marks_verified() {
         let s = ImeSession::new();
         let r = s.type_text("hello");
         assert_eq!(r.committed, "hello");
@@ -71,7 +71,7 @@ mod tests {
     }
 
     #[test]
-    fn test_non_ascii_unverified() {
+    fn ime_type_text_non_ascii_commits_verbatim_and_marks_unverified() {
         let s = ImeSession::new();
         let r = s.type_text("你好世界");
         assert_eq!(r.committed, "你好世界");
@@ -79,7 +79,7 @@ mod tests {
     }
 
     #[test]
-    fn test_set_get_engine() {
+    fn ime_engine_set_then_current_reads_back() {
         let s = ImeSession::new();
         assert!(s.current_engine().is_none());
         s.set_engine("libpinyin");
@@ -87,7 +87,7 @@ mod tests {
     }
 
     #[test]
-    fn test_list_engines() {
+    fn ime_engine_list_includes_libpinyin() {
         let s = ImeSession::new();
         assert!(s.list_engines().contains(&"libpinyin".to_string()));
     }

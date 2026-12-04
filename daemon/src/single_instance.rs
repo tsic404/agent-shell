@@ -201,13 +201,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_runtime_dir_returns_path() {
+    fn runtime_dir_is_non_empty() {
         let dir = runtime_dir();
         assert!(!dir.as_os_str().is_empty());
     }
 
     #[test]
-    fn test_default_lock_path_is_runtime_dir_lock_file() {
+    fn default_lock_path_is_lock_file_under_runtime_dir() {
         // 路径级断言：不取锁、不改 `XDG_RUNTIME_DIR`（并行测试下改环境变量本身就是
         // 新的 flaky 源），只钉住「runtime_dir() 下名为 agent-shell.lock」这一约定。
         let path = default_lock_path();
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn test_state_dir_ends_with_agent_shell() {
+    fn state_dir_ends_with_agent_shell() {
         let dir = state_dir();
         assert!(dir.to_string_lossy().ends_with("agent-shell"));
     }
