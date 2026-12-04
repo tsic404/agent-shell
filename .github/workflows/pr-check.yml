@@ -77,6 +77,10 @@ jobs:
           # 显式关闭、worker 退出与 Drop 补发共享同一个 200ms 清理截止。
           cargo test -p agent-shell-acceptance --features portal-test-hooks \
             --test TC-capture-01-screencast-cleanup
+          # 门户确认等待期间的子预算（gnome-budget）同样要求 portal-test-hooks；
+          # required-features 目标不在默认测试腿内，缺本步即永不执行。
+          cargo test -p agent-shell-acceptance --features portal-test-hooks \
+            --test TC-capture-01-gnome-budget
 
       - name: Test (Rust, X11 backend fixture)
         if: matrix.profile == 'default'

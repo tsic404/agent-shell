@@ -1,4 +1,4 @@
-//! TC-uat-04（AC-116，P0）：真实应用上的用户目标旅程——读屏点按一环。
+//! a11y 点按降级的契约级集成测试（C-074 / C-103，AC-54 / AC-55 的降级语义）。
 //!
 //! - 场景：私有 session bus 上注册最小 AT-SPI 树（应用 → 窗口 → 四个元素），
 //!   同一会话内先 `a11y.query` 取回元素，再把查询结果的 `(bus, path)` 直接
@@ -16,7 +16,12 @@
 //!   两种原因，且不产生任何注入；
 //!   ⑥ 指针通道建立被拒（授权类失败）时报 Denied（1004），与 `input.send`
 //!   同码，不得落到 BackendError（1005）。
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-uat-04`
+//! - 执行：`cargo test -p agent-shell-acceptance --test a11y-click-fallback`
+//!
+//! 分类：判据可在无图形会话下用私有 dbus-daemon 夹具取证，属于可隔离集成
+//! 测试。设计仓的 TC-uat-04 是部署后真实应用上的用户旅程（定位 → 聚焦 →
+//! 输入 → 截图 → 读屏点按），证据形式为 transcript 与截图，只由真实桌面
+//! 运行验收承载；本文件不是它的执行形式，也不得用作其证据。
 //!
 //! 环境说明：真实 AT-SPI 树需要桌面应用注册到 a11y bus，CI 无法复现；夹具在
 //! 私有 dbus-daemon 上提供与生产探测链同源的坐标（launcher、Registry 根、
@@ -178,7 +183,7 @@ async fn locate(fixture: &mut Fixture, name: &str) -> (String, String) {
 }
 
 #[tokio::test]
-async fn a11y_click_falls_back_to_coordinates_and_separates_failure_causes() {
+async fn a11y_click_fallback_uses_coordinates_and_separates_failure_causes() {
     let bus = PrivateBus::start();
     // 会话启用位：已启用 → 桥接不写总线，直接枚举树（读屏软件启动后的常态）。
     let launcher = bus.serve(A11Y_STATUS_PATH, A11yStatus::new(true)).await;

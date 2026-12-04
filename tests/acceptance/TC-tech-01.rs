@@ -36,7 +36,7 @@ fn default_metadata() -> Value {
 }
 
 #[tokio::test]
-async fn tc_tech_targets_are_visible_in_build_metadata() {
+async fn tech_family_targets_are_visible_in_default_build_metadata() {
     let meta = default_metadata();
     let package = meta["packages"]
         .as_array()

@@ -1201,24 +1201,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_tools_count() {
+    fn tool_registry_build_reports_every_registered_tool() {
         let tools = AgentShellMcpServer::build_tools();
         assert_eq!(tools.len(), 18, "expected 18 MCP tools registered");
     }
 
     #[test]
-    fn test_tool_names() {
+    fn tool_registry_build_includes_every_documented_tool_name() {
         let tools = AgentShellMcpServer::build_tools();
-        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-        assert!(names.contains(&"list_windows"));
-        assert!(names.contains(&"focus_window"));
-        assert!(names.contains(&"click_element"));
-        assert!(names.contains(&"screenshot"));
-        assert!(names.contains(&"query_a11y_elements"));
-        assert!(names.contains(&"ime_type"));
-        assert!(names.contains(&"daemon_status"));
-        assert!(names.contains(&"subscribe_events"));
-        assert!(names.contains(&"security_check"));
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        names.sort_unstable();
+        let mut expected = vec![
+            "list_windows",
+            "focus_window",
+            "click_element",
+            "screenshot",
+            "wait_for_window",
+            "query_a11y_elements",
+            "subscribe_events",
+            "security_check",
+            "daemon_status",
+            "ime_set_engine",
+            "ime_type",
+            "set_brightness",
+            "file_picker",
+            "file_trash",
+            "default_app_get",
+            "default_app_set",
+            "bluetooth_scan",
+            "list_timers",
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            names, expected,
+            "declared tool names must cover every documented tool, without duplicates"
+        );
     }
 
     #[test]
@@ -1239,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wait_for_window_timeout_ms_schema_minimum_zero() {
+    fn wait_for_window_schema_declares_non_negative_timeout_minimum() {
         // 契约声明：timeout_ms 下限为 0，负整数在 MCP schema 层即被拒绝。
         let tools = AgentShellMcpServer::build_tools();
         let tool = tools
@@ -1255,7 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn test_map_tool_list_windows() {
+    fn map_tool_list_windows_forwards_app_id_and_workspace() {
         let (m, p) = AgentShellMcpServer::map_tool(
             "list_windows",
             &json!({"app_id": "firefox", "workspace": "3"}),
@@ -1268,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn test_map_tool_query_a11y_elements_forwards_three_inputs() {
+    fn map_tool_query_a11y_elements_forwards_role_name_and_all() {
         let (m, p) = AgentShellMcpServer::map_tool(
             "query_a11y_elements",
             &json!({"role": "button", "name": "OK", "all": true}),
@@ -1282,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn test_map_tool_subscribe_events_filters() {
+    fn map_tool_subscribe_events_joins_filters_and_omits_empty_filter() {
         let (m, p) = AgentShellMcpServer::map_tool(
             "subscribe_events",
             &json!({"events": ["WindowOpened", "workspace"]}),
@@ -1300,13 +1317,13 @@ mod tests {
     }
 
     #[test]
-    fn test_map_tool_subscribe_events_rejects_non_strings() {
+    fn map_tool_subscribe_events_rejects_non_string_entries() {
         let args = json!({"events": [1]});
         assert!(AgentShellMcpServer::map_tool("subscribe_events", &args).is_err());
     }
 
     #[test]
-    fn test_map_tool_security_check_forwards_operation() {
+    fn map_tool_security_check_forwards_operation() {
         let (m, p) = AgentShellMcpServer::map_tool(
             "security_check",
             &json!({"operation": "screenshot.capture"}),
@@ -1318,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn test_screenshot_params_target_selects_capture_scope() {
+    fn screenshot_params_target_selects_the_capture_scope() {
         // target=screen：不含 window/area。
         let p = screenshot_params(&json!({"target": "screen"})).unwrap();
         assert!(p["window"].is_null());
@@ -1343,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn test_screenshot_params_rejects_conflicting_selector() {
+    fn screenshot_params_rejects_conflicting_selectors() {
         // target 与选择器组合矛盾时必须报错，不得静默忽略。
         assert!(screenshot_params(&json!({"target": "screen", "window": "1"})).is_err());
         assert!(screenshot_params(&json!({"target": "screen", "area": [0, 0, 1, 1]})).is_err());
@@ -1364,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fallback_coordinate_shape() {
+    fn fallback_coordinate_parsing_accepts_pairs_and_rejects_other_shapes() {
         assert_eq!(
             parse_fallback_coordinate(&json!({"fallback_coordinate": [10, 20]})).unwrap(),
             Some((10, 20))
@@ -1375,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn test_map_tool_multi_step_tools_are_not_single_step() {
+    fn map_tool_multi_step_tools_are_not_mapped_as_single_step() {
         for tool in [
             "focus_window",
             "wait_for_window",
@@ -1392,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn test_map_tool_unknown() {
+    fn map_tool_unknown_tool_is_rejected() {
         assert!(AgentShellMcpServer::map_tool("unknown", &Value::Null).is_err());
     }
 
@@ -1457,7 +1474,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_target_by_app_id() {
+    fn resolve_target_by_app_id_returns_the_single_match() {
         let windows = vec![
             window_entry("0x1", "Firefox", "firefox", 100),
             window_entry("0x2", "VS Code", "code", 200),
@@ -1467,14 +1484,14 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_target_by_title_substring() {
+    fn resolve_target_by_title_substring_returns_the_single_match() {
         let windows = vec![window_entry("0x1", "Firefox - Main", "firefox", 100)];
         let id = resolve_target(&json!({"title": "Main"}), &windows).expect("title substring");
         assert_eq!(id, "0x1");
     }
 
     #[test]
-    fn test_resolve_target_by_pid() {
+    fn resolve_target_by_pid_returns_the_single_match() {
         let windows = vec![
             window_entry("0x1", "Firefox", "firefox", 100),
             window_entry("0x2", "Code", "code", 200),
@@ -1484,14 +1501,14 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_target_by_window_id() {
+    fn resolve_target_by_window_id_returns_the_single_match() {
         let windows = vec![window_entry("0x1", "Firefox", "firefox", 100)];
         let id = resolve_target(&json!({"window_id": "0x1"}), &windows).expect("native_id match");
         assert_eq!(id, "0x1");
     }
 
     #[test]
-    fn test_resolve_target_no_match() {
+    fn resolve_target_without_match_errors_and_lists_visible_titles() {
         let windows = vec![window_entry("0x1", "Firefox", "firefox", 100)];
         let err = resolve_target(&json!({"app_id": "nonexistent"}), &windows)
             .expect_err("no window carries that app_id")
@@ -1510,7 +1527,7 @@ mod tests {
     /// 验证候选目录列表中包含基于 CARGO_MANIFEST_DIR 的 target/debug 与
     /// target/release 绝对路径。
     #[test]
-    fn test_target_dirs_are_absolute_via_cargo_manifest_dir() {
+    fn daemon_binary_candidate_dirs_are_absolute_under_cargo_manifest_dir() {
         let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("CARGO_MANIFEST_DIR has no parent");
