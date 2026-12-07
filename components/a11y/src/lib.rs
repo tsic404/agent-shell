@@ -30,6 +30,12 @@ pub trait A11yOps: Send + Sync {
     /// 触发元素主动作（`Action.DoAction(0)`，§14.4）；元素无动作接口时经
     /// `pointer` 降级为坐标点击——指针通道由调用方按会话装配结果给出。
     async fn click(&self, element: &ElementNode, pointer: &dyn PointerInput) -> Result<()>;
+    /// 查询预算超时时用于定位卡住的节点：当前遍历节点 `(bus_name, path)`。
+    ///
+    /// 只作观测（日志/错误文案），不参与查询结果契约；无遍历的实现返回 `None`。
+    fn in_flight_node(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 pub use action::{ElementActions, PointerInput};

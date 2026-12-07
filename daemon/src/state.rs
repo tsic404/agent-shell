@@ -267,6 +267,13 @@ pub const INPUT_COMMAND_BUDGET: Duration = Duration::from_millis(4000);
 /// `a11y.action` 命令预算：定位/遍历与动作（含坐标降级的输入链）整体封顶。
 pub const A11Y_ACTION_BUDGET: Duration = Duration::from_millis(4000);
 
+/// `a11y.query` 命令预算：AT-SPI 树遍历整体封顶。
+///
+/// 桥接层给每次 D-Bus 调用设了单次 deadline，但逐次上限会被节点数放大；
+/// 没有整条命令预算时，`serve_connection` 在状态锁内 await dispatch，超大树的
+/// 累计等待或连续慢应答仍会把其它业务命令挡在锁外。低于 CLI 的 5s 预算。
+pub const A11Y_QUERY_BUDGET: Duration = Duration::from_millis(4000);
+
 /// 空槽的按需重试次数上限。
 ///
 /// 会话组件（Shell 扩展、portal、`/dev/uinput` 权限）常晚于 daemon 就绪，
@@ -397,6 +404,8 @@ pub struct Daemon {
     pub window_op_budget: Duration,
     /// 输入注入命令预算（默认取 [`INPUT_COMMAND_BUDGET`]；测试可缩短）。
     pub input_budget: Duration,
+    /// 无障碍查询命令预算（默认取 [`A11Y_QUERY_BUDGET`]；测试可缩短）。
+    pub a11y_query_budget: Duration,
     /// 无障碍动作命令预算（默认取 [`A11Y_ACTION_BUDGET`]；测试可缩短）。
     pub a11y_action_budget: Duration,
     /// 事件归一化管线是否已启动（首次 `events subscribe` 时惰性装配；
@@ -495,6 +504,7 @@ impl Daemon {
             subscriptions: Vec::new(),
             window_op_budget: WINDOW_OP_BUDGET,
             input_budget: INPUT_COMMAND_BUDGET,
+            a11y_query_budget: A11Y_QUERY_BUDGET,
             a11y_action_budget: A11Y_ACTION_BUDGET,
             event_pipeline_started: false,
         };
@@ -1383,6 +1393,7 @@ mod tests {
             subscriptions: Vec::new(),
             window_op_budget: WINDOW_OP_BUDGET,
             input_budget: INPUT_COMMAND_BUDGET,
+            a11y_query_budget: A11Y_QUERY_BUDGET,
             a11y_action_budget: A11Y_ACTION_BUDGET,
             event_pipeline_started: false,
         }

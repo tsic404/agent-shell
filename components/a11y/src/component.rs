@@ -155,11 +155,13 @@ impl A11yComponent for AtSpiComponent {
 #[async_trait]
 impl A11yOps for AtSpiComponent {
     async fn locate(&self, target: &SemanticTarget) -> Result<Vec<ElementNode>> {
+        self.bridge.clear_in_flight_node();
         self.prepare_tree().await?;
         self.locator().locate(target).await
     }
 
     async fn locate_by_path(&self, bus: Option<&str>, path: &str) -> Result<ElementNode> {
+        self.bridge.clear_in_flight_node();
         self.prepare_tree().await?;
         self.locator().locate_by_path(bus, path).await
     }
@@ -167,5 +169,9 @@ impl A11yOps for AtSpiComponent {
     async fn click(&self, element: &ElementNode, pointer: &dyn PointerInput) -> Result<()> {
         self.prepare_tree().await?;
         self.actions().click(element, pointer).await
+    }
+
+    fn in_flight_node(&self) -> Option<(String, String)> {
+        self.bridge.in_flight_node()
     }
 }

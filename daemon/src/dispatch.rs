@@ -982,10 +982,38 @@ async fn a11y_query(d: &Daemon, req: &Request) -> RpcResult {
         parent_role: None,
         parent_name: None,
     };
-    let nodes = component.locate(&target).await.map_err(|e| match e {
-        AgentShellError::BackendUnavailable(msg) => (RpcErrorCode::BackendUnavailable, msg),
-        other => (RpcErrorCode::BackendError, other.to_string()),
-    })?;
+    // C-154：桥接层给每次 AT-SPI 调用设了单次 deadline，但逐次上限会被节点数
+    // 放大；整条遍历仍需命令预算——本函数在 `serve_connection` 的状态锁内
+    // await，超预算的查询会把其它业务命令挡在锁外。
+    let budget = d.a11y_query_budget;
+    let nodes = match tokio::time::timeout(budget, component.locate(&target)).await {
+        Ok(result) => result.map_err(|e| match e {
+            AgentShellError::BackendUnavailable(msg) => (RpcErrorCode::BackendUnavailable, msg),
+            AgentShellError::Timeout(msg) => (RpcErrorCode::BackendError, msg),
+            other => (RpcErrorCode::BackendError, other.to_string()),
+        })?,
+        Err(_) => {
+            let in_flight = component
+                .in_flight_node()
+                .map(|(bus, path)| format!("{bus} {path}"))
+                .unwrap_or_else(|| "none recorded".to_string());
+            tracing::warn!(
+                ?target,
+                in_flight = %in_flight,
+                budget_ms = budget.as_millis() as u64,
+                "a11y.query exceeded its command budget; the AT-SPI traversal is not progressing"
+            );
+            return Err((
+                RpcErrorCode::BackendError,
+                format!(
+                    "a11y.query did not complete within {}ms: the AT-SPI tree traversal is not \
+                     progressing (in-flight node: {in_flight}); run `agent-shell doctor` for the \
+                     current backend state",
+                    budget.as_millis()
+                ),
+            ));
+        }
+    };
     let elements = nodes
         .into_iter()
         .map(|n| A11yElementResult {
@@ -3411,6 +3439,78 @@ mod tests {
             "click must be dispatched with (bus, path) tuple"
         );
     }
+
+    /// 不回话的 a11y 组件：`locate` 进入后登记一次，然后永不返回。
+    struct HangingA11y {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait]
+    impl A11yOps for HangingA11y {
+        async fn locate(
+            &self,
+            _target: &SemanticTarget,
+        ) -> agent_shell_core::error::Result<Vec<ElementNode>> {
+            if let Some(tx) = self.entered.lock().take() {
+                let _ = tx.send(());
+            }
+            std::future::pending::<()>().await;
+            Ok(vec![])
+        }
+
+        async fn locate_by_path(
+            &self,
+            _bus: Option<&str>,
+            _path: &str,
+        ) -> agent_shell_core::error::Result<ElementNode> {
+            Err(AgentShellError::NotImplemented("hanging a11y".into()))
+        }
+
+        async fn click(
+            &self,
+            _element: &ElementNode,
+            _pointer: &dyn agent_shell_a11y::PointerInput,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a11y_query_fails_within_budget_when_a_node_never_answers() {
+        // 不回话节点必须在自身命令预算内以错误回包：CLI 5s 放弃后 daemon 的
+        // 查询 future 继续执行是本缺陷的现场。
+        let mut d = test_daemon().await;
+        d.a11y_query_budget = Duration::from_millis(60);
+        let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel();
+        d.a11y = Some(std::sync::Arc::new(HangingA11y {
+            entered: Mutex::new(Some(entered_tx)),
+        }) as std::sync::Arc<dyn A11yOps>);
+        let started = std::time::Instant::now();
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_QUERY, Some(json!({"role": "pushButton"}))),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(entered_rx.try_recv(), Ok(())),
+            "the hanging traversal must actually run"
+        );
+        let err = resp
+            .error
+            .expect("a hung traversal must be an error response");
+        assert_eq!(err.code, RpcErrorCode::BackendError as i32);
+        assert!(
+            err.message.contains("did not complete within"),
+            "budget error must name the budget: {}",
+            err.message
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "query must fail on its own budget, not the caller's 5s: {elapsed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn events_subscribe_returns_subscriber_id() {
         let (daemon, _sandbox) = test_daemon().await.into_parts();
