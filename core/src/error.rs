@@ -62,6 +62,16 @@ pub enum AgentShellError {
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
 
+impl AgentShellError {
+    /// 是否超时（对端在给定 deadline 内没有应答）。
+    ///
+    /// 降级链据此区分「节点不可读、可跳过」与「节点不回话」——后者继续遍历
+    /// 会把单条命令拖过命令预算并掩盖后端故障。
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+}
+
 /// 便捷别名：所有可能失败的组件方法统一返回此类型。
 pub type Result<T, E = AgentShellError> = std::result::Result<T, E>;
 

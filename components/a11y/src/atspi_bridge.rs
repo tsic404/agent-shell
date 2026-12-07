@@ -49,6 +49,18 @@ pub const GET_ADDRESS_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// 防对端挂死（socket 存在但无人 accept/认证）。
 pub const BUS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// 单次 AT-SPI 方法/属性调用上限。
+///
+/// 对端工具包挂死时不会回包，zbus 默认无限等待；遍历链上任何一次这样的等待
+/// 都会把整条 `a11y.query` 拖到 CLI 预算之外并占住 daemon 状态锁。健康调用是
+/// 毫秒级，这里给繁忙工具包留出余量，仍远低于 4s 命令预算。
+pub const ATSPI_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// a11y 连接的兜底调用上限（高于 [`ATSPI_CALL_TIMEOUT`]）：只防极少数未包装
+/// 的裸调用永久等待。按 1.5s 先分类为 [`AgentShellError::Timeout`] 的包装层
+/// 必须赢下竞速，遍历才能把「对端不回话」与「节点不可读」分开处理。
+pub const ATSPI_CONNECTION_METHOD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// 会话 AT-SPI 启用态（`org.a11y.Status`）。
 ///
 /// 工具包（Qt/GTK）据此判定「是否有人消费无障碍」，决定是否向 a11y bus 注册
@@ -89,6 +101,9 @@ pub struct AtspiBridge {
 struct BridgeInner {
     conn: tokio::sync::RwLock<Option<zbus::Connection>>,
     session: tokio::sync::RwLock<Option<zbus::Connection>>,
+    /// 当前遍历节点 `(bus_name, path)`：查询预算超时时 daemon 据此指出卡在
+    /// 哪个节点（超时本身由每次调用的 deadline 分类，不改变查询结果契约）。
+    in_flight: std::sync::Mutex<Option<(String, String)>>,
 }
 
 impl BridgeInner {
@@ -96,6 +111,7 @@ impl BridgeInner {
         Self {
             conn: tokio::sync::RwLock::new(None),
             session: tokio::sync::RwLock::new(None),
+            in_flight: std::sync::Mutex::new(None),
         }
     }
 }
@@ -128,6 +144,35 @@ impl AtspiBridge {
     /// 共享连接槽位的克隆构造（component.rs 的 Arc 包装用）。
     pub fn clone_bridge(&self) -> Self {
         self.clone()
+    }
+
+    /// 记录当前正在枚举的节点（遍历入口处调用）。
+    fn note_in_flight_node(&self, bus_name: &str, path: &str) {
+        if let Ok(mut slot) = self.inner.in_flight.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|(bus, node_path)| bus == bus_name && node_path == path)
+            {
+                return;
+            }
+            *slot = Some((bus_name.to_string(), path.to_string()));
+        }
+    }
+
+    /// 当前（或最近一次被取消的）遍历节点；查询预算超时时用于定位。
+    pub fn in_flight_node(&self) -> Option<(String, String)> {
+        self.inner
+            .in_flight
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// 开始新一次查询/动作前清空，避免把上一次的节点记到本次超时里。
+    pub fn clear_in_flight_node(&self) {
+        if let Ok(mut slot) = self.inner.in_flight.lock() {
+            *slot = None;
+        }
     }
 
     /// session bus 连接（惰性建立 + 失效重连）。
@@ -167,14 +212,20 @@ impl AtspiBridge {
             .await
             .map_err(|e| AgentShellError::DBus(format!("org.a11y.Status proxy: {e}")))?;
         Ok(SessionA11yStatus {
-            is_enabled: proxy
-                .get_property::<bool>("IsEnabled")
-                .await
-                .unwrap_or(false),
-            screen_reader_enabled: proxy
-                .get_property::<bool>("ScreenReaderEnabled")
-                .await
-                .unwrap_or(false),
+            is_enabled: call_bounded(
+                proxy.get_property::<bool>("IsEnabled"),
+                SESSION_CALL_TIMEOUT,
+                "org.a11y.Status.IsEnabled",
+            )
+            .await
+            .unwrap_or(false),
+            screen_reader_enabled: call_bounded(
+                proxy.get_property::<bool>("ScreenReaderEnabled"),
+                SESSION_CALL_TIMEOUT,
+                "org.a11y.Status.ScreenReaderEnabled",
+            )
+            .await
+            .unwrap_or(false),
         })
     }
 
@@ -203,18 +254,22 @@ impl AtspiBridge {
         let mut wrote = false;
         let mut last_err = None;
         for prop in ["IsEnabled", "ScreenReaderEnabled"] {
-            match props
-                .call::<_, _, ()>(
+            // 置位同样在查询链上（枚举前置位），写属性不能无限等待挂死的 session bus。
+            match call_bounded(
+                props.call::<_, _, ()>(
                     "Set",
                     &(STATUS_IFACE, prop, zbus::zvariant::Value::Bool(true)),
-                )
-                .await
+                ),
+                SESSION_CALL_TIMEOUT,
+                "org.a11y.Status.Set",
+            )
+            .await
             {
                 Ok(()) => wrote = true,
                 Err(e) => {
                     // 单个属性缺失不致命（不同 at-spi2 版本属性集不同），
                     // 但两个都写不进来说明无法启用——如实上抛。
-                    tracing::debug!(prop, "org.a11y.Status set failed: {e}");
+                    tracing::debug!(prop, %e, "org.a11y.Status set failed");
                     last_err = Some(e);
                 }
             }
@@ -228,8 +283,52 @@ impl AtspiBridge {
         }
     }
 
-    fn err<T>(r: zbus::Result<T>, what: &'static str) -> Result<T> {
-        r.map_err(|e| map_call_error(e, what))
+    /// 有界 AT-SPI 调用：超时归一为 [`AgentShellError::Timeout`]。
+    ///
+    /// 超时在 WARN 里带上总线名、对象路径和方法——daemon 日志据此指出卡在
+    /// 哪个节点（缺陷现场是超时窗口内没有任何原文）。
+    async fn call_atspi_within<T, E, F>(
+        deadline: std::time::Duration,
+        bus_name: &str,
+        path: &str,
+        what: &'static str,
+        fut: F,
+    ) -> Result<T>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: Into<zbus::Error>,
+    {
+        match tokio::time::timeout(deadline, fut).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(map_call_error(e.into(), what)),
+            Err(_) => {
+                tracing::warn!(
+                    bus = bus_name,
+                    path,
+                    method = what,
+                    deadline_ms = deadline.as_millis() as u64,
+                    "AT-SPI call missed its deadline; the node is not answering"
+                );
+                Err(AgentShellError::Timeout(format!(
+                    "atspi {what} on {bus_name} {path} did not answer within {}ms",
+                    deadline.as_millis()
+                )))
+            }
+        }
+    }
+
+    /// [`Self::call_atspi_within`] 的生产入口：上限取 [`ATSPI_CALL_TIMEOUT`]。
+    async fn call_atspi<T, E, F>(
+        bus_name: &str,
+        path: &str,
+        what: &'static str,
+        fut: F,
+    ) -> Result<T>
+    where
+        F: Future<Output = std::result::Result<T, E>>,
+        E: Into<zbus::Error>,
+    {
+        Self::call_atspi_within(ATSPI_CALL_TIMEOUT, bus_name, path, what, fut).await
     }
 
     /// 读路径重试：连接层失败时清空连接槽位并整体重试一次。
@@ -304,10 +403,9 @@ impl AtspiBridge {
         B: serde::ser::Serialize + zbus::zvariant::DynamicType,
         R: for<'de> serde::de::Deserialize<'de> + zbus::zvariant::Type,
     {
-        let r: R = proxy
-            .call(method, body)
-            .await
-            .map_err(|e| map_call_error(e, what))?;
+        let bus_name = proxy.destination().to_string();
+        let path = proxy.path().to_string();
+        let r: R = Self::call_atspi(&bus_name, &path, what, proxy.call(method, body)).await?;
         Ok(r)
     }
 
@@ -318,7 +416,8 @@ impl AtspiBridge {
         let p = self
             .proxy_for(bus_name, path, "org.a11y.atspi.Accessible")
             .await?;
-        let v: zbus::zvariant::Value = Self::err(p.get_property("Name").await, "Accessible.Name")?;
+        let v: zbus::zvariant::Value =
+            Self::call_atspi(bus_name, path, "Accessible.Name", p.get_property("Name")).await?;
         Ok(v.try_into().unwrap_or_default())
     }
 
@@ -327,7 +426,8 @@ impl AtspiBridge {
         let p = self
             .proxy_for(bus_name, path, "org.a11y.atspi.Accessible")
             .await?;
-        let count: i32 = Self::err(p.get_property("ChildCount").await, "ChildCount")?;
+        let count: i32 =
+            Self::call_atspi(bus_name, path, "ChildCount", p.get_property("ChildCount")).await?;
         Ok(count)
     }
 
@@ -338,7 +438,8 @@ impl AtspiBridge {
             .await?;
         // 实测 GTK/Qt atspi 返回 `au`（gdbus: ([uint32 x, 0],)），
         // 而非规范文档的 (uu) 双字。
-        let words: Vec<u32> = Self::err(p.call("GetState", &()).await, "GetState")?;
+        let words: Vec<u32> =
+            Self::call_atspi(bus_name, path, "GetState", p.call("GetState", &())).await?;
         let low = words.first().copied().unwrap_or(0);
         let high = words.get(1).copied().unwrap_or(0);
         Ok(AtspiState::from_pair(low, high))
@@ -349,8 +450,9 @@ impl AtspiBridge {
         let p = self
             .proxy_for(bus_name, path, "org.a11y.atspi.Accessible")
             .await?;
-        let code: u32 = Self::err(p.call("GetRole", &()).await, "GetRole")?;
-        let name: String = Self::err(p.call("GetRoleName", &()).await, "GetRoleName")?;
+        let code: u32 = Self::call_atspi(bus_name, path, "GetRole", p.call("GetRole", &())).await?;
+        let name: String =
+            Self::call_atspi(bus_name, path, "GetRoleName", p.call("GetRoleName", &())).await?;
         Ok(AtspiRole { code, name })
     }
 
@@ -359,10 +461,13 @@ impl AtspiBridge {
         let p = self
             .proxy_for(bus_name, path, "org.a11y.atspi.Component")
             .await?;
-        let (x, y, width, height): (i32, i32, i32, i32) = Self::err(
-            p.call("GetExtents", &(COORD_TYPE_SCREEN,)).await,
+        let (x, y, width, height): (i32, i32, i32, i32) = Self::call_atspi(
+            bus_name,
+            path,
             "Component.GetExtents",
-        )?;
+            p.call("GetExtents", &(COORD_TYPE_SCREEN,)),
+        )
+        .await?;
         Ok(Rect {
             x,
             y,
@@ -377,6 +482,7 @@ impl AtspiBridge {
     /// 全树 DFS 是 O(节点数) 次 D-Bus 往返，可能把单条命令拖过 C-154 预算。
     /// 路径无效/对象已销毁时返回错误，由调用方决定回退语义。
     pub async fn element_node_at(&self, bus_name: &str, path: &str) -> Result<ElementNode> {
+        self.note_in_flight_node(bus_name, path);
         let states = self.get_state(bus_name, path).await?;
         if states.contains(AtspiState::DEFUNCT) {
             return Err(AgentShellError::WindowNotFound(format!(
@@ -401,45 +507,47 @@ impl AtspiBridge {
         let p = self
             .proxy_for(bus_name, path, "org.a11y.atspi.Accessible")
             .await?;
-        let (bus, opath): (String, OwnedObjectPath) = Self::err(
-            p.call("GetChildAtIndex", &(index,)).await,
+        let (bus, opath): (String, OwnedObjectPath) = Self::call_atspi(
+            bus_name,
+            path,
             "GetChildAtIndex",
-        )?;
+            p.call("GetChildAtIndex", &(index,)),
+        )
+        .await?;
         Ok((bus, opath.to_string()))
     }
 
-    /// 应用是否实现了某接口（Introspect 探测接口列表；D-Bus 不可达
-    /// 时返回 false——能力探测不产生硬错误）。
-    pub async fn has_interface_public(&self, bus_name: &str, path: &str, interface: &str) -> bool {
-        let Ok(path_obj) = zbus::zvariant::ObjectPath::try_from(path) else {
-            return false;
-        };
-        let Ok(conn) = self.conn().await else {
-            return false;
-        };
+    /// 接口探测（严格版）：D-Bus 调用失败按错误返回。
+    ///
+    /// 遍历链据此区分「节点不可读」与「对端不回话」——超时必须整体失败，不能
+    /// 把挂死节点当成「没有该接口」而返回部分结果。能力探测用
+    /// [`Self::has_interface_public`]。
+    async fn has_interface_checked(
+        &self,
+        bus_name: &str,
+        path: &str,
+        interface: &str,
+    ) -> Result<bool> {
+        let path_obj = zbus::zvariant::ObjectPath::try_from(path)
+            .map_err(|e| AgentShellError::DBus(format!("proxy path: {e}")))?;
+        let conn = self.conn().await?;
         let proxy = zbus::fdo::IntrospectableProxy::builder(&conn)
             .destination(bus_name)
-            .and_then(|b| b.path(path_obj));
-        let Ok(proxy) = proxy else { return false };
-        let Ok(proxy) = proxy.build().await else {
-            return false;
-        };
-        match proxy.introspect().await {
-            // 实测 XML 形如 <interface name=\"org.a11y.atspi.Application\">
-            // （busctl 返回值内引号被转义；gdbus 解析后为普通引号），
-            // 两种形态都匹配。
-            //
-            // 已知风险（审查记录）：这是对 Introspect XML 文本的字符串
-            // 匹配，非严格 XML 解析——理论上注解/文档字符串里若出现
-            // `interface name="<名>"` 字样会误报。可接受原因：接口名是
-            // 本模块内的编译期字面量、目标 XML 由 at-spi 实现（Qt/GTK）
-            // 生成且不含此类文本；引入完整 XML 解析器的复杂度不成比例。
-            Ok(xml) => {
-                xml.contains(&format!("interface name=\\\"{interface}\\\""))
-                    || xml.contains(&format!("interface name=\"{interface}\""))
-            }
-            Err(_) => false,
-        }
+            .and_then(|b| b.path(path_obj))
+            .map_err(|e| AgentShellError::DBus(format!("proxy path: {e}")))?
+            .build()
+            .await
+            .map_err(|e| AgentShellError::DBus(format!("proxy Introspectable: {e}")))?;
+        let xml = Self::call_atspi(bus_name, path, "Introspect", proxy.introspect()).await?;
+        Ok(interface_declared(&xml, interface))
+    }
+
+    /// 应用是否实现了某接口（Introspect 探测；D-Bus 不可达时返回 false——
+    /// 能力探测不产生硬错误）。
+    pub async fn has_interface_public(&self, bus_name: &str, path: &str, interface: &str) -> bool {
+        self.has_interface_checked(bus_name, path, interface)
+            .await
+            .unwrap_or(false)
     }
 
     // ───────────────────── 设计 §14.2 三入口 ─────────────────────
@@ -453,19 +561,32 @@ impl AtspiBridge {
 
     /// [`Self::list_applications`] 本体（无重试，避免与包装层互相递归）。
     async fn list_applications_once(&self) -> Result<Vec<ApplicationNode>> {
+        self.note_in_flight_node(REGISTRY_SERVICE, ROOT_PATH);
         let count = self.child_count(REGISTRY_SERVICE, ROOT_PATH).await?;
         let mut apps = Vec::with_capacity(count.max(0) as usize);
         for i in 0..count {
             let (bus, path) = self.child_at(REGISTRY_SERVICE, ROOT_PATH, i).await?;
             // 首个子引用可能是 Registry 自身（bus == registry 服务总线），
             // 其 Name 属性为空且无 Application 接口，跳过。
-            if !self
-                .has_interface_public(&bus, &path, "org.a11y.atspi.Application")
+            match self
+                .has_interface_checked(&bus, &path, "org.a11y.atspi.Application")
                 .await
             {
-                continue;
+                Ok(true) => {}
+                Ok(false) => continue,
+                // 能力探测的普通失败只损失该应用；超时是对端不回话，继续遍历
+                // 会把整条查询拖过预算并掩盖后端故障。
+                Err(e) if e.is_timeout() => return Err(e),
+                Err(e) => {
+                    tracing::debug!(%bus, %path, "atspi application probe failed, skipping: {e}");
+                    continue;
+                }
             }
-            let name = self.get_name(&bus, &path).await.unwrap_or_default();
+            let name = match self.get_name(&bus, &path).await {
+                Ok(name) => name,
+                Err(e) if e.is_timeout() => return Err(e),
+                Err(_) => String::new(),
+            };
             let pid = self.pid_of(&bus).await;
             apps.push(ApplicationNode {
                 bus_name: bus,
@@ -478,11 +599,21 @@ impl AtspiBridge {
     }
 
     /// 经 DBus daemon 解析总线名的进程 PID。
+    ///
+    /// 有单次调用上限；失败只损失 PID 元数据（不参与查询结果元素），
+    /// 不改写遍历的失败语义。
     async fn pid_of(&self, bus_name: &str) -> Option<u32> {
         let bus: zbus::names::BusName = bus_name.try_into().ok()?;
         let conn = self.conn().await.ok()?;
         let dbus = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
-        dbus.get_connection_unix_process_id(bus).await.ok()
+        Self::call_atspi(
+            bus_name,
+            "/org/freedesktop/DBus",
+            "GetConnectionUnixProcessID",
+            dbus.get_connection_unix_process_id(bus),
+        )
+        .await
+        .ok()
     }
 
     /// 获取指定 PID 的无障碍树（应用根节点）。
@@ -503,12 +634,15 @@ impl AtspiBridge {
     /// 节点，而非让整棵树枚举失败：与 [`Self::children`] 同口径，语义定位的
     /// 搜索空间只损失不可读节点。
     pub async fn app_windows(&self, app: &ApplicationNode) -> Result<Vec<WindowNode>> {
+        self.note_in_flight_node(&app.bus_name, &app.path);
         let count = self.child_count(&app.bus_name, &app.path).await?;
         let mut windows = Vec::new();
         for i in 0..count {
             let (bus, path) = self.child_at(&app.bus_name, &app.path, i).await?;
             let states = match self.get_state(&bus, &path).await {
                 Ok(s) => s,
+                // 超时 = 对端不回话，必须整体失败；其余读失败按既有降级跳过。
+                Err(e) if e.is_timeout() => return Err(e),
                 Err(e) => {
                     tracing::debug!(%bus, %path, "atspi node state unavailable, skipping: {e}");
                     continue;
@@ -519,6 +653,7 @@ impl AtspiBridge {
             }
             let role = match self.get_role(&bus, &path).await {
                 Ok(r) => r,
+                Err(e) if e.is_timeout() => return Err(e),
                 Err(e) => {
                     tracing::debug!(%bus, %path, "atspi node role unavailable, skipping: {e}");
                     continue;
@@ -528,7 +663,11 @@ impl AtspiBridge {
                 // 23 = FRAME, 69 = WINDOW（AtspiRoleType）
                 continue;
             }
-            let name = self.get_name(&bus, &path).await.unwrap_or_default();
+            let name = match self.get_name(&bus, &path).await {
+                Ok(name) => name,
+                Err(e) if e.is_timeout() => return Err(e),
+                Err(_) => String::new(),
+            };
             windows.push(WindowNode {
                 bus_name: bus,
                 path,
@@ -584,11 +723,13 @@ impl AtspiBridge {
 
     /// 把 WindowNode 提升为可搜索的 ElementNode 视图。
     pub async fn window_as_element(&self, window: &WindowNode) -> Result<ElementNode> {
+        self.note_in_flight_node(&window.bus_name, &window.path);
         let role = self.get_role(&window.bus_name, &window.path).await?;
-        let name = self
-            .get_name(&window.bus_name, &window.path)
-            .await
-            .unwrap_or_default();
+        let name = match self.get_name(&window.bus_name, &window.path).await {
+            Ok(name) => name,
+            Err(e) if e.is_timeout() => return Err(e),
+            Err(_) => String::new(),
+        };
         Ok(ElementNode {
             bus_name: window.bus_name.clone(),
             path: window.path.clone(),
@@ -606,13 +747,16 @@ impl AtspiBridge {
 
     /// [`Self::children`] 本体（无重试）。
     async fn children_once(&self, node: &ElementNode) -> Result<Vec<ElementNode>> {
+        self.note_in_flight_node(&node.bus_name, &node.path);
         let count = self.child_count(&node.bus_name, &node.path).await?;
         let mut out = Vec::new();
         for i in 0..count {
             let (bus, path) = self.child_at(&node.bus_name, &node.path, i).await?;
             let states = match self.get_state(&bus, &path).await {
                 Ok(s) => s,
-                // 子节点可能已销毁（DEFUNCT 前 race），跳过而非整体失败
+                // 子节点可能已销毁（DEFUNCT 前 race），跳过而非整体失败；
+                // 超时是对端不回话，必须整体失败（不引入部分结果契约）。
+                Err(e) if e.is_timeout() => return Err(e),
                 Err(_) => continue,
             };
             if states.contains(AtspiState::DEFUNCT) {
@@ -621,6 +765,7 @@ impl AtspiBridge {
             let (role, name) =
                 match tokio::try_join!(self.get_role(&bus, &path), self.get_name(&bus, &path)) {
                     Ok((r, n)) => (r, n),
+                    Err(e) if e.is_timeout() => return Err(e),
                     Err(_) => continue,
                 };
             out.push(ElementNode {
@@ -881,7 +1026,8 @@ async fn dial_a11y(session: &zbus::Connection) -> Result<zbus::Connection> {
 /// 但对端挂死时不能无限等待）。
 async fn dial(address: &str) -> std::result::Result<zbus::Connection, String> {
     let builder = zbus::connection::Builder::address(address)
-        .map_err(|e| format!("a11y bus addr {address}: {e}"))?;
+        .map_err(|e| format!("a11y bus addr {address}: {e}"))?
+        .method_timeout(ATSPI_CONNECTION_METHOD_TIMEOUT);
     tokio::time::timeout(BUS_CONNECT_TIMEOUT, builder.build())
         .await
         .map_err(|_| format!("a11y bus dial timed out: {address}"))?
@@ -979,6 +1125,20 @@ fn is_connection_loss(e: &zbus::Error) -> bool {
         e,
         zbus::Error::InputOutput(_) | zbus::Error::Connection(..) | zbus::Error::Handshake(_)
     )
+}
+
+/// Introspect XML 是否声明了某接口。
+///
+/// 实测 XML 形如 `<interface name=\"org.a11y.atspi.Application\">`
+/// （busctl 返回值内引号被转义；gdbus 解析后为普通引号），两种形态都匹配。
+///
+/// 已知风险（审查记录）：这是对 Introspect XML 文本的字符串匹配，非严格
+/// XML 解析——理论上注解/文档字符串里若出现 `interface name="<名>"` 字样会
+/// 误报。可接受原因：接口名是本模块内的编译期字面量、目标 XML 由 at-spi
+/// 实现（Qt/GTK）生成且不含此类文本；引入完整 XML 解析器的复杂度不成比例。
+fn interface_declared(xml: &str, interface: &str) -> bool {
+    xml.contains(&format!("interface name=\\\"{interface}\\\""))
+        || xml.contains(&format!("interface name=\"{interface}\""))
 }
 
 /// 有界 D-Bus 方法调用：超时或总线错误统一归一为 [`AgentShellError::BackendUnavailable`]。
@@ -1357,5 +1517,30 @@ mod tests {
         assert!(s(true, false).is_active());
         assert!(s(false, true).is_active());
         assert!(s(true, true).is_active());
+    }
+
+    /// 单次调用 deadline：不回话的对端必须在自身预算内失败，错误里点名节点。
+    ///
+    /// 用永不完成的 future 模拟挂死节点；断言分类是 Timeout（遍历据此整体
+    /// 失败），而不是普通 D-Bus 错误（会被降级成「节点不可读」跳过）。
+    #[tokio::test]
+    async fn call_deadline_fails_with_node_context_when_peer_never_answers() {
+        let err = AtspiBridge::call_atspi_within(
+            std::time::Duration::from_millis(20),
+            ":1.42",
+            "/org/a11y/atspi/accessible/7",
+            "Accessible.Name",
+            std::future::pending::<zbus::Result<String>>(),
+        )
+        .await
+        .expect_err("a pending call must hit its deadline");
+        assert!(err.is_timeout(), "expected timeout, got {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(":1.42")
+                && msg.contains("/org/a11y/atspi/accessible/7")
+                && msg.contains("Accessible.Name"),
+            "timeout must name the node and method: {msg}"
+        );
     }
 }

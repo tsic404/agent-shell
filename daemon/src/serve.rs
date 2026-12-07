@@ -1384,6 +1384,150 @@ mod tests {
         b_task.abort();
     }
 
+    /// 不回话的 a11y 组件：`a11y.query` 的遍历进入后挂住，直到预算耗尽。
+    struct HungQueryA11y {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl agent_shell_a11y::A11yOps for HungQueryA11y {
+        async fn locate(
+            &self,
+            _target: &agent_shell_core::types::SemanticTarget,
+        ) -> agent_shell_core::error::Result<Vec<agent_shell_a11y::ElementNode>> {
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            Ok(Vec::new())
+        }
+
+        async fn locate_by_path(
+            &self,
+            _bus: Option<&str>,
+            _path: &str,
+        ) -> agent_shell_core::error::Result<agent_shell_a11y::ElementNode> {
+            Err(agent_shell_core::error::AgentShellError::NotImplemented(
+                "hung a11y".into(),
+            ))
+        }
+
+        async fn click(
+            &self,
+            _element: &agent_shell_a11y::ElementNode,
+            _pointer: &dyn agent_shell_a11y::PointerInput,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 挂死的 a11y.query 不得扣住 daemon 的请求串行化槽位：查询在自身预算内
+    /// 以错误回包，并发的后续请求必须在同一实例上拿到响应，而不是一起挂死。
+    #[tokio::test]
+    async fn hung_a11y_query_does_not_block_later_requests() {
+        let (mut daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        daemon.a11y_query_budget = Duration::from_millis(50);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        daemon.a11y = Some(Arc::new(HungQueryA11y {
+            entered: Arc::clone(&entered),
+        }) as Arc<dyn agent_shell_a11y::A11yOps>);
+        daemon.install_acceptance_compositor(
+            Arc::new(HungCloseCompositor {
+                entered: Arc::new(tokio::sync::Notify::new()),
+            }),
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            event::EventSource::MutterExtension,
+        );
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+
+        // 连接 A：a11y.query 进入遍历后挂住，直到预算耗尽才返回错误。
+        let (a_server, a_client) = tokio::io::duplex(4096);
+        let (a_reader, a_writer) = tokio::io::split(a_server);
+        let a_daemon = Arc::clone(&daemon);
+        let a_gate = gate.clone();
+        let a_task = tokio::spawn(async move {
+            serve_stream(
+                &a_daemon,
+                &a_gate,
+                a_reader,
+                Arc::new(Mutex::new(a_writer)),
+                None,
+                None,
+                false,
+            )
+            .await;
+        });
+        let mut a_client = BufReader::new(a_client);
+        a_client
+            .get_mut()
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a11y.query\",\
+                  \"params\":{\"role\":\"pushButton\"}}\n",
+            )
+            .await
+            .expect("write a11y.query request");
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("query must reach the AT-SPI traversal");
+
+        // 连接 B：A 仍占用串行化槽位时发起，必须在预算耗尽后拿到响应。
+        let (b_server, b_client) = tokio::io::duplex(4096);
+        let (b_reader, b_writer) = tokio::io::split(b_server);
+        let b_daemon = Arc::clone(&daemon);
+        let b_gate = gate.clone();
+        let b_task = tokio::spawn(async move {
+            serve_stream(
+                &b_daemon,
+                &b_gate,
+                b_reader,
+                Arc::new(Mutex::new(b_writer)),
+                None,
+                None,
+                false,
+            )
+            .await;
+        });
+        let mut b_client = BufReader::new(b_client);
+        b_client
+            .get_mut()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"windows.list\"}\n")
+            .await
+            .expect("write list request");
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), b_client.read_line(&mut line))
+            .await
+            .expect("a later request must not be blocked by the hung a11y.query")
+            .expect("read list response");
+        let list_resp: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("list response json");
+        assert!(
+            list_resp.get("error").is_none(),
+            "later request must succeed: {list_resp}"
+        );
+
+        // A 的 a11y.query 在预算耗尽后以错误响应返回，而不是继续挂住。
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), a_client.read_line(&mut line))
+            .await
+            .expect("a11y.query must return within the budget")
+            .expect("read query response");
+        let query_resp: serde_json::Value =
+            serde_json::from_str(line.trim()).expect("query response json");
+        assert_eq!(
+            query_resp["error"]["code"].as_i64(),
+            Some(RpcErrorCode::BackendError as i64)
+        );
+        assert!(
+            query_resp["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("did not complete"),
+            "timeout message must be user-facing: {query_resp}"
+        );
+
+        a_task.abort();
+        b_task.abort();
+    }
+
     #[tokio::test]
     async fn bind_creates_owner_only_socket() {
         let dir = tempfile::tempdir().expect("tempdir");

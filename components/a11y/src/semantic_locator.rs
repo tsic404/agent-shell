@@ -89,12 +89,13 @@ impl<B: TreeSource> SemanticLocator<B> {
                     match (parent_role, parent_name) {
                         (Some(prole), Some(pname)) => {
                             // 有父约束：先找父，再在父子树内搜目标
-                            let parents =
-                                self.find_elements(&window_el, Some(prole), Some(pname.clone()));
-                            for parent in parents.await {
+                            let parents = self
+                                .find_elements(&window_el, Some(prole), Some(pname.clone()))
+                                .await?;
+                            for parent in parents {
                                 let found = self
                                     .find_elements(&parent, role.as_deref(), name.clone())
-                                    .await;
+                                    .await?;
                                 results.extend(
                                     found
                                         .into_iter()
@@ -109,7 +110,7 @@ impl<B: TreeSource> SemanticLocator<B> {
                             // 无父约束：全窗口搜索
                             let found = self
                                 .find_elements(&window_el, role.as_deref(), name.clone())
-                                .await;
+                                .await?;
                             results.extend(
                                 found
                                     .into_iter()
@@ -212,19 +213,22 @@ impl<B: TreeSource> SemanticLocator<B> {
     ///
     /// `role`/`name` 均可选；两者同时为 `None` 时遍历全树（通配查询，
     /// 由 [`MAX_SEARCH_RESULTS`] 与 [`MAX_TRAVERSE_DEPTH`] 约束）。
+    ///
+    /// 子枚举超时（对端不回话）整体失败，不返回部分结果；其它子枚举失败按
+    /// 既有降级截断该子树。
     pub fn find_elements(
         &self,
         root: &ElementNode,
         role: Option<&str>,
         name: NameFilter,
-    ) -> impl Future<Output = Vec<ElementNode>> + Send + '_ {
+    ) -> impl Future<Output = Result<Vec<ElementNode>>> + Send + '_ {
         let root = root.clone();
         let role = role.map(str::to_string);
         async move {
             let mut out = Vec::new();
             self.search(&root, role.clone(), name.clone(), &mut out, 0)
-                .await;
-            out
+                .await?;
+            Ok(out)
         }
     }
 
@@ -236,17 +240,17 @@ impl<B: TreeSource> SemanticLocator<B> {
         name: Option<String>,
         out: &mut Vec<ElementNode>,
         depth: u8,
-    ) {
+    ) -> Result<()> {
         if depth > MAX_TRAVERSE_DEPTH {
             tracing::warn!(
                 path = %node.path,
                 depth,
                 "a11y tree traversal depth limit reached; truncating"
             );
-            return;
+            return Ok(());
         }
         if out.len() >= MAX_SEARCH_RESULTS {
-            return;
+            return Ok(());
         }
         // name 为精确匹配（审查定案）：语义目标给出的是控件可访问名
         // 全文；子串容忍会误命中前缀重叠的相邻控件（如 "保存" 命中
@@ -258,17 +262,20 @@ impl<B: TreeSource> SemanticLocator<B> {
         }
         let children = match self.bridge.children(node).await {
             Ok(c) => c,
+            // 超时是对端不回话：继续只会把整条命令拖过预算并掩盖后端故障。
+            Err(e) if e.is_timeout() => return Err(e),
             Err(e) => {
                 tracing::debug!(path = %node.path, error = %e, "children fetch failed");
-                return;
+                return Ok(());
             }
         };
         for child in &children {
-            Box::pin(self.search(child, role.clone(), name.clone(), out, depth + 1)).await;
+            Box::pin(self.search(child, role.clone(), name.clone(), out, depth + 1)).await?;
             if out.len() >= MAX_SEARCH_RESULTS {
                 break;
             }
         }
+        Ok(())
     }
 }
 
@@ -374,7 +381,10 @@ mod tests {
         // --all 依赖 (None, None) 真正遍历全树，而非短路返回空。
         let locator = fake_locator();
         let root = element_at("/root", "frame", "win");
-        let found = locator.find_elements(&root, None, None).await;
+        let found = locator
+            .find_elements(&root, None, None)
+            .await
+            .expect("full-tree enumeration must not time out");
         let paths: Vec<&str> = found.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(
             paths,
@@ -396,13 +406,80 @@ mod tests {
         let root = element_at("/root", "frame", "win");
         let found = locator
             .find_elements(&root, Some("push button"), None)
-            .await;
+            .await
+            .expect("filtered search must not time out");
         let paths: Vec<&str> = found.iter().map(|n| n.path.as_str()).collect();
         assert_eq!(
             paths,
             vec!["/root/btn1", "/root/btn2"],
             "role filter must still apply: {found:?}"
         );
+    }
+
+    /// 子枚举恒失败的单窗口树源：区分「超时」与普通读失败的遍历边界。
+    struct FailingChildren {
+        is_timeout: bool,
+    }
+
+    #[async_trait]
+    impl TreeSource for FailingChildren {
+        async fn all_windows(&self) -> Result<Vec<WindowNode>> {
+            Ok(vec![WindowNode {
+                bus_name: ":1.0".into(),
+                path: "/win".into(),
+                name: "win".into(),
+                states: AtspiState(0),
+            }])
+        }
+
+        async fn window_as_element(&self, _window: &WindowNode) -> Result<ElementNode> {
+            Ok(element_at("/win", "frame", "win"))
+        }
+
+        async fn children(&self, _node: &ElementNode) -> Result<Vec<ElementNode>> {
+            if self.is_timeout {
+                Err(AgentShellError::Timeout(
+                    "atspi ChildCount on :1.0 /win did not answer within 1500ms".into(),
+                ))
+            } else {
+                Err(AgentShellError::DBus(
+                    "atspi ChildCount: object gone".into(),
+                ))
+            }
+        }
+    }
+
+    fn unfiltered_target() -> SemanticTarget {
+        SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn locate_fails_when_child_enumeration_times_out() {
+        // 不回话节点必须让整条查询失败：把超时折成「没找到」会掩盖后端故障，
+        // 也让 daemon 侧查询预算失去意义。
+        let locator = SemanticLocator::new(FailingChildren { is_timeout: true });
+        let err = locator
+            .locate(&unfiltered_target())
+            .await
+            .expect_err("a timed-out node must fail the whole query");
+        assert!(err.is_timeout(), "expected a timeout error, got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn locate_keeps_partial_results_when_child_read_fails_without_timeout() {
+        // 既有降级不变：普通读失败（节点已销毁/实现不完整）只截断该子树。
+        let locator = SemanticLocator::new(FailingChildren { is_timeout: false });
+        let found = locator
+            .locate(&unfiltered_target())
+            .await
+            .expect("non-timeout child failures remain degradations");
+        let paths: Vec<&str> = found.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(paths, vec!["/win"], "only the unreadable subtree is lost");
     }
 
     /// 直接读取型假源：统计全树入口调用次数。
