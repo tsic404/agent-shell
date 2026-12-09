@@ -41,12 +41,13 @@ pub const EVAL_DISABLED_HINT_PRE47: &str =
 /// GNOME 47+ Eval 不可用提示。
 ///
 /// 47 起 `org.gnome.shell developer-tools` gsettings key 被移除（实测
-/// `No such key "developer-tools"`），旧文案不可执行——改为指向 Shell
-/// Extension（`agent-shell-bridge@tsic.top`）安装/启用路径（§8.4
-/// 推荐生产路径）。
+/// `No such key "developer-tools"`），旧文案不可执行。这里只指出 47+ 的
+/// 唯一通道是 Shell Extension；安装/启用/会话装载的下一步由
+/// [`crate::install::unavailable_recovery`] 按真实状态给出，避免扩展已
+/// enabled 时仍提示「install & enable」（§8.4 双路径降级诊断）。
 pub const EVAL_DISABLED_HINT_47PLUS: &str =
-    "org.gnome.Shell.Eval unavailable (GNOME 47+ removed the \
-     developer-tools key; install & enable the Shell Extension: agent-shell-bridge@tsic.top)";
+    "org.gnome.Shell.Eval unavailable (GNOME 47+ removed the developer-tools key; \
+     window semantics require the Shell Extension: agent-shell-bridge@tsic.top)";
 
 /// 按 GNOME 版本选择 Eval 禁用提示文案（§8.4 双路径降级诊断）。
 ///
@@ -173,8 +174,10 @@ mod tests {
     fn eval_disabled_hint_47plus_points_to_extension() {
         // 47+ 已移除 developer-tools key，提示必须指向 Extension 且不得
         // 出现旧 gsettings 指令（不可执行）；<47 保留原 gsettings 文案。
+        // 47+ 也不再预设「未安装」：安装/启用/会话装载由真值分类给出。
         assert!(EVAL_DISABLED_HINT_47PLUS.contains(EXTENSION_ID));
         assert!(!EVAL_DISABLED_HINT_47PLUS.contains("developer-tools true"));
+        assert!(!EVAL_DISABLED_HINT_47PLUS.contains("install & enable"));
         assert!(EVAL_DISABLED_HINT_PRE47.contains("developer-tools true"));
     }
 }

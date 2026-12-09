@@ -12,7 +12,7 @@ use agent_shell_core::fallback::DBUS_CALL_TIMEOUT;
 use serde_json::Value;
 use zbus::{Connection, MessageStream};
 
-use crate::error::{MutterError, Result, AGENTSHELL_IFACE, AGENTSHELL_PATH, EXTENSION_ID};
+use crate::error::{MutterError, Result, AGENTSHELL_IFACE, AGENTSHELL_PATH};
 use crate::eval::parse;
 
 /// org.gnome.Shell.AgentShell proxy（extension.js 注册的接口）。
@@ -73,10 +73,18 @@ impl ExtensionRunner {
         Self { conn }
     }
 
+    /// 方法调用失败：只描述通道/调用事实，不预设安装动作。
+    ///
+    /// 扩展可能已安装且 enabled，只是当前会话未装载；恢复动作由调用方按
+    /// [`crate::install::unavailable_recovery`] 分类给出。
     fn proxy_err(e: impl std::fmt::Display) -> MutterError {
+        MutterError::Extension(format!("{AGENTSHELL_IFACE} call failed: {e}"))
+    }
+
+    /// 探测失败：对象路径未注册（未安装/未启用/当前会话未装载都可能）。
+    fn probe_err(e: impl std::fmt::Display) -> MutterError {
         MutterError::Extension(format!(
-            "{AGENTSHELL_IFACE} call failed: {e} \
-             (install & enable extension `{EXTENSION_ID}`)"
+            "{AGENTSHELL_IFACE} is not registered at {AGENTSHELL_PATH}: {e}"
         ))
     }
 
@@ -100,7 +108,8 @@ impl ExtensionRunner {
     /// 探测：introspect 总线名是否在位（只读、无副作用）。
     ///
     /// 用 introspect 而非真实方法调用——探测不应触发窗口枚举这类
-    /// 有实际代价的操作。
+    /// 有实际代价的操作。失败只报「对象路径未注册」的事实，安装/启用/
+    /// 会话装载的区分留给上层结合安装真值判定。
     pub async fn probe(&self) -> Result<()> {
         let node = zbus::fdo::IntrospectableProxy::builder(&self.conn)
             .destination("org.gnome.Shell.AgentShell")
@@ -109,8 +118,15 @@ impl ExtensionRunner {
             .expect("static object path")
             .build()
             .await
-            .map_err(Self::proxy_err)?;
-        let xml = Self::bounded(DBUS_CALL_TIMEOUT, "Introspect", node.introspect()).await?;
+            .map_err(Self::probe_err)?;
+        let xml = match tokio::time::timeout(DBUS_CALL_TIMEOUT, node.introspect()).await {
+            Ok(result) => result.map_err(Self::probe_err)?,
+            Err(_) => {
+                return Err(MutterError::Timeout(format!(
+                    "Introspect did not answer within {DBUS_CALL_TIMEOUT:?}"
+                )))
+            }
+        };
         if xml.contains(AGENTSHELL_IFACE) {
             Ok(())
         } else {
@@ -231,6 +247,21 @@ impl ExtensionRunner {
             inner: tokio::sync::Mutex::new(stream),
         }))
     }
+}
+
+/// 当前图形会话是否已注册 `org.gnome.Shell.AgentShell`（doctor 扩展行真值）。
+///
+/// 与合成器装配共用同一只读 introspect：扩展可能已安装并 user-enabled，
+/// 但当前会话没有装载它。`enabled` 只说明下次会话会加载，不能证明本次会话
+/// 已就绪（C-026「安装与启用状态来自合成器真值」）。
+pub async fn probe_session_registration() -> std::result::Result<(), String> {
+    let conn = Connection::session()
+        .await
+        .map_err(|e| format!("session bus connect: {e}"))?;
+    ExtensionRunner::new(conn)
+        .probe()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 校验并解析窗口 id 为 u32（D-Bus in 签名 `u`）。
@@ -443,6 +474,51 @@ mod tests {
         assert!(EXTENSION_JS.contains("bus_watch_name(Gio.BusType.SESSION,"));
         assert!(EXTENSION_JS.contains("this._daemonOwner === sender"));
         assert!(EXTENSION_JS.contains(".Error.Unauthorized"));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn extension_probe_error__names_missing_object_path_without_install_hint() {
+        // 探测失败只说明对象路径未注册；扩展可能已 enabled、只是当前会话
+        // 未装载，所以消息里不能再预设「install & enable」动作。
+        let message = ExtensionRunner::probe_err("ServiceUnknown").to_string();
+        assert!(message.contains(AGENTSHELL_IFACE), "{message}");
+        assert!(message.contains(AGENTSHELL_PATH), "{message}");
+        assert!(!message.contains("install & enable"), "{message}");
+    }
+
+    /// 执行 extension.js 行为夹具：daemon 名晚到时先拒绝、appeared 后放行。
+    ///
+    /// 夹具自带 gi:// 替身并在 Node 中执行真实 extension.js 源码；Node 缺失
+    /// 时按 CI 开关决定跳过还是失败（与 JS 语法校验同口径）。
+    #[test]
+    #[allow(non_snake_case)]
+    fn late_daemon_bus_name__authorizes_calls_after_owner_appears() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let harness = manifest_dir.join("tests/extension_late_daemon_bus_name.mjs");
+        let extension_js = manifest_dir.join("src/extension.js");
+        let output = match std::process::Command::new("node")
+            .arg(&harness)
+            .arg(&extension_js)
+            .output()
+        {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::env::var_os("AGENT_SHELL_REQUIRE_JS_SYNTAX_CHECK").is_some() {
+                    panic!(
+                        "node is required by AGENT_SHELL_REQUIRE_JS_SYNTAX_CHECK but missing: {e}"
+                    );
+                }
+                eprintln!("skipping extension.js authorization harness: node not found");
+                return;
+            }
+            Err(e) => panic!("failed to run extension.js authorization harness: {e}"),
+        };
+        assert!(
+            output.status.success(),
+            "extension.js authorization harness failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

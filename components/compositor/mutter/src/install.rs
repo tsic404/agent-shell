@@ -336,6 +336,37 @@ pub fn is_enabled() -> bool {
     matches!(probe_enabled(), EnableProbe::Enabled)
 }
 
+/// 扩展不可用时的可执行恢复动作（按真实安装/启用状态分类）。
+///
+/// GNOME 47+ 的 `org.gnome.Shell.AgentShell` 未注册有三种不同原因：未安装、
+/// 已安装未启用、已启用但当前会话未装载（会话开始后才启用，Shell 不会补载）。
+/// 三者混成「install & enable」会让已经启用的用户执行无效动作，也不满足
+/// 健康报告「给出具体原因」的要求（C-026 / AC-01）。
+pub fn unavailable_recovery(is_installed: bool, enabled_state: &EnableProbe) -> String {
+    if !is_installed {
+        return format!(
+            "the Shell Extension {EXTENSION_ID} is not installed; run \
+             `agent-shell extension install`, then `agent-shell extension enable`"
+        );
+    }
+    match enabled_state {
+        EnableProbe::Enabled => format!(
+            "the Shell Extension {EXTENSION_ID} is installed and enabled, but the current \
+             GNOME session has not loaded it (org.gnome.Shell.AgentShell is not registered); \
+             log out and back in to load it into a new session — enabling it after the \
+             session started does not load it into that session"
+        ),
+        EnableProbe::Disabled => format!(
+            "the Shell Extension {EXTENSION_ID} is installed but not enabled; run \
+             `agent-shell extension enable`"
+        ),
+        EnableProbe::Unreachable(reason) => format!(
+            "the Shell Extension {EXTENSION_ID} is installed; its enabled state is unknown \
+             ({reason}); restart the GNOME session, then run `agent-shell extension enable`"
+        ),
+    }
+}
+
 /// dconf 兜底：成功读到现有 `enabled-extensions` 后才增删本扩展并写回。
 ///
 /// 读失败或超时时绝不写回：`dconf` 服务激活可能慢于命令预算，把失败当成
@@ -676,6 +707,62 @@ mod tests {
         );
         assert_eq!(probe_enabled_with(Some(&dconf), None), EnableProbe::Enabled);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn enabled_extension__diagnosed_as_not_loaded_in_current_session() {
+        // 47+ 的典型首会话状态：dconf 已启用，但 Shell 启动后没有补载扩展，
+        // 对象路径未注册。恢复动作必须是「新会话装载」，不能再让用户安装/启用。
+        let recovery = unavailable_recovery(true, &EnableProbe::Enabled);
+        assert!(
+            recovery.contains("not loaded") && recovery.contains("org.gnome.Shell.AgentShell"),
+            "{recovery}"
+        );
+        assert!(recovery.contains("log out and back in"), "{recovery}");
+        assert!(!recovery.contains("install & enable"), "{recovery}");
+        assert!(!recovery.contains("extension install"), "{recovery}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn disabled_extension__requests_enable_without_install() {
+        let recovery = unavailable_recovery(true, &EnableProbe::Disabled);
+        assert!(recovery.contains("not enabled"), "{recovery}");
+        assert!(
+            recovery.contains("agent-shell extension enable"),
+            "{recovery}"
+        );
+        assert!(!recovery.contains("extension install"), "{recovery}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn missing_extension__requests_install_then_enable() {
+        let recovery = unavailable_recovery(false, &EnableProbe::Disabled);
+        assert!(recovery.contains("not installed"), "{recovery}");
+        assert!(
+            recovery.contains("agent-shell extension install"),
+            "{recovery}"
+        );
+        assert!(
+            recovery.contains("agent-shell extension enable"),
+            "{recovery}"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn unreachable_enable_probe__keeps_reason_and_session_restart() {
+        let recovery = unavailable_recovery(
+            true,
+            &EnableProbe::Unreachable("dconf read: did not respond".into()),
+        );
+        assert!(
+            recovery.contains("dconf read: did not respond"),
+            "{recovery}"
+        );
+        assert!(recovery.contains("restart the GNOME session"), "{recovery}");
     }
 
     #[test]
