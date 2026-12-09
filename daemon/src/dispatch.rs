@@ -376,7 +376,7 @@ async fn doctor(d: &mut Daemon) -> RpcResult {
     if agent_shell_core::de_detection::detect_desktop_environment()
         == agent_shell_core::types::DesktopEnvironment::GNOME
     {
-        lines.push(extension_doctor_line());
+        lines.push(extension_doctor_line().await);
     }
     let healthy = !lines.iter().any(|l| l.starts_with('✗'));
     let r = DoctorResult { lines, healthy };
@@ -439,29 +439,67 @@ async fn compositor_doctor_lines(d: &Daemon) -> Vec<String> {
 
 // ───────────────────────── GNOME Shell 扩展（§8.1） ─────────────────────────
 
-/// doctor 的 Shell Extension 行（GNOME 会话专用）。安装/启用状态来自
-/// mutter `install` 模块真值，缺失/未启用时给出可执行命令提示。
-fn extension_doctor_line() -> String {
-    use agent_shell_compositor_mutter::install::{self, EnableProbe};
-    const LABEL: &str = "Shell 扩展";
-    let installed = install::is_installed();
-    let enabled = if installed {
+/// doctor 的 Shell Extension 行（GNOME 会话专用）。
+///
+/// 安装态来自落盘真值，就绪态来自当前会话是否注册
+/// `org.gnome.Shell.AgentShell`。dconf 的 enabled 只说明下次会话会加载，
+/// 不能证明本次会话已装载；两者分开报告，才能区分「未启用」与「已启用但
+/// 当前会话未装载」（C-026 / C-034①）。
+async fn extension_doctor_line() -> String {
+    use agent_shell_compositor_mutter::install;
+    let is_installed = install::is_installed();
+    let enabled_state = if is_installed {
         install::probe_enabled_for_installed()
     } else {
-        EnableProbe::Disabled
+        install::EnableProbe::Disabled
     };
-    match (installed, enabled) {
-        (true, EnableProbe::Enabled) => {
-            format!("✓ {LABEL:<12}: agent-shell-bridge@tsic.top (installed, enabled)")
+    let registration = if is_installed {
+        agent_shell_compositor_mutter::extension::probe_session_registration().await
+    } else {
+        Ok(())
+    };
+    extension_doctor_status(is_installed, &enabled_state, &registration)
+}
+
+/// 扩展行的状态判定（纯函数：安装真值、user-enabled 真值、本次会话注册结果）。
+fn extension_doctor_status(
+    is_installed: bool,
+    enabled_state: &agent_shell_compositor_mutter::install::EnableProbe,
+    registration: &std::result::Result<(), String>,
+) -> String {
+    use agent_shell_compositor_mutter::install::EnableProbe;
+    const LABEL: &str = "Shell 扩展";
+    if !is_installed {
+        return format!("✗ {LABEL:<12}: not installed — run `agent-shell extension install`");
+    }
+    match registration {
+        Ok(()) => match enabled_state {
+            EnableProbe::Disabled => format!(
+                "⚠ {LABEL:<12}: agent-shell-bridge@tsic.top (registered in this session, \
+                 but not user-enabled — it will not load after logout; run \
+                 `agent-shell extension enable`)"
+            ),
+            _ => format!(
+                "✓ {LABEL:<12}: agent-shell-bridge@tsic.top (installed, enabled, registered)"
+            ),
+        },
+        Err(registration_error) => {
+            match enabled_state {
+                EnableProbe::Enabled => format!(
+                    "⚠ {LABEL:<12}: agent-shell-bridge@tsic.top installed and enabled, but not \
+                 loaded in this GNOME session ({registration_error}) — log out and back in \
+                 to load it"
+                ),
+                EnableProbe::Disabled => {
+                    format!("⚠ {LABEL:<12}: installed but not enabled — run `agent-shell extension enable`")
+                }
+                EnableProbe::Unreachable(probe_error) => format!(
+                    "⚠ {LABEL:<12}: installed; enabled state unknown ({probe_error}) and the \
+                 session has not registered it ({registration_error}) — restart the GNOME \
+                 session, then run `agent-shell extension enable`"
+                ),
+            }
         }
-        (true, EnableProbe::Disabled) => {
-            format!("⚠ {LABEL:<12}: installed but not enabled — run `agent-shell extension enable`")
-        }
-        (true, EnableProbe::Unreachable(reason)) => format!(
-            "⚠ {LABEL:<12}: installed; GNOME Shell extension channel unavailable ({reason}) — \
-             restart the GNOME session, then run `agent-shell extension enable`"
-        ),
-        (false, _) => format!("✗ {LABEL:<12}: not installed — run `agent-shell extension install`"),
     }
 }
 
@@ -2613,6 +2651,57 @@ mod tests {
         let note = status.note.expect("actionable note");
         assert!(note.contains("dconf write failed"), "{note}");
         assert!(note.contains("agent-shell extension enable"), "{note}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn enabled_but_unregistered_extension__reports_session_not_loaded() {
+        use agent_shell_compositor_mutter::install::EnableProbe;
+        let line = extension_doctor_status(
+            true,
+            &EnableProbe::Enabled,
+            &Err("org.gnome.Shell.AgentShell is not registered".into()),
+        );
+        assert!(line.starts_with('⚠'), "{line}");
+        assert!(line.contains("installed and enabled"), "{line}");
+        assert!(line.contains("not loaded in this GNOME session"), "{line}");
+        assert!(line.contains("log out and back in"), "{line}");
+        assert!(!line.contains("extension install"), "{line}");
+        assert!(!line.contains("install & enable"), "{line}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn enabled_and_registered_extension__reports_ready() {
+        use agent_shell_compositor_mutter::install::EnableProbe;
+        let line = extension_doctor_status(true, &EnableProbe::Enabled, &Ok(()));
+        assert!(line.starts_with('✓'), "{line}");
+        assert!(line.contains("registered"), "{line}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn enabled_state_unreachable_and_unregistered__keeps_both_reasons() {
+        use agent_shell_compositor_mutter::install::EnableProbe;
+        let line = extension_doctor_status(
+            true,
+            &EnableProbe::Unreachable("dconf read timed out".into()),
+            &Err("session bus connect failed".into()),
+        );
+        assert!(line.starts_with('⚠'), "{line}");
+        assert!(line.contains("dconf read timed out"), "{line}");
+        assert!(line.contains("session bus connect failed"), "{line}");
+        assert!(line.contains("restart the GNOME session"), "{line}");
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn missing_extension__reports_install_action() {
+        use agent_shell_compositor_mutter::install::EnableProbe;
+        let line = extension_doctor_status(false, &EnableProbe::Disabled, &Err("unused".into()));
+        assert!(line.starts_with('✗'), "{line}");
+        assert!(line.contains("not installed"), "{line}");
+        assert!(line.contains("agent-shell extension install"), "{line}");
     }
 
     #[tokio::test]

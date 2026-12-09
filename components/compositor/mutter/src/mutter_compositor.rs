@@ -167,7 +167,20 @@ impl MutterCompositor {
                 Ok(()) => GnomePath::Extension(extension),
                 Err(ext_err) => {
                     tracing::info!(%ext_err, "gnome extension probe failed; falling back to eval");
-                    eval.probe().await.map(|_| GnomePath::Eval(eval))?
+                    match eval.probe().await {
+                        Ok(()) => GnomePath::Eval(eval),
+                        Err(eval_err) => {
+                            // 47+ 的 Eval 已被 Shell 默认移除：扩展探测失败才是
+                            // 可行动的根因。透出 Eval 文案会给出 47+ 不可执行的
+                            // 「install & enable」，并掩盖「已启用但当前会话未
+                            // 装载」的真实状态（C-034② / AC-01）。
+                            return Err(gnome_47_plus_unavailable_error(
+                                &ext_err,
+                                &eval_err,
+                                &extension_unavailable_recovery(),
+                            ));
+                        }
+                    }
                 }
             },
         };
@@ -370,6 +383,35 @@ async fn acquire_daemon_bus_name(conn: &Connection) {
             "request daemon well-known name failed; extension sender validation will reject calls"
         );
     }
+}
+
+/// 扩展不可用时的恢复动作：按安装目录与 user-enabled 真值分类。
+///
+/// 只有真值明确才下结论；探测命令不可达时保留原因，不猜测状态。
+fn extension_unavailable_recovery() -> String {
+    let is_installed = crate::install::is_installed();
+    let enabled_state = if is_installed {
+        crate::install::probe_enabled_for_installed()
+    } else {
+        crate::install::EnableProbe::Disabled
+    };
+    crate::install::unavailable_recovery(is_installed, &enabled_state)
+}
+
+/// GNOME 47+ 两条路径都失败时的装配错误。
+///
+/// Eval 在 47+ 是预期不可用（Shell 已移除 developer-tools key）；扩展探测
+/// 错误才是可行动的根因。错误必须同时保留两者并附按当前状态分类的恢复动作，
+/// 不能把 47+ 的 Eval 文案当作最终原因（C-020 明确原因 / C-034② 可归因）。
+fn gnome_47_plus_unavailable_error(
+    extension_error: &MutterError,
+    eval_error: &MutterError,
+    recovery: &str,
+) -> MutterError {
+    MutterError::Extension(format!(
+        "Shell Extension path unavailable: {extension_error}; \
+         Eval fallback unavailable on GNOME 47+: {eval_error}; {recovery}"
+    ))
 }
 
 /// Wayland 协议通道 doctor 行（connected 分支）。
@@ -765,11 +807,15 @@ mod tests {
     /// `eval_js` 解析通过即 `probe()` 成功。
     struct FakeShell {
         version: String,
+        eval_succeeds: bool,
     }
 
     #[zbus::interface(name = "org.gnome.Shell")]
     impl FakeShell {
         fn eval(&self, script: String) -> (bool, String) {
+            if !self.eval_succeeds {
+                return (false, "shell-side failure: Eval unavailable".to_string());
+            }
             if script.contains("workspace_manager") {
                 (
                     true,
@@ -788,16 +834,21 @@ mod tests {
     }
 
     async fn spawn_fake_shell(bus: &TestBus) -> zbus::Connection {
-        spawn_fake_shell_version(bus, "45.2").await
+        spawn_fake_shell_version(bus, "45.2", true).await
     }
 
-    async fn spawn_fake_shell_version(bus: &TestBus, version: &str) -> zbus::Connection {
+    async fn spawn_fake_shell_version(
+        bus: &TestBus,
+        version: &str,
+        eval_succeeds: bool,
+    ) -> zbus::Connection {
         let conn = bus.connect().await;
         conn.object_server()
             .at(
                 "/org/gnome/Shell",
                 FakeShell {
                     version: version.to_string(),
+                    eval_succeeds,
                 },
             )
             .await
@@ -808,6 +859,10 @@ mod tests {
             .await
             .expect("claim org.gnome.Shell");
         conn
+    }
+
+    async fn spawn_eval_disabled_shell(bus: &TestBus, version: &str) -> zbus::Connection {
+        spawn_fake_shell_version(bus, version, false).await
     }
 
     /// mock `org.gnome.Shell.AgentShell`：ListWindows 原样返回固定载荷。
@@ -937,7 +992,7 @@ mod tests {
     #[tokio::test]
     async fn extension_list_workspaces_dispatches_and_parses() {
         let bus = TestBus::start().await;
-        let _shell = spawn_fake_shell_version(&bus, "51.1").await;
+        let _shell = spawn_fake_shell_version(&bus, "51.1", true).await;
         let _agent = spawn_fake_agent_shell(&bus, GNOME_LIST_WINDOWS_PAYLOAD).await;
         let comp = build(&bus, None).await;
         assert_eq!(comp.path_kind(), GnomePathKind::Extension);
@@ -1059,6 +1114,58 @@ mod tests {
         assert!(lines[0].starts_with("⚠ 协议通道"));
         assert!(lines[0].contains("Wayland 会话 wayland-9 连接失败"));
         assert!(lines[0].contains("仅 D-Bus 可用"));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn gnome_47_plus_dual_failure__keeps_extension_root_cause_over_eval_hint() {
+        // 扩展已 enabled、当前会话未装载时，Eval 的 47+ 文案不是根因。
+        let recovery =
+            crate::install::unavailable_recovery(true, &crate::install::EnableProbe::Enabled);
+        let err = gnome_47_plus_unavailable_error(
+            &MutterError::Extension(
+                "org.gnome.Shell.AgentShell is not registered at \
+                 /org/gnome/Shell/AgentShell: ServiceUnknown"
+                    .into(),
+            ),
+            &MutterError::Eval("shell-side failure: Eval unavailable".into()),
+            &recovery,
+        );
+        let message = err.to_string();
+        assert!(matches!(err, MutterError::Extension(_)), "{message}");
+        assert!(
+            message.contains("Shell Extension path unavailable"),
+            "{message}"
+        );
+        assert!(message.contains("not registered"), "{message}");
+        assert!(message.contains("not loaded"), "{message}");
+        assert!(message.contains("log out and back in"), "{message}");
+        assert!(!message.contains("install & enable"), "{message}");
+    }
+
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn gnome_47_plus_assembly__missing_extension_object_path_reports_extension_failure() {
+        let bus = TestBus::start().await;
+        let _shell = spawn_eval_disabled_shell(&bus, "51.1").await;
+        let conn = bus.connect().await;
+        let err = match MutterCompositor::with_connection(conn).await {
+            Ok(_) => panic!(
+                "51.1 without the extension object path and with Eval disabled must not assemble"
+            ),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(matches!(err, MutterError::Extension(_)), "{message}");
+        // 真实根因是扩展对象路径未注册；Eval 只是 47+ 的预期不可用。
+        assert!(
+            message.contains("Shell Extension path unavailable"),
+            "{message}"
+        );
+        assert!(message.contains("not registered"), "{message}");
+        // Eval 只作为回退细节出现，且不再携带 47+ 不可执行的安装动作。
+        assert!(message.contains("Eval fallback unavailable"), "{message}");
+        assert!(!message.contains("install & enable"), "{message}");
     }
 
     /// Wayland 会话且 wl_display 在位：协议通道行报告 display 名与
