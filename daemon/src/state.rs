@@ -1191,6 +1191,7 @@ fn is_wayland_session() -> bool {
 mod tests {
     use super::*;
     use crate::test_support::{Sandbox, TestDaemon};
+    use agent_shell_core::component::ComponentHealth;
 
     #[tokio::test]
     async fn connect_survives_without_compositor() {
@@ -1539,5 +1540,557 @@ mod tests {
             d.apply_assembly_outcome(resolver, RawSourceOutcome::Ready(Box::new(FakeRawSource)));
         assert!(ok.is_ok());
         assert!(d.event_pipeline_started, "成功应置位启动标志");
+    }
+
+    // ── 验收夹具合成器：走生产缓存 / 差分 / 写操作 / 工作区状态机 ──
+
+    fn fake_window(native_id: &str, title: &str) -> WindowInfo {
+        use agent_shell_core::types::{
+            DesktopEnvironment, Rect, WindowId, WindowState, WindowType,
+        };
+        WindowInfo {
+            id: WindowId {
+                native_id: native_id.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            title: title.into(),
+            app_id: "fake.app".into(),
+            pid: 4242,
+            geometry: Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            frame_geometry: Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            states: vec![WindowState::Normal],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 0,
+            desktop_file: None,
+            window_type: WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        }
+    }
+
+    fn fake_workspace(number: u32, native_id: &str, name: &str) -> WorkspaceInfo {
+        use agent_shell_core::types::{DesktopEnvironment, WorkspaceId};
+        WorkspaceInfo {
+            id: WorkspaceId {
+                native_id: native_id.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            name: name.into(),
+            number,
+            is_active: number == 1,
+            monitor_ids: Vec::new(),
+            window_ids: Vec::new(),
+        }
+    }
+
+    /// 可改窗口集 / 可观测写操作 / 可声明能力的离线合成器。
+    struct FakeCompositor {
+        windows: std::sync::Mutex<Vec<WindowInfo>>,
+        workspaces: Vec<WorkspaceInfo>,
+        capabilities: BackendCapabilities,
+        lazy: &'static [&'static str],
+        name: &'static str,
+        operations: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeCompositor {
+        fn new(windows: Vec<WindowInfo>) -> Self {
+            Self {
+                windows: std::sync::Mutex::new(windows),
+                workspaces: vec![
+                    fake_workspace(1, "{uuid-1}", "桌面 1"),
+                    fake_workspace(2, "{uuid-2}", "桌面 2"),
+                ],
+                capabilities: BackendCapabilities {
+                    window_management: true,
+                    workspace_management: true,
+                    window_events: true,
+                    ..Default::default()
+                },
+                lazy: &["window_events", "workspace_events"],
+                name: "fake-compositor",
+                operations: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, op: &str, id: &str) {
+            self.operations.lock().unwrap().push(format!("{op}:{id}"));
+        }
+
+        fn replace_windows(&self, windows: Vec<WindowInfo>) {
+            *self.windows.lock().unwrap() = windows;
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DesktopComponent for FakeCompositor {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn component_type(&self) -> agent_shell_core::component::ComponentType {
+            agent_shell_core::component::ComponentType::Compositor
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn health(&self) -> ComponentHealth {
+            ComponentHealth::Healthy
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CompositorComponent for FakeCompositor {
+        fn capabilities(&self) -> BackendCapabilities {
+            self.capabilities
+        }
+
+        fn lazy_capabilities(&self) -> &'static [&'static str] {
+            self.lazy
+        }
+
+        async fn list_windows(&self) -> agent_shell_core::error::Result<Vec<WindowInfo>> {
+            Ok(self.windows.lock().unwrap().clone())
+        }
+
+        async fn get_active_window(&self) -> agent_shell_core::error::Result<Option<WindowInfo>> {
+            Ok(self.windows.lock().unwrap().first().cloned())
+        }
+
+        async fn focus_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("focus", &id.native_id);
+            Ok(())
+        }
+
+        async fn move_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            x: i32,
+            y: i32,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("move", &format!("{}@{x},{y}", id.native_id));
+            Ok(())
+        }
+
+        async fn resize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            w: i32,
+            h: i32,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("resize", &format!("{}@{w}x{h}", id.native_id));
+            Ok(())
+        }
+
+        async fn minimize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("minimize", &id.native_id);
+            Ok(())
+        }
+
+        async fn unminimize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("restore", &id.native_id);
+            Ok(())
+        }
+
+        async fn maximize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("maximize", &id.native_id);
+            Ok(())
+        }
+
+        async fn close_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("close", &id.native_id);
+            Ok(())
+        }
+
+        async fn set_window_geometry(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            geo: agent_shell_core::types::Rect,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(
+                "geometry",
+                &format!("{}@{}x{}", id.native_id, geo.width, geo.height),
+            );
+            Ok(())
+        }
+
+        async fn get_window_info(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<WindowInfo> {
+            self.windows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|w| w.id.native_id == id.native_id)
+                .cloned()
+                .ok_or_else(|| {
+                    agent_shell_core::error::AgentShellError::WindowNotFound(id.native_id.clone())
+                })
+        }
+
+        async fn list_workspaces(&self) -> agent_shell_core::error::Result<Vec<WorkspaceInfo>> {
+            Ok(self.workspaces.clone())
+        }
+
+        async fn activate_workspace(
+            &self,
+            id: &agent_shell_core::types::WorkspaceId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record("workspace", &id.native_id);
+            Ok(())
+        }
+
+        async fn move_window_to_workspace(
+            &self,
+            wid: &agent_shell_core::types::WindowId,
+            ws: &agent_shell_core::types::WorkspaceId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(
+                "move-to-workspace",
+                &format!("{}@{}", wid.native_id, ws.native_id),
+            );
+            Ok(())
+        }
+
+        async fn list_monitors(
+            &self,
+        ) -> agent_shell_core::error::Result<Vec<agent_shell_core::types::MonitorInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn subscribe(
+            &self,
+        ) -> agent_shell_core::error::Result<Box<dyn agent_shell_core::event::EventStream>>
+        {
+            Err(agent_shell_core::error::AgentShellError::NotImplemented(
+                "fake compositor has no event stream".into(),
+            ))
+        }
+    }
+
+    fn install_fake_compositor(d: &mut Daemon, fake: &std::sync::Arc<FakeCompositor>) {
+        d.install_acceptance_compositor(
+            fake.clone(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::X11Generic,
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_compositor_reports_identity_capabilities_and_doctor_lines() {
+        let sandbox = Sandbox::new();
+        let mut d = bare_daemon(&sandbox);
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+
+        assert!(d.has_compositor());
+        assert_eq!(d.compositor_report(), "fake-compositor");
+        let caps = d.compositor_capabilities();
+        assert!(caps.window_management && caps.workspace_management && caps.window_events);
+        assert!(!caps.native_capture);
+        assert_eq!(
+            d.lazy_capabilities().to_vec(),
+            vec!["window_events", "workspace_events"]
+        );
+        assert!(matches!(
+            d.compositor_health(),
+            Ok(ComponentHealth::Healthy)
+        ));
+
+        d.set_acceptance_doctor_lines(vec!["✓ compositor fixture".into()]);
+        assert_eq!(d.doctor_lines_async().await, vec!["✓ compositor fixture"]);
+    }
+
+    #[tokio::test]
+    async fn list_windows_caches_then_emits_open_and_close_diffs() {
+        let d = TestDaemon::start(Duration::from_secs(1)).await;
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        let (mut daemon, _sandbox) = d.into_parts();
+        install_fake_compositor(&mut daemon, &fake);
+
+        let (wins, from_cache) = daemon.list_windows().await.expect("first list");
+        assert_eq!(wins.len(), 1);
+        assert!(!from_cache, "first query must hit the backend");
+        assert_eq!(
+            daemon.ring.snapshot().len(),
+            1,
+            "new window becomes WindowOpened"
+        );
+        assert!(matches!(
+            daemon.ring.snapshot().first(),
+            Some(event::DesktopEvent::WindowOpened { info, .. }) if info.id.native_id == "w-1"
+        ));
+
+        let (_, from_cache) = daemon.list_windows().await.expect("cached list");
+        assert!(from_cache, "TTL window must be served from cache");
+        assert_eq!(
+            daemon.ring.snapshot().len(),
+            1,
+            "cache hit must not re-publish"
+        );
+
+        fake.replace_windows(vec![fake_window("w-2", "Two")]);
+        daemon.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let (wins, from_cache) = daemon.list_windows().await.expect("changed list");
+        assert_eq!(wins[0].id.native_id, "w-2");
+        assert!(!from_cache);
+        let events = daemon.ring.snapshot();
+        assert_eq!(events.len(), 3, "one opened + one closed diff: {events:?}");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            event::DesktopEvent::WindowOpened { info, .. } if info.id.native_id == "w-2"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+        )));
+
+        assert_eq!(
+            daemon.window_info("w-2").await.expect("known window").title,
+            "Two"
+        );
+        let (code, msg) = daemon.window_info("missing").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+        assert!(msg.contains("missing"), "{msg}");
+        assert_eq!(daemon.windows_cached(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn window_op_dispatches_every_kind_and_rejects_unknown_target() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+
+        for (kind, expected) in [
+            (WindowOpKind::Focus, "focus:w-1"),
+            (WindowOpKind::Move, "move:w-1@10,20"),
+            (WindowOpKind::Resize, "resize:w-1@300x200"),
+            (WindowOpKind::Minimize, "minimize:w-1"),
+            (WindowOpKind::Restore, "restore:w-1"),
+            (WindowOpKind::Close, "close:w-1"),
+        ] {
+            d.window_op("w-1", kind, 10, 20, 300, 200)
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+            assert!(
+                fake.operations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|op| op == expected),
+                "{kind:?} -> {expected}"
+            );
+        }
+
+        let (code, _) = d
+            .window_op("missing", WindowOpKind::Focus, 0, 0, 0, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn workspace_commands_resolve_number_native_id_and_name() {
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(Vec::new()));
+        install_fake_compositor(&mut d, &fake);
+
+        let list = d.list_workspaces().await.expect("workspaces");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].number, 1);
+
+        for (input, native) in [
+            ("1", "{uuid-1}"),
+            ("{uuid-2}", "{uuid-2}"),
+            ("桌面 1", "{uuid-1}"),
+        ] {
+            d.activate_workspace(input).await.expect(input);
+            assert!(
+                fake.operations
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|op| op == &format!("workspace:{native}")),
+                "{input} must resolve to {native}: {:?}",
+                fake.operations.lock().unwrap()
+            );
+        }
+
+        let (code, msg) = d.activate_workspace("missing").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+        assert!(msg.contains("missing"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn no_compositor_paths_report_unavailable_without_panicking() {
+        let (d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let mut d = d.with_compositor_none();
+        assert!(!d.has_compositor());
+        assert_eq!(d.compositor_report(), SESSION_UNAVAILABLE);
+        assert_eq!(d.compositor_capabilities(), BackendCapabilities::default());
+        assert!(d.lazy_capabilities().is_empty());
+        assert!(d.doctor_lines_async().await.is_empty());
+        assert!(matches!(d.compositor_health(), Err(())));
+
+        let (code, _) = d.list_workspaces().await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        let (code, _) = d.activate_workspace("1").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        let (code, _) = d.list_windows().await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        let (code, _) = d
+            .window_op("w-1", agent_shell_rpc::WindowOpKind::Focus, 0, 0, 0, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+    }
+
+    #[tokio::test]
+    async fn event_pipeline_takes_raw_source_once_and_unavailable_stays_retryable() {
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(Vec::new()));
+        install_fake_compositor(&mut d, &fake);
+        d.set_acceptance_raw_source(Some(Box::new(FakeRawSource)));
+
+        d.ensure_event_pipeline().await.expect("pipeline");
+        assert!(d.acceptance_event_pipeline_started());
+        assert_eq!(d.acceptance_raw_source_taken(), 1);
+        // 幂等：第二次订阅不重复取流（一次性队列已消费）。
+        d.ensure_event_pipeline().await.expect("idempotent");
+        assert_eq!(d.acceptance_raw_source_taken(), 1);
+
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(Vec::new()));
+        install_fake_compositor(&mut d, &fake);
+        d.apply_assembly_outcome(noop_resolver(), RawSourceOutcome::Unavailable)
+            .expect("unavailable is not an error");
+        assert!(!d.event_pipeline_started, "差分兜底不得置位原生管线标志");
+        assert_eq!(d.acceptance_raw_source_taken(), 0);
+    }
+
+    /// 最小可用注入候选：仅由装配夹具 `from_candidates` 选中。
+    struct FakeInputBackend;
+
+    #[async_trait::async_trait]
+    impl agent_shell_input::InputService for FakeInputBackend {
+        fn name(&self) -> &'static str {
+            "fake-input"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn send_key(
+            &self,
+            _combo: &agent_shell_core::types::KeyCombo,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn type_text(
+            &self,
+            _text: &str,
+            _delay_ms: u32,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(
+            &self,
+            _button: agent_shell_core::types::MouseButton,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_compositor_and_input_recovery_install_on_next_use() {
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        d.install_acceptance_compositor_unavailable(Some("scripting not ready"));
+        d.stage_compositor_recovery(
+            fake.clone(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::X11Generic,
+            "scripting not ready",
+        );
+        assert!(!d.has_compositor());
+        assert_eq!(d.compositor_error.as_deref(), Some("scripting not ready"));
+
+        d.ensure_compositor().await;
+        assert!(
+            d.has_compositor(),
+            "next use must install the staged backend"
+        );
+        assert_eq!(d.compositor_error, None);
+        assert_eq!(d.compositor_report(), "fake-compositor");
+
+        let handle = agent_shell_input::InputComponentHandle::from_candidates(
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            vec![Box::new(FakeInputBackend)],
+        )
+        .await
+        .expect("fake input chain");
+        d.install_acceptance_input_unavailable(Some("portal not ready"));
+        d.stage_input_recovery(handle, "portal not ready");
+        assert!(d.input.is_none());
+        assert_eq!(d.input_error.as_deref(), Some("portal not ready"));
+
+        d.ensure_input().await;
+        assert!(
+            d.input.is_some(),
+            "next use must install the staged input chain"
+        );
+        assert_eq!(d.input_error, None);
+    }
+
+    #[tokio::test]
+    async fn window_resolver_reads_window_info_through_compositor() {
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        let compositor = d.compositor.as_ref().expect("installed").clone();
+        let resolver = window_resolver(compositor);
+
+        let info = resolver("w-1").await.expect("known window");
+        assert_eq!(info.title, "One");
+        assert_eq!(info.id.native_id, "w-1");
+        assert!(
+            resolver("missing").await.is_none(),
+            "unknown id resolves to None"
+        );
     }
 }

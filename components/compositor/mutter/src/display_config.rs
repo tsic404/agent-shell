@@ -389,4 +389,273 @@ mod tests {
         assert!(json.contains("1.5"));
         assert!(json.contains("DP-1"));
     }
+
+    use std::collections::HashMap;
+    use std::process::Stdio;
+    use zbus::zvariant::{Array, OwnedValue, Signature, Structure, Value};
+
+    /// 独立私有 session bus（避免进程级环境变量与并行测试竞争）。
+    struct TestBus {
+        addr: String,
+        _child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = {
+                let _fork_guard = crate::fork_guard::lock();
+                std::process::Command::new("dbus-daemon")
+                    .args(["--session", "--nofork", "--print-address=1"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("dbus-daemon must be installed for display config tests")
+            };
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(addr.starts_with("unix:"), "unexpected address {addr:?}");
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SIGTERM 让 dbus-daemon 自行清理 /tmp/dbus-* socket。
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            bytes.push(buf[0]);
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("address is UTF-8");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    fn ov(value: Value<'static>) -> OwnedValue {
+        OwnedValue::try_from(value).expect("owned value")
+    }
+
+    fn mode_value(
+        id: &str,
+        w: i32,
+        h: i32,
+        refresh: f64,
+        current: Option<bool>,
+    ) -> Structure<'static> {
+        let mut props: HashMap<String, Value<'static>> = HashMap::new();
+        if let Some(flag) = current {
+            props.insert("is-current".to_string(), Value::from(flag));
+        }
+        Structure::from((id.to_string(), w, h, refresh, 0.0f64, props))
+    }
+
+    fn connector_value(name: &str) -> Structure<'static> {
+        Structure::from((
+            name.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ))
+    }
+
+    fn array_of(element_signature: &str, items: Vec<Structure<'static>>) -> Array<'static> {
+        let signature = Signature::try_from(element_signature).expect("valid element signature");
+        let mut array = Array::new(&signature);
+        for item in items {
+            array.append(Value::from(item)).expect("append element");
+        }
+        array
+    }
+
+    /// mock `org.gnome.Mutter.DisplayConfig`：返回固定 GetCurrentState 载荷。
+    struct FakeDisplayConfig;
+
+    #[zbus::interface(name = "org.gnome.Mutter.DisplayConfig")]
+    impl FakeDisplayConfig {
+        #[allow(clippy::type_complexity)]
+        fn get_current_state(
+            &self,
+        ) -> (
+            u32,
+            Vec<OwnedValue>,
+            Vec<OwnedValue>,
+            HashMap<String, OwnedValue>,
+        ) {
+            let dp_modes = array_of(
+                "(siidda{sv})",
+                vec![
+                    mode_value("1920x1080@60", 1920, 1080, 60.0, Some(true)),
+                    mode_value("2560x1440@144", 2560, 1440, 144.0, None),
+                ],
+            );
+            let dp = Structure::from((
+                "DP-1".to_string(),
+                "Vendor".to_string(),
+                "Product".to_string(),
+                "Serial".to_string(),
+                dp_modes,
+                HashMap::<String, Value>::new(),
+            ));
+            let edp_modes = array_of(
+                "(siidda{sv})",
+                vec![mode_value("2560x1440@144", 2560, 1440, 144.0, None)],
+            );
+            let edp = Structure::from((
+                "eDP-1".to_string(),
+                "Vendor".to_string(),
+                "Product".to_string(),
+                "Serial".to_string(),
+                edp_modes,
+                HashMap::<String, Value>::new(),
+            ));
+            // 非字符串 vendor：str_field 必须兜底为空串而非 panic/报错。
+            let odd = Structure::from((
+                "HDMI-1".to_string(),
+                7i32,
+                String::new(),
+                String::new(),
+                array_of("(siidda{sv})", Vec::new()),
+                HashMap::<String, Value>::new(),
+            ));
+            let too_short = Structure::from((1i32, 2i32, 3.0f64, 4u32, true));
+
+            let monitors = vec![
+                ov(Value::from(dp)),
+                ov(Value::from(edp)),
+                ov(Value::from(odd)),
+                ov(Value::from(too_short)),
+                ov(Value::from(7i32)),
+            ];
+
+            let logical_dp = Structure::from((
+                0i32,
+                0i32,
+                1.5f64,
+                0u32,
+                true,
+                array_of("(ssss)", vec![connector_value("DP-1")]),
+                HashMap::<String, Value>::new(),
+            ));
+            let logical_edp = Structure::from((
+                1280i32,
+                0i32,
+                2.0f64,
+                1u32,
+                false,
+                array_of("(ssss)", vec![connector_value("eDP-1")]),
+                HashMap::<String, Value>::new(),
+            ));
+            let logical_short = Structure::from((0i32, 0i32, 1.0f64, 0u32, false));
+            let logical = vec![
+                ov(Value::from(logical_dp)),
+                ov(Value::from(logical_edp)),
+                ov(Value::from(logical_short)),
+                ov(Value::from("not-a-structure".to_string())),
+            ];
+            (42, monitors, logical, HashMap::new())
+        }
+    }
+
+    async fn spawn_fake_display_config(bus: &TestBus) -> zbus::Connection {
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(crate::error::DISPLAY_CONFIG_PATH, FakeDisplayConfig)
+            .await
+            .expect("register DisplayConfig");
+        use zbus::names::WellKnownName;
+        conn.request_name(
+            WellKnownName::try_from(DISPLAY_CONFIG_SERVICE.to_string())
+                .expect("valid service name"),
+        )
+        .await
+        .expect("claim DisplayConfig name");
+        conn
+    }
+
+    #[tokio::test]
+    async fn get_current_state_parses_monitors_modes_and_logical_layout() {
+        let bus = TestBus::start().await;
+        let _svc = spawn_fake_display_config(&bus).await;
+        let conn = bus.connect().await;
+        let client = DisplayConfig::new(conn);
+
+        client.probe().await.expect("probe hits GetCurrentState");
+        let layout = client.get_current_state().await.expect("state parses");
+
+        assert_eq!(layout.serial, 42);
+        assert_eq!(layout.monitors.len(), 3, "short struct + int are skipped");
+
+        let dp = &layout.monitors[0];
+        assert_eq!(dp.connector, "DP-1");
+        assert_eq!(dp.modes.len(), 2);
+        assert_eq!(
+            dp.current_mode.as_deref(),
+            Some("1920x1080@60"),
+            "is-current=true wins over the first mode"
+        );
+        assert_eq!(dp.active_mode_size(), Some((1920, 1080)));
+        assert_eq!(dp.modes[1].refresh, 144.0);
+
+        let edp = &layout.monitors[1];
+        assert_eq!(
+            edp.current_mode.as_deref(),
+            Some("2560x1440@144"),
+            "no is-current falls back to the first mode id"
+        );
+        assert_eq!(edp.active_mode_size(), Some((2560, 1440)));
+
+        let odd = &layout.monitors[2];
+        assert_eq!(odd.connector, "HDMI-1");
+        assert_eq!(odd.vendor, "", "non-string vendor degrades to empty");
+        assert!(odd.modes.is_empty());
+        assert!(odd.current_mode.is_none());
+
+        assert_eq!(layout.logical_monitors.len(), 2);
+        let first = &layout.logical_monitors[0];
+        assert_eq!(first.x, 0);
+        assert_eq!(first.scale, 1.5);
+        assert!(first.primary);
+        assert_eq!(first.connectors, ["DP-1"]);
+        let second = &layout.logical_monitors[1];
+        assert_eq!(second.x, 1280);
+        assert_eq!(second.scale, 2.0);
+        assert_eq!(second.transform, 1);
+        assert!(!second.primary);
+        assert_eq!(second.connectors, ["eDP-1"]);
+    }
+
+    #[tokio::test]
+    async fn get_current_state_without_service_maps_to_display_config_error() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let client = DisplayConfig::new(conn);
+        let err = client.probe().await.expect_err("no service on bus");
+        assert!(matches!(err, MutterError::DisplayConfig(_)), "{err:?}");
+    }
 }

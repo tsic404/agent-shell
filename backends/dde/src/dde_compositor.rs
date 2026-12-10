@@ -652,3 +652,209 @@ mod tests {
         assert_eq!(v.major().label(), "DDE 25");
     }
 }
+
+/// 分支矩阵：Treeland 的待实现窗口操作 / health / capabilities / doctor，
+/// 以及 deepin-kwin 与 X11 分支的委托。
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+    use crate::test_support::{fake_wayland, TestBus};
+    use crate::version::DdeMajor;
+    use agent_shell_compositor_kwin::dbus_bridge::KWinBridge;
+    use agent_shell_core::types::DesktopEnvironment;
+
+    fn treeland(globals: Vec<(&'static str, u32)>) -> DdeCompositor {
+        let display = fake_wayland(globals);
+        let bindings = TreelandBindings::probe(&display).expect("bind treeland globals");
+        DdeCompositor::with_parts(
+            Compositor::Treeland {
+                display_server: Arc::new(display),
+                bindings,
+            },
+            DdeVersion::default(),
+        )
+    }
+
+    fn window_id() -> WindowId {
+        WindowId {
+            native_id: "0x1".to_string(),
+            de_type: DesktopEnvironment::DDE,
+        }
+    }
+
+    fn workspace_id() -> WorkspaceId {
+        WorkspaceId {
+            native_id: "1".to_string(),
+            de_type: DesktopEnvironment::DDE,
+        }
+    }
+
+    async fn assert_window_ops_pending(c: &DdeCompositor) {
+        let wid = window_id();
+        let ws = workspace_id();
+        let geo = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        let results: Vec<Result<()>> = vec![
+            c.focus_window(&wid).await,
+            c.move_window(&wid, 1, 2).await,
+            c.resize_window(&wid, 3, 4).await,
+            c.minimize_window(&wid).await,
+            c.unminimize_window(&wid).await,
+            c.maximize_window(&wid).await,
+            c.close_window(&wid).await,
+            c.set_window_geometry(&wid, geo).await,
+            c.activate_workspace(&ws).await,
+            c.move_window_to_workspace(&wid, &ws).await,
+        ];
+        for result in results {
+            let err = result.expect_err("treeland window ops are pending T3b");
+            assert!(
+                matches!(err, AgentShellError::NotImplemented(_)),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                format!("{err}").contains("toplevel event aggregation"),
+                "error must name the pending aggregation: {err}"
+            );
+        }
+        let err = c.list_windows().await.expect_err("window list pending");
+        assert!(format!("{err}").contains("toplevel event aggregation"));
+        let err = c
+            .get_active_window()
+            .await
+            .expect_err("active window pending");
+        assert!(format!("{err}").contains("toplevel event aggregation"));
+        let err = c.get_window_info(&wid).await.expect_err("info pending");
+        assert!(format!("{err}").contains("toplevel event aggregation"));
+        let err = c.list_workspaces().await.expect_err("workspaces pending");
+        assert!(format!("{err}").contains("toplevel event aggregation"));
+        let err = c.list_monitors().await.expect_err("monitors pending");
+        assert!(format!("{err}").contains("toplevel event aggregation"));
+        let err = match c.subscribe().await {
+            Ok(_) => panic!("treeland event stream is not implemented"),
+            Err(err) => err,
+        };
+        assert!(format!("{err}").contains("T3b"));
+    }
+
+    #[tokio::test]
+    async fn treeland_full_bindings_report_pending_window_management() {
+        let c = treeland(vec![
+            (crate::compositor::TREELAND_FOREIGN_TOPLEVEL, 2),
+            (crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1),
+        ]);
+
+        assert_eq!(c.compositor.kind(), CompositorKind::Treeland);
+        assert!(
+            !c.capabilities().window_management,
+            "treeland window queries are not ready"
+        );
+        assert!(c.lazy_capabilities().is_empty());
+
+        match c.health().await {
+            ComponentHealth::Degraded(message) => assert!(
+                message.contains("pending T3b aggregation"),
+                "got: {message}"
+            ),
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+
+        assert_window_ops_pending(&c).await;
+
+        let lines = c.doctor_lines_async().await;
+        assert_eq!(
+            lines.len(),
+            3,
+            "version + treeland + service lines: {lines:#?}"
+        );
+        assert!(lines[0].starts_with('⚠'), "empty version: {}", lines[0]);
+        assert!(lines[1].contains("2/2 globals bound"), "got: {}", lines[1]);
+        assert!(lines[2].contains("DDE 服务"), "got: {}", lines[2]);
+    }
+
+    #[tokio::test]
+    async fn treeland_partial_bindings_degrade_health() {
+        let c = treeland(vec![(crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1)]);
+        match c.health().await {
+            ComponentHealth::Degraded(message) => {
+                assert_eq!(message, "treeland protocols partial")
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    /// X11 分支：包装 `KWinCompositor::for_test` 并先取出委托期望值
+    /// （inner 被移入枚举后无法再访问）。
+    async fn x11_compositor(
+        bus: &TestBus,
+    ) -> (DdeCompositor, bool, &'static [&'static str], String) {
+        let bridge = KWinBridge::with_connection(bus.connect().await)
+            .await
+            .expect("KWinBridge on private bus");
+        let kwin = KWinCompositor::for_test(bridge, None).await;
+        let window_management = kwin.capabilities().window_management;
+        let lazy = kwin.lazy_capabilities();
+        let health = format!("{:?}", kwin.health().await);
+        let compositor = DdeCompositor::with_parts(
+            Compositor::X11(Box::new(kwin)),
+            DdeVersion::from_probes([(
+                "display".to_string(),
+                "org.deepin.dde.Display1".to_string(),
+            )]),
+        );
+        (compositor, window_management, lazy, health)
+    }
+
+    #[tokio::test]
+    async fn x11_branch_delegates_health_and_capabilities_to_kwin() {
+        let bus = TestBus::start().await;
+        let (c, window_management, lazy, health) = x11_compositor(&bus).await;
+        assert_eq!(c.compositor.kind(), CompositorKind::X11);
+        assert_eq!(format!("{:?}", c.compositor), "X11(KWinCompositor)");
+        assert_eq!(c.capabilities().window_management, window_management);
+        assert_eq!(c.lazy_capabilities(), lazy);
+        assert_eq!(
+            format!("{:?}", c.health().await),
+            health,
+            "X11 health must delegate to KWin"
+        );
+        match c.health().await {
+            ComponentHealth::Degraded(message) => {
+                assert!(message.contains("X11 session"), "got: {message}")
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+
+        let lines = c.doctor_lines_async().await;
+        assert!(
+            lines[0].contains(DdeMajor::V25.label()),
+            "got: {}",
+            lines[0]
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("deepin-kwin")),
+            "X11 doctor must rename the KWin service line: {lines:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepin_kwin_branch_delegates_health_to_kwin() {
+        let bus = TestBus::start().await;
+        let bridge = KWinBridge::with_connection(bus.connect().await)
+            .await
+            .expect("KWinBridge on private bus");
+        let inner = KWinCompositor::for_test(bridge, None).await;
+        let expected = format!("{:?}", inner.health().await);
+        let c = DdeCompositor::with_parts(
+            Compositor::DeepinKwin(Box::new(inner)),
+            DdeVersion::default(),
+        );
+        assert_eq!(c.compositor.kind(), CompositorKind::DeepinKwin);
+        assert_eq!(format!("{:?}", c.compositor), "DeepinKwin(KWinCompositor)");
+        assert_eq!(format!("{:?}", c.health().await), expected);
+    }
+}

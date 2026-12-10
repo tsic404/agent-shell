@@ -15,3 +15,7 @@ tokio.workspace = true
 tracing.workspace = true
 which.workspace = true
 x11rb = "0.14"
+
+[dev-dependencies]
+# 私有 Xvfb 显示夹具：X11 用例不得连接宿主桌面。
+agent-shell-displayserver-x11 = { workspace = true, features = ["test-fixture"] }

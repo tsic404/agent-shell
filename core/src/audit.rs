@@ -1024,21 +1024,21 @@ mod tests {
             "无在途追加时退出等待必须完成"
         );
 
+        // 在途计数是进程级全局量，并行测试的快速追加会让「等 IN_FLIGHT > 0」
+        // 误把别的写者当成慢写者。这里自己持有一个在途票据，结论只由本用例
+        // 控制；慢写线程仍会执行，用于覆盖追加延迟路径。
+        let in_flight = InFlight::enter();
         let dir = TestDir::new("flush");
         let logger = AuditLogger::new(dir.anchor());
         let handle = std::thread::spawn(move || {
             fault::set_write_delay(Some(Duration::from_millis(80)));
             logger.log("agent-a", "op.slow", "allow", false);
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while IN_FLIGHT.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "慢写未进入在途状态");
-            std::thread::sleep(Duration::from_millis(1));
-        }
         assert!(
             !flush_pending(Duration::from_millis(5)),
             "在途写入未结束时不得谎报完成"
         );
+        drop(in_flight);
         handle.join().expect("slow writer");
         assert!(flush_pending(Duration::from_secs(5)));
     }

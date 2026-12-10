@@ -380,22 +380,292 @@ Sink #49
 
     #[tokio::test]
     async fn methods_fail_structurally_without_pactl() {
-        unsafe {
-            std::env::set_var("PATH", "/nonexistent-agent-shell-test");
-        }
+        let mut env = crate::testsupport::EnvGuard::acquire().await;
+        env.set("PATH", "/nonexistent-agent-shell-test");
+        // 屏蔽真实会话总线：channel_report 的 D-Bus 探测必须确定性地失败。
+        env.set(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent-agent-shell-audio-bus",
+        );
         let srv = PulseAudioAudioServer::new();
+        assert!(!srv.pactl_available().await);
+        assert!(!srv.is_available());
+        assert_eq!(srv.health().await, ComponentHealth::Unavailable);
+        assert_eq!(srv.channel_report().await, "unavailable");
         let err = srv.get_volume().await.unwrap_err();
         assert!(
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("pactl not found"),
+            "unexpected error: {err}"
         );
         let err = srv.set_mute(true).await.unwrap_err();
         assert!(
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "{err:?}"
         );
-        unsafe {
-            std::env::remove_var("PATH");
+    }
+
+    use crate::testsupport::{sh_quote, EnvGuard, SessionBus, TestDir};
+    use std::path::{Path, PathBuf};
+
+    /// 假 `pactl`：记录每次调用的参数，并按 `$1 $2` 回放固定输出。
+    fn write_ok_pactl(dir: &TestDir, log: &Path) -> PathBuf {
+        let script = format!(
+            r#"#!/bin/sh
+log={log}
+printf '%s\n' "$*" >> "$log"
+case "$1 $2" in
+  "info ")
+    printf 'Server String: /run/user/1000/pulse/native\nDefault Sink: alsa_output.fake\nDefault Source: alsa_input.fake\n' ;;
+  "list sinks")
+    printf '%s\n' 'Sink #1' '	Name: alsa_output.fake' '	Description: Fake Sink' '	Mute: no' '	Volume: front-left: 32768 /  50% / -6.00 dB' '' 'Sink #2' '	Name: alsa_output.other' '	Mute: yes' '	Volume: front-left: 65536 / 100% / 0.00 dB' ;;
+  "list sources")
+    printf '%s\n' 'Source #3' '	Name: alsa_input.fake' '	Description: Fake Mic' '	Mute: no' '	Volume: front-left: 16384 /  25% / -12.00 dB' '	* index:0' ;;
+esac
+exit 0
+"#,
+            log = sh_quote(log.to_str().expect("utf-8 temp path"))
+        );
+        dir.write_exe("pactl", &script)
+    }
+
+    fn read_calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .expect("call log")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pactl_success_paths_parse_devices_and_dispatch_commands() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("pactl-ok");
+        let log = dir.file("calls.log");
+        write_ok_pactl(&dir, &log);
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+        env.unset("PULSE_RUNTIME_PATH");
+        // 屏蔽真实会话总线，channel_report 只应报告 pactl 通道。
+        env.set(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent-agent-shell-audio-bus",
+        );
+
+        let srv = PulseAudioAudioServer::new();
+        assert!(srv.pactl_available().await);
+        assert!(srv.is_available());
+        assert_eq!(srv.health().await, ComponentHealth::Healthy);
+        assert_eq!(srv.channel_report().await, "pactl-cli");
+        assert_eq!(srv.name(), "PulseAudioAudioServer");
+        assert_eq!(srv.component_type(), ComponentType::AudioServer);
+
+        let state = srv.get_volume().await.expect("default sink state");
+        assert_eq!(state.default_sink, "alsa_output.fake");
+        assert!((state.volume - 0.5).abs() < 1e-9);
+        assert!(!state.muted);
+
+        srv.set_volume(0.756).await.expect("round volume");
+        srv.set_volume(2.0).await.expect("clamp above 1.0");
+        srv.set_volume(-1.0).await.expect("clamp below 0.0");
+        srv.set_mute(true).await.expect("mute");
+        srv.set_mute(false).await.expect("unmute");
+        srv.set_default_sink("alsa_output.other")
+            .await
+            .expect("default sink");
+
+        let devices = srv.list_audio_devices().await.expect("devices");
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].device_type, AudioDeviceType::Sink);
+        assert_eq!(devices[0].name, "alsa_output.fake");
+        assert_eq!(devices[1].name, "alsa_output.other");
+        assert!(devices[1].muted);
+        assert_eq!(devices[2].device_type, AudioDeviceType::Source);
+        assert_eq!(devices[2].name, "alsa_input.fake");
+        assert!(devices[2].is_default);
+
+        let calls = read_calls(&log);
+        for expected in [
+            "info",
+            "list sinks",
+            "set-sink-volume @DEFAULT_SINK@ 76%",
+            "set-sink-volume @DEFAULT_SINK@ 100%",
+            "set-sink-volume @DEFAULT_SINK@ 0%",
+            "set-sink-mute @DEFAULT_SINK@ 1",
+            "set-sink-mute @DEFAULT_SINK@ 0",
+            "set-default-sink alsa_output.other",
+        ] {
+            assert!(
+                calls.iter().any(|call| call == expected),
+                "missing pactl call {expected:?} in {calls:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn get_volume_without_matching_sink_keeps_name_and_zero_volume() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("pactl-nomatch");
+        dir.write_exe(
+            "pactl",
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+             'info ') printf 'Default Sink: missing_sink\\n' ;;\n\
+             'list sinks') printf '%s\\n' 'Sink #1' '	Name: other_sink' '	Volume: front-left: 65536 / 100%' ;;\n\
+             esac\n",
+        );
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+
+        let srv = PulseAudioAudioServer::new();
+        let state = srv.get_volume().await.expect("volume");
+        assert_eq!(state.default_sink, "missing_sink");
+        assert_eq!(state.volume, 0.0);
+        assert!(!state.muted);
+    }
+
+    #[tokio::test]
+    async fn get_volume_without_default_sink_line_reports_empty_name() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("pactl-nodefault");
+        dir.write_exe(
+            "pactl",
+            "#!/bin/sh\n\
+             case \"$1 $2\" in\n\
+             'info ') printf 'Server String: x\\n' ;;\n\
+             'list sinks') printf 'Sink #1\\n' ;;\n\
+             esac\n",
+        );
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+
+        let state = PulseAudioAudioServer::new()
+            .get_volume()
+            .await
+            .expect("volume");
+        assert_eq!(state.default_sink, "");
+        assert_eq!(state.volume, 0.0);
+        assert!(!state.muted);
+    }
+
+    #[tokio::test]
+    async fn set_default_sink_rejects_empty_and_whitespace_names() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("pactl-badsink");
+        let log = dir.file("calls.log");
+        write_ok_pactl(&dir, &log);
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+
+        let srv = PulseAudioAudioServer::new();
+        for invalid in ["", "alsa output with spaces"] {
+            let err = srv
+                .set_default_sink(invalid)
+                .await
+                .expect_err("invalid name");
+            assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+            assert!(
+                err.to_string().contains("invalid sink name"),
+                "unexpected error for {invalid:?}: {err}"
+            );
+        }
+        // 校验发生在 spawn 之前：没有任何 pactl 调用落盘。
+        assert!(!log.exists(), "invalid names must not reach pactl");
+    }
+
+    #[tokio::test]
+    async fn pactl_failure_and_spawn_errors_are_structured() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("pactl-fail");
+        dir.write_exe(
+            "pactl",
+            "#!/bin/sh\necho 'Connection failure' >&2\nexit 5\n",
+        );
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+
+        let srv = PulseAudioAudioServer::new();
+        let err = srv.get_volume().await.expect_err("pactl exits non-zero");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "D-Bus error: pactl info failed: Connection failure"
+        );
+
+        // pactl 在位结论已缓存；删掉可执行文件让 exec 失败（spawn 错误路径）。
+        assert!(srv.pactl_available().await);
+        std::fs::remove_file(dir.file("pactl")).expect("remove fake pactl");
+        let err = srv.get_volume().await.expect_err("pactl exec fails");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(err.to_string().contains("pactl spawn"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn missing_runtime_dir_is_reported_before_spawning_pactl() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("pactl-noruntime");
+        dir.write_exe("pactl", "#!/bin/sh\nexit 0\n");
+        env.set("PATH", dir.path().as_os_str());
+        env.unset("XDG_RUNTIME_DIR");
+        env.unset("PULSE_RUNTIME_PATH");
+
+        let err = PulseAudioAudioServer::new()
+            .set_mute(true)
+            .await
+            .expect_err("runtime dir missing");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("XDG_RUNTIME_DIR unset"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dbus_probe_detects_absent_service_and_caches_negative_result() {
+        let mut env = EnvGuard::acquire().await;
+        let bus = SessionBus::start();
+        env.set("DBUS_SESSION_BUS_ADDRESS", &bus.address);
+        env.set("PATH", "/nonexistent-agent-shell-test");
+
+        let srv = PulseAudioAudioServer::new();
+        assert!(!srv.dbus_service_exists().await);
+        // 第二次走缓存（DBUS_MISSING 位），不再建连。
+        assert!(!srv.dbus_service_exists().await);
+        assert_eq!(srv.channel_report().await, "unavailable");
+    }
+
+    #[tokio::test]
+    async fn dbus_probe_finds_service_name_and_reports_channel() {
+        let mut env = EnvGuard::acquire().await;
+        let bus = SessionBus::start();
+        let service = bus.connect().await;
+        // 注册任意对象触发 ObjectServer 根节点（Peer 接口随之可用），再声明服务名。
+        struct FakeLookup;
+        #[zbus::interface(name = "com.example.PulseServerLookup")]
+        impl FakeLookup {
+            fn ping(&self) {}
+        }
+        service
+            .object_server()
+            .at(PULSE_DBUS_PATH, FakeLookup)
+            .await
+            .expect("register pulse lookup object");
+        service
+            .request_name("org.pulseaudio.Server")
+            .await
+            .expect("claim pulse dbus name");
+        env.set("DBUS_SESSION_BUS_ADDRESS", &bus.address);
+        env.set("PATH", "/nonexistent-agent-shell-test");
+
+        let srv = PulseAudioAudioServer::new();
+        assert!(srv.dbus_service_exists().await);
+        assert!(srv.dbus_service_exists().await, "positive result is cached");
+        assert_eq!(srv.channel_report().await, "org.pulseaudio.Server");
     }
 }

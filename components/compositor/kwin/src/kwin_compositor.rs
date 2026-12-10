@@ -2174,6 +2174,7 @@ mod tests {
 
     impl TestBus {
         async fn start() -> Self {
+            crate::dbus_bridge::tests::ensure_writable_tmpdir();
             let mut child = std::process::Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
@@ -3761,5 +3762,872 @@ mod tests {
             settle_state_readback(all_err, true).is_err(),
             "persistent read error must surface after budget exhausted"
         );
+    }
+
+    // ─────────── 假 Scripting 服务驱动的组件路径 ───────────
+
+    use crate::dbus_bridge::tests::{spawn_fake_scripting, FakeScripting};
+
+    async fn scripting_comp(bus: &TestBus) -> (FakeScripting, KWinCompositor) {
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let comp = KWinCompositor::for_test(bridge(bus).await, Some(true)).await;
+        (fake, comp)
+    }
+
+    fn win_id(native_id: &str) -> WindowId {
+        WindowId {
+            native_id: native_id.to_string(),
+            de_type: DesktopEnvironment::KDE,
+        }
+    }
+
+    fn window_json(id: &str, x: i32, y: i32, width: i32, height: i32) -> Value {
+        json!({
+            "id": id,
+            "title": "Terminal",
+            "appId": "konsole",
+            "pid": 42,
+            "geometry": { "x": x, "y": y, "width": width, "height": height },
+            "frameGeometry": { "x": x, "y": y, "width": width, "height": height },
+            "minimized": false,
+            "maximized": false,
+            "fullscreen": false,
+            "keepAbove": false,
+            "desktop": 1,
+            "stackingOrder": 0,
+            "windowType": "normal",
+            "desktopFile": "org.kde.konsole.desktop"
+        })
+    }
+
+    fn monitors_json(name: &str, width: i32, height: i32) -> Value {
+        json!([{
+            "id": name,
+            "name": name,
+            "geometry": { "x": 0, "y": 0, "width": width, "height": height },
+            "scale": 1.0,
+            "isPrimary": true
+        }])
+    }
+
+    /// Scripting list_windows.js 的 JSON → core `WindowInfo` 全字段映射。
+    #[test]
+    fn parse_window_maps_scripting_json_fields() {
+        let v = json!({
+            "id": "w-1",
+            "title": "Editor",
+            "appId": "code",
+            "pid": 4242,
+            "geometry": { "x": 10, "y": 20, "width": 800, "height": 600 },
+            "frameGeometry": { "x": 8, "y": 18, "width": 804, "height": 604 },
+            "minimized": true,
+            "maximized": true,
+            "fullscreen": true,
+            "keepAbove": true,
+            "desktop": 2,
+            "windowType": "dialog",
+            "desktopFile": "code.desktop"
+        });
+        let w = KWinCompositor::parse_window(&v, 5).expect("window must parse");
+        assert_eq!(w.id, win_id("w-1"));
+        assert_eq!(w.title, "Editor");
+        assert_eq!(w.app_id, "code");
+        assert_eq!(w.pid, 4242);
+        assert_eq!(
+            w.geometry,
+            Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(
+            w.frame_geometry,
+            Rect {
+                x: 8,
+                y: 18,
+                width: 804,
+                height: 604
+            }
+        );
+        assert!(w.states.contains(&WindowState::Minimized));
+        assert!(w.states.contains(&WindowState::Maximized));
+        assert!(w.states.contains(&WindowState::FullScreen));
+        assert!(w.keep_above);
+        assert_eq!(w.stacking_order, 5);
+        assert_eq!(
+            w.workspace_id.as_ref().map(|w| w.native_id.as_str()),
+            Some("2")
+        );
+        assert_eq!(w.desktop_file.as_deref(), Some("code.desktop"));
+        assert_eq!(w.window_type, WindowType::Dialog);
+    }
+
+    /// 缺 id 的条目不可渲染（竞态窗口），必须跳过；desktop 负数/缺失归 None。
+    #[test]
+    fn parse_window_rejects_missing_id_and_negative_desktop() {
+        assert!(KWinCompositor::parse_window(&json!({ "title": "orphan" }), 0).is_none());
+        let w = KWinCompositor::parse_window(
+            &json!({ "id": "w", "desktop": -1, "desktopFile": "" }),
+            0,
+        )
+        .expect("minimal window");
+        assert_eq!(w.workspace_id, None);
+        assert_eq!(w.desktop_file, None);
+        assert_eq!(w.states, vec![WindowState::Normal]);
+        assert_eq!(w.window_type, WindowType::Unknown);
+    }
+
+    #[test]
+    fn parse_window_type_maps_known_strings_and_unknown() {
+        use WindowType::*;
+        let cases = [
+            ("normal", Normal),
+            ("dialog", Dialog),
+            ("dock", Dock),
+            ("desktop", Desktop),
+            ("dropdown_menu", DropdownMenu),
+            ("menu", DropdownMenu),
+            ("tooltip", Tooltip),
+            ("notification", Notification),
+            ("splash", Splash),
+            ("utility", Utility),
+            ("bogus", Unknown),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(
+                parse_window_type(Some(&json!(raw))),
+                want,
+                "windowType {raw}"
+            );
+        }
+        assert_eq!(parse_window_type(None), Unknown);
+        assert_eq!(parse_window_type(Some(&json!(7))), Unknown);
+    }
+
+    /// 操作结果校验：缺 success 与显式 false 都报错，error 文本透传。
+    #[test]
+    fn check_op_requires_success_true_and_surfaces_error() {
+        assert!(KWinCompositor::check_op(&json!({ "success": true })).is_ok());
+        let err =
+            KWinCompositor::check_op(&json!({ "success": false, "error": "Window not found" }))
+                .expect_err("false must fail");
+        assert!(err.to_string().contains("Window not found"), "got: {err}");
+        let err = KWinCompositor::check_op(&json!({})).expect_err("missing success must fail");
+        assert!(err.to_string().contains("unknown"), "got: {err}");
+    }
+
+    /// doctor 事件脚本行按注册结果/外部实例证据逐态呈现。
+    #[tokio::test]
+    async fn doctor_event_row_reflects_registration_evidence() {
+        let bus = TestBus::start().await;
+        let comp = KWinCompositor::for_test(bridge(&bus).await, None).await;
+
+        *comp.event_registration.lock().unwrap() = Some(Ok(()));
+        let loaded = comp.doctor_lines();
+        assert!(
+            loaded
+                .iter()
+                .any(|l| l.starts_with("✓ 事件脚本") && l.contains("已装配")),
+            "{loaded:#?}"
+        );
+
+        *comp.event_registration.lock().unwrap() = Some(Err("boom".into()));
+        let failed = comp.doctor_lines();
+        assert!(
+            failed
+                .iter()
+                .any(|l| l.starts_with("✗ 事件脚本") && l.contains("boom")),
+            "{failed:#?}"
+        );
+
+        *comp.event_registration.lock().unwrap() = None;
+        comp.bridge
+            .record_late_registration(RegistrationOutcome::Failed("late".into()));
+        let external_failed = comp.doctor_lines();
+        assert!(
+            external_failed
+                .iter()
+                .any(|l| l.starts_with("✗ 事件脚本") && l.contains("外部实例信号注册失败: late")),
+            "{external_failed:#?}"
+        );
+
+        comp.bridge
+            .record_late_registration(RegistrationOutcome::Ready);
+        let external_ready = comp.doctor_lines();
+        assert!(
+            external_ready
+                .iter()
+                .any(|l| l.starts_with("⚠ 事件脚本") && l.contains("外部实例已注册")),
+            "{external_ready:#?}"
+        );
+
+        // 新一轮探测清除外部证据；KWin 侧仍在跑 → 「已装配（KWin 侧）」。
+        let _rx = comp.bridge.prepare_registration().await;
+        let in_kwin = comp.doctor_lines_with(true, None);
+        assert!(
+            in_kwin
+                .iter()
+                .any(|l| l.starts_with("✓ 事件脚本") && l.contains("KWin 侧")),
+            "{in_kwin:#?}"
+        );
+    }
+
+    /// X11 形态（无协议通道）：三行 doctor、降级 health、无原生注入能力。
+    #[tokio::test]
+    async fn x11_shaped_instance_reports_degraded_and_three_rows() {
+        let bus = TestBus::start().await;
+        let comp = KWinCompositor::for_test(bridge(&bus).await, Some(true)).await;
+        assert_eq!(comp.session_kind(), SessionKind::X11);
+        assert_eq!(comp.kwin_version().full, "6.1.4");
+        assert_eq!(comp.name(), "kwin-compositor");
+        assert_eq!(comp.component_type(), ComponentType::Compositor);
+        assert!(comp.is_available());
+        assert_eq!(
+            comp.health().await,
+            ComponentHealth::Degraded("X11 session; EWMH/ICCCM + scripting".into())
+        );
+        let caps = comp.capabilities();
+        assert!(caps.window_management);
+        assert!(caps.workspace_management);
+        assert!(!caps.native_input);
+        assert!(!caps.window_events);
+        let lines = comp.doctor_lines();
+        assert_eq!(lines.len(), 3, "{lines:#?}");
+        assert!(lines[0].starts_with("✓ KWin 服务"));
+        assert!(lines[1].starts_with("✓ D-Bus 桥接"));
+        assert!(lines[2].contains("事件脚本"));
+    }
+
+    /// list_windows.js 结果 → core 列表：缺 id 条目跳过，几何/类型逐字段归一。
+    #[tokio::test]
+    async fn list_windows_scripting_maps_result_and_skips_orphans() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_result(json!([
+            window_json("w-1", 10, 20, 800, 600),
+            { "title": "orphan" }
+        ]));
+
+        let windows = comp.list_windows().await.expect("scripting list");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, win_id("w-1"));
+        assert_eq!(windows[0].title, "Terminal");
+        assert_eq!(windows[0].app_id, "konsole");
+        assert_eq!(windows[0].pid, 42);
+        assert_eq!(
+            windows[0].frame_geometry,
+            Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(windows[0].window_type, WindowType::Normal);
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_scripting_maps_result_fields() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_result(json!([
+            { "id": "0", "name": "Web", "number": 1, "isActive": true },
+            { "id": "1" }
+        ]));
+
+        let ws = comp.list_workspaces().await.expect("scripting workspaces");
+        assert_eq!(ws.len(), 2);
+        assert_eq!(ws[0].id.native_id, "0");
+        assert_eq!(ws[0].name, "Web");
+        assert_eq!(ws[0].number, 1);
+        assert!(ws[0].is_active);
+        assert_eq!(ws[1].id.native_id, "1");
+        assert_eq!(ws[1].name, "");
+        assert_eq!(ws[1].number, 0);
+        assert!(!ws[1].is_active);
+    }
+
+    #[tokio::test]
+    async fn list_monitors_scripting_maps_geometry_and_defaults() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_result(json!([
+            {
+                "id": "DP-1",
+                "name": "DP-1",
+                "geometry": { "x": 0, "y": 0, "width": 1920, "height": 1080 },
+                "scale": 1.5,
+                "isPrimary": true
+            },
+            { "name": "fallback" }
+        ]));
+
+        let monitors = comp.list_monitors().await.expect("scripting monitors");
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(monitors[0].id.native_id, "DP-1");
+        assert_eq!(monitors[0].name, "DP-1");
+        assert_eq!(
+            monitors[0].geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(monitors[0].scale, 1.5);
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[1].id.native_id, "");
+        assert_eq!(monitors[1].geometry, Rect::default());
+        assert_eq!(monitors[1].scale, 1.0);
+        assert!(!monitors[1].is_primary);
+    }
+
+    #[tokio::test]
+    async fn get_active_window_maps_null_to_none_and_object_to_info() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+
+        fake.push_result(Value::Null);
+        assert!(comp.get_active_window().await.expect("null ok").is_none());
+
+        fake.push_result(window_json("active-1", 1, 2, 3, 4));
+        let w = comp
+            .get_active_window()
+            .await
+            .expect("object ok")
+            .expect("active window present");
+        assert_eq!(w.id, win_id("active-1"));
+    }
+
+    /// 一次性操作的成功/失败映射：`{success:false,error}` 必须成为带原因的
+    /// Scripting 错误，而不是被吞成 Ok。
+    #[tokio::test]
+    async fn operation_scripts_surface_failure_reasons() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        let ws = WorkspaceId {
+            native_id: "1".into(),
+            de_type: DesktopEnvironment::KDE,
+        };
+
+        fake.push_result(json!({ "success": false, "error": "Window not found" }));
+        let err = comp.focus_window(&id).await.expect_err("focus must fail");
+        assert!(err.to_string().contains("Window not found"), "got: {err}");
+
+        fake.push_result(json!({ "success": false, "error": "Window not found" }));
+        let err = comp
+            .maximize_window(&id)
+            .await
+            .expect_err("maximize must fail");
+        assert!(err.to_string().contains("Window not found"), "got: {err}");
+
+        fake.push_result(json!({ "success": false, "error": "Window not found" }));
+        let err = comp.close_window(&id).await.expect_err("close must fail");
+        assert!(err.to_string().contains("Window not found"), "got: {err}");
+
+        fake.push_result(json!({ "success": false, "error": "Window or workspace not found" }));
+        let err = comp
+            .move_window_to_workspace(&id, &ws)
+            .await
+            .expect_err("move to workspace must fail");
+        assert!(
+            err.to_string().contains("Window or workspace not found"),
+            "got: {err}"
+        );
+
+        fake.push_result(json!({ "success": false, "error": "Workspace not found" }));
+        let err = comp
+            .activate_workspace(&ws)
+            .await
+            .expect_err("activate workspace must fail");
+        assert!(
+            err.to_string().contains("Workspace not found"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn operation_scripts_return_ok_on_success() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        let ws = WorkspaceId {
+            native_id: "1".into(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        for _ in 0..4 {
+            fake.push_result(json!({ "success": true }));
+        }
+        comp.focus_window(&id).await.expect("focus");
+        comp.maximize_window(&id).await.expect("maximize");
+        comp.close_window(&id).await.expect("close");
+        comp.move_window_to_workspace(&id, &ws)
+            .await
+            .expect("move to workspace");
+    }
+
+    /// 最小化：脚本成功且回读出现 Minimized 才通过。
+    #[tokio::test]
+    async fn minimize_scripting_verifies_state_readback() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([{ "id": "w-1", "minimized": true }]));
+
+        comp.minimize_window(&id).await.expect("minimize confirmed");
+    }
+
+    /// 最小化回读始终未达目标态 → 报 no-op 错误（不静默成功）。
+    #[tokio::test]
+    async fn minimize_scripting_reports_unconfirmed_state() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!({ "success": true }));
+        for _ in 0..=KWinCompositor::READBACK_RETRIES {
+            fake.push_result(json!([{ "id": "w-1", "minimized": false }]));
+        }
+
+        let err = comp
+            .minimize_window(&id)
+            .await
+            .expect_err("unconfirmed minimize must fail");
+        assert!(
+            err.to_string().contains("expected Minimized present"),
+            "got: {err}"
+        );
+    }
+
+    /// 移动：x/y 精确落地 + 落点仍在屏上才通过。
+    #[tokio::test]
+    async fn move_scripting_verifies_position_and_screen() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([window_json("w-1", 100, 50, 800, 600)]));
+        fake.push_result(monitors_json("DP-1", 1920, 1080));
+
+        comp.move_window(&id, 100, 50)
+            .await
+            .expect("move confirmed");
+    }
+
+    /// 越界落点（KWin 不钳制）必须报 off-screen，消息带落点与布局。
+    #[tokio::test]
+    async fn move_scripting_reports_off_screen_landing() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([window_json("w-1", 99999999, 99999999, 800, 600)]));
+        fake.push_result(monitors_json("DP-1", 1920, 1080));
+
+        let err = comp
+            .move_window(&id, 99999999, 99999999)
+            .await
+            .expect_err("off-screen landing must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("off-screen"), "got: {msg}");
+        assert!(msg.contains("99999999"), "got: {msg}");
+    }
+
+    /// 静默 no-op（几何未变）必须报错，不能当成功。
+    #[tokio::test]
+    async fn move_scripting_reports_unconfirmed_position() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        for _ in 0..=KWinCompositor::READBACK_RETRIES {
+            fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        }
+
+        let err = comp
+            .move_window(&id, 100, 50)
+            .await
+            .expect_err("unchanged geometry must fail");
+        assert!(
+            err.to_string().contains("move readback mismatch"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_scripting_verifies_dimensions() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([window_json("w-1", 0, 0, 1000, 700)]));
+
+        comp.resize_window(&id, 1000, 700)
+            .await
+            .expect("resize confirmed");
+    }
+
+    #[tokio::test]
+    async fn set_geometry_scripting_verifies_all_dimensions() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([window_json("w-1", 30, 40, 1024, 768)]));
+
+        comp.set_window_geometry(
+            &id,
+            Rect {
+                x: 30,
+                y: 40,
+                width: 1024,
+                height: 768,
+            },
+        )
+        .await
+        .expect("geometry confirmed");
+    }
+
+    /// 原始事件流：事件脚本装配成功后取走一次性接收端；再次订阅报已订阅。
+    #[tokio::test]
+    async fn subscribe_raw_assembles_event_script_then_is_one_shot() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_payload(r#"{"event":"__ready__"}"#);
+        fake.push_payload(r#"{"event":"windowClosed","id":"w-1"}"#);
+
+        let source = comp.subscribe_raw().await.expect("raw subscription");
+        let err = comp
+            .subscribe_raw()
+            .await
+            .err()
+            .expect("second subscription must fail");
+        assert!(err.to_string().contains("already subscribed"), "got: {err}");
+        drop(source);
+    }
+
+    #[tokio::test]
+    async fn subscribe_returns_stream_and_rejects_second_subscription() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_payload(r#"{"event":"__ready__"}"#);
+
+        let stream = comp.subscribe().await.expect("event stream");
+        let err = comp
+            .subscribe()
+            .await
+            .err()
+            .expect("second subscription must fail");
+        assert!(err.to_string().contains("already subscribed"), "got: {err}");
+        drop(stream);
+    }
+
+    /// 显示器布局为空时跳过屏外校验（附加保障不得把可用移动变成失败）。
+    #[tokio::test]
+    async fn move_with_empty_monitor_layout_skips_screen_check() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([window_json("w-1", 99999999, 99999999, 800, 600)]));
+        fake.push_result(json!([]));
+
+        comp.move_window(&id, 99999999, 99999999)
+            .await
+            .expect("empty monitor layout must skip off-screen validation");
+    }
+
+    /// 显示器查询失败时同样跳过屏外校验（留痕告警，不阻断移动）。
+    #[tokio::test]
+    async fn move_with_monitor_probe_failure_skips_screen_check() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([window_json("w-1", 99999999, 99999999, 800, 600)]));
+        fake.set(|s| s.raw_reply = Some("not-json".to_string()));
+
+        comp.move_window(&id, 99999999, 99999999)
+            .await
+            .expect("monitor probe failure must not fail the move");
+    }
+
+    /// 缩放回读始终陈旧 → 报几何未变（不静默成功）。
+    #[tokio::test]
+    async fn resize_scripting_reports_unconfirmed_dimensions() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        fake.push_result(json!({ "success": true }));
+        for _ in 0..=KWinCompositor::READBACK_RETRIES {
+            fake.push_result(json!([window_json("w-1", 0, 0, 800, 600)]));
+        }
+
+        let err = comp
+            .resize_window(&id, 1000, 700)
+            .await
+            .expect_err("unchanged dimensions must fail");
+        assert!(
+            err.to_string().contains("geometry readback mismatch"),
+            "got: {err}"
+        );
+    }
+
+    /// 还原：回读中 Minimized 消失才通过；持续存在 → 报目标态未达。
+    #[tokio::test]
+    async fn unminimize_scripting_requires_minimized_absent() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        let id = win_id("w-1");
+        fake.push_result(json!({ "success": true }));
+        fake.push_result(json!([{ "id": "w-1", "minimized": false }]));
+        comp.unminimize_window(&id)
+            .await
+            .expect("unminimize confirmed");
+
+        fake.push_result(json!({ "success": true }));
+        for _ in 0..=KWinCompositor::READBACK_RETRIES {
+            fake.push_result(json!([{ "id": "w-1", "minimized": true }]));
+        }
+        let err = comp
+            .unminimize_window(&id)
+            .await
+            .expect_err("still-minimized window must fail");
+        assert!(
+            err.to_string().contains("expected Minimized absent"),
+            "got: {err}"
+        );
+    }
+
+    /// 单窗查询找不到 id → WindowNotFound（不返回空信息）。
+    #[tokio::test]
+    async fn get_window_info_reports_missing_window() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_result(json!([]));
+        let err = comp
+            .get_window_info(&win_id("absent"))
+            .await
+            .expect_err("missing window must fail");
+        assert!(
+            matches!(err, AgentShellError::WindowNotFound(_)),
+            "got: {err:?}"
+        );
+    }
+
+    /// 脚本返回非数组时各列表归一为空（不 panic、不把对象当列表）。
+    #[tokio::test]
+    async fn non_array_script_results_normalize_to_empty_lists() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        for _ in 0..3 {
+            fake.push_result(json!({ "unexpected": true }));
+        }
+        assert!(comp.list_windows().await.expect("windows").is_empty());
+        assert!(comp.list_workspaces().await.expect("workspaces").is_empty());
+        assert!(comp.list_monitors().await.expect("monitors").is_empty());
+    }
+
+    /// doctor(async) 必须向 KWin 查询事件脚本是否在跑，而不是只看本进程句柄：
+    /// 同一句柄在 KWin 侧已装配时如实报「已装配（KWin 侧）」。
+    #[tokio::test]
+    async fn doctor_async_reflects_kwin_side_event_script_state() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.set(|s| s.loaded = true);
+        let lines = comp.doctor_lines_async().await;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("✓ 事件脚本") && l.contains("KWin 侧")),
+            "{lines:#?}"
+        );
+
+        fake.set(|s| s.loaded = false);
+        let lines = comp.doctor_lines_async().await;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("⚠ 事件脚本") && l.contains("未加载")),
+            "{lines:#?}"
+        );
+    }
+
+    /// X11/EWMH 投影：在私有 Xvfb 上创建窗口并设置 EWMH 属性，覆盖
+    /// `x11_stacking_list` / `x11_list_windows` / `x11_build_window_info` /
+    /// `x11_desktop_names` / `x11_list_workspaces` 的真实读取路径（含
+    /// `_NET_CLIENT_LIST` 回退）。用例只连自己拉起的显示，不读宿主 `DISPLAY`。
+    #[tokio::test]
+    async fn x11_ewmh_projection_reads_window_and_workspace_lists() {
+        let Some(fixture) = agent_shell_displayserver_x11::test_fixture::PrivateDisplay::start()
+        else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let x11 = fixture.connect();
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let bus = TestBus::start().await;
+        let comp = KWinCompositor::for_test(bridge(&bus).await, None).await;
+        let conn = x11.connection();
+        let win = conn.generate_id().expect("window id");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            x11.root_window(),
+            0,
+            0,
+            100,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create window");
+        let atoms = x11.atoms();
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_NAME,
+            atoms.UTF8_STRING,
+            b"term",
+        )
+        .expect("_NET_WM_NAME");
+        conn.change_property8(
+            PropMode::REPLACE,
+            win,
+            atoms.WM_CLASS,
+            AtomEnum::STRING,
+            b"foot\0Foot\0",
+        )
+        .expect("WM_CLASS");
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_PID,
+            AtomEnum::CARDINAL,
+            &[4242],
+        )
+        .expect("_NET_WM_PID");
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_DESKTOP,
+            AtomEnum::CARDINAL,
+            &[1],
+        )
+        .expect("_NET_WM_DESKTOP");
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_STATE,
+            AtomEnum::ATOM,
+            &[
+                atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                atoms._NET_WM_STATE_ABOVE,
+            ],
+        )
+        .expect("_NET_WM_STATE");
+        conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM,
+            &[atoms._NET_WM_WINDOW_TYPE_DIALOG],
+        )
+        .expect("_NET_WM_WINDOW_TYPE");
+        let root = x11.root_window();
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("stacking list");
+        conn.delete_property(root, atoms._NET_CLIENT_LIST)
+            .expect("delete client list");
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_NUMBER_OF_DESKTOPS,
+            AtomEnum::CARDINAL,
+            &[2],
+        )
+        .expect("desktop count");
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CURRENT_DESKTOP,
+            AtomEnum::CARDINAL,
+            &[1],
+        )
+        .expect("current desktop");
+        conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_DESKTOP_NAMES,
+            atoms.UTF8_STRING,
+            b"Web\0Code\0",
+        )
+        .expect("desktop names");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+
+        let windows = comp.x11_list_windows(&x11).expect("stacking windows");
+        assert_eq!(windows.len(), 1, "one managed window");
+        let w = &windows[0];
+        assert_eq!(w.id.native_id, win.to_string());
+        assert_eq!(w.title, "term");
+        assert_eq!(w.app_id, "foot");
+        assert_eq!(w.pid, 4242);
+        assert_eq!(w.geometry.width, 100);
+        assert_eq!(w.geometry.height, 50);
+        assert_eq!(
+            w.workspace_id.as_ref().map(|id| id.native_id.as_str()),
+            Some("1")
+        );
+        assert!(w.states.contains(&WindowState::Maximized));
+        assert!(w.keep_above, "keep_above follows _NET_WM_STATE_ABOVE");
+        assert_eq!(w.window_type, WindowType::Dialog);
+
+        let workspaces = KWinCompositor::x11_list_workspaces(&x11).expect("workspaces");
+        assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0].name, "Web");
+        assert_eq!(workspaces[1].name, "Code");
+        assert!(workspaces[1].is_active);
+        assert_eq!(workspaces[0].id.native_id, "0");
+
+        // `_NET_CLIENT_LIST_STACKING` 缺失 → 回退 `_NET_CLIENT_LIST`。
+        conn.delete_property(root, atoms._NET_CLIENT_LIST_STACKING)
+            .expect("delete stacking list");
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("client list");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        let fallback = comp.x11_list_windows(&x11).expect("client list fallback");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id.native_id, win.to_string());
     }
 }

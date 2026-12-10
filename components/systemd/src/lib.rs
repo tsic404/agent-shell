@@ -464,8 +464,38 @@ mod tests {
         }
     }
 
-    /// 假 systemd Manager：只需 ListUnitsByPatterns（ListTimers 权限被拒的
-    /// 等价只读入口），返回固定元组。
+    /// ListUnits/ListUnitsByPatterns 共用的单元元组。
+    #[allow(clippy::type_complexity)] // D-Bus 签名原样
+    fn sample_unit(
+        unit_path: &OwnedObjectPath,
+    ) -> (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        OwnedObjectPath,
+        u32,
+        String,
+        OwnedObjectPath,
+    ) {
+        (
+            "backup.timer".to_string(),
+            "Nightly backup".to_string(),
+            "loaded".to_string(),
+            "active".to_string(),
+            "waiting".to_string(),
+            String::new(),
+            unit_path.clone(),
+            0,
+            String::new(),
+            OwnedObjectPath::try_from("/").expect("root path"),
+        )
+    }
+
+    /// 假 systemd Manager：ListUnitsByPatterns（ListTimers 权限被拒的等价
+    /// 只读入口）与 ListUnits 返回同一固定元组。
     struct FakeManager {
         unit_path: OwnedObjectPath,
     }
@@ -489,18 +519,25 @@ mod tests {
             String,
             OwnedObjectPath,
         )> {
-            vec![(
-                "backup.timer".to_string(),
-                "Nightly backup".to_string(),
-                "loaded".to_string(),
-                "active".to_string(),
-                "waiting".to_string(),
-                String::new(),
-                self.unit_path.clone(),
-                0,
-                String::new(),
-                OwnedObjectPath::try_from("/").expect("root path"),
-            )]
+            vec![sample_unit(&self.unit_path)]
+        }
+
+        #[allow(clippy::type_complexity)] // D-Bus 签名原样
+        fn list_units(
+            &self,
+        ) -> Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            OwnedObjectPath,
+            u32,
+            String,
+            OwnedObjectPath,
+        )> {
+            vec![sample_unit(&self.unit_path)]
         }
     }
 
@@ -784,5 +821,199 @@ mod tests {
             err.to_string().contains("ListUnitsByPatterns"),
             "error must name the failed call: {err}"
         );
+    }
+
+    #[test]
+    fn map_active_state_covers_every_systemd_state() {
+        for (raw, expected) in [
+            ("active", UnitStatus::Active),
+            ("reloading", UnitStatus::Reloading),
+            ("inactive", UnitStatus::Inactive),
+            ("failed", UnitStatus::Failed),
+            ("activating", UnitStatus::Activating),
+            ("deactivating", UnitStatus::Deactivating),
+            ("unknown-future-state", UnitStatus::Unknown),
+        ] {
+            assert_eq!(SystemdComponent::map_active_state(raw), expected, "{raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_units_and_unit_status_use_manager_listing() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let unit_path = OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/backup_2etimer")
+            .expect("object path");
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/systemd1",
+                FakeManager {
+                    unit_path: unit_path.clone(),
+                },
+            )
+            .await
+            .expect("register fake manager");
+        server
+            .object_server()
+            .at(
+                unit_path.as_str(),
+                FakeUnitProps("/usr/lib/systemd/system/backup.timer".into()),
+            )
+            .await
+            .expect("register unit properties");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.freedesktop.systemd1".to_string()).expect("valid name");
+        server.request_name(name).await.expect("claim systemd1");
+
+        let component = SystemdComponent::with_connection(bus.connect().await);
+        assert!(component.is_available());
+        assert_eq!(component.name(), "systemd");
+        assert!(matches!(
+            component.component_type(),
+            ComponentType::InitSystem
+        ));
+        let units = component.list_units().await.expect("list units");
+        assert_eq!(units.len(), 1);
+        let unit = &units[0];
+        assert_eq!(unit.name, "backup.timer");
+        assert_eq!(unit.description, "Nightly backup");
+        assert_eq!(unit.status, UnitStatus::Active);
+        assert_eq!(unit.load_state, "loaded");
+        assert!(!unit.enabled, "ListUnits cannot report enablement");
+        assert_eq!(unit.main_pid, None);
+
+        assert_eq!(
+            component.unit_status("backup.timer").await.expect("status"),
+            UnitStatus::Active
+        );
+        assert_eq!(
+            component
+                .unit_status("absent.service")
+                .await
+                .expect("status"),
+            UnitStatus::Unknown
+        );
+        assert!(matches!(component.health().await, ComponentHealth::Healthy));
+    }
+
+    /// 记录写操作的 Manager：不接触真实 systemd，只验证参数与错误映射。
+    struct FakeActionManager {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl FakeActionManager {
+        fn start_unit(&self, name: String, mode: String) -> OwnedObjectPath {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(format!("start:{name}:{mode}"));
+            job_path()
+        }
+
+        fn stop_unit(&self, name: String, mode: String) -> OwnedObjectPath {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(format!("stop:{name}:{mode}"));
+            job_path()
+        }
+
+        fn reload(&self) {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push("reload".into());
+        }
+
+        fn enable_unit_files(
+            &self,
+            files: Vec<String>,
+            runtime: bool,
+            force: bool,
+        ) -> (bool, Vec<(String, String, String)>) {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(format!("enable:{}:{runtime}:{force}", files.join(",")));
+            (false, Vec::new())
+        }
+
+        fn disable_unit_files(
+            &self,
+            files: Vec<String>,
+            runtime: bool,
+        ) -> Vec<(String, String, String)> {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(format!("disable:{}:{runtime}", files.join(",")));
+            Vec::new()
+        }
+    }
+
+    fn job_path() -> OwnedObjectPath {
+        OwnedObjectPath::try_from("/org/freedesktop/systemd1/job/1").expect("job path")
+    }
+
+    #[tokio::test]
+    async fn manager_actions_forward_name_and_replace_mode() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/systemd1",
+                FakeActionManager {
+                    calls: calls.clone(),
+                },
+            )
+            .await
+            .expect("register action manager");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.freedesktop.systemd1".to_string()).expect("valid name");
+        server.request_name(name).await.expect("claim systemd1");
+
+        let component = SystemdComponent::with_connection(bus.connect().await);
+        component.daemon_reload().await.expect("reload");
+        component.start_unit("a.service").await.expect("start");
+        component.stop_unit("b.service").await.expect("stop");
+        component.enable_unit("c.service").await.expect("enable");
+        component.disable_unit("d.service").await.expect("disable");
+        assert_eq!(
+            *calls.lock().expect("calls mutex"),
+            vec![
+                "reload".to_string(),
+                "start:a.service:replace".to_string(),
+                "stop:b.service:replace".to_string(),
+                "enable:c.service:false:false".to_string(),
+                "disable:d.service:false".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_actions_surface_missing_service_as_dbus_errors() {
+        let bus = TestBus::start().await;
+        let component = SystemdComponent::with_connection(bus.connect().await);
+        for (err, expected) in [
+            (
+                component.daemon_reload().await.expect_err("reload"),
+                "Reload",
+            ),
+            (
+                component.start_unit("x.service").await.expect_err("start"),
+                "StartUnit",
+            ),
+        ] {
+            assert!(
+                matches!(&err, AgentShellError::DBus(m) if m.contains(expected)),
+                "expected {expected} in {err:?}"
+            );
+        }
     }
 }

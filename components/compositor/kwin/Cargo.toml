@@ -30,3 +30,5 @@ tempfile.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
+# 私有 Xvfb 显示夹具：X11/EWMH 投影用例不得连接宿主桌面。
+agent-shell-displayserver-x11 = { workspace = true, features = ["test-fixture"] }

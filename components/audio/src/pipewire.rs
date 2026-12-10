@@ -423,22 +423,210 @@ Audio
     #[tokio::test]
     async fn methods_fail_structurally_without_wpctl() {
         // PATH 注入假目录屏蔽真实 wpctl：所有方法必须返回 BackendUnavailable 而非 panic。
-        unsafe {
-            std::env::set_var("PATH", "/nonexistent-agent-shell-test");
-        }
-        let srv = PipeWireAudioServer::new();
+        let mut env = crate::testsupport::EnvGuard::acquire().await;
+        env.set("PATH", "/nonexistent-agent-shell-test");
+        let srv = PipeWireAudioServer::default();
+        assert!(!srv.available().await);
+        assert!(!srv.is_available());
+        assert_eq!(srv.health().await, ComponentHealth::Unavailable);
         let err = srv.get_volume().await.unwrap_err();
         assert!(
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("wpctl not found"),
+            "unexpected error: {err}"
         );
         let err = srv.set_volume(0.4).await.unwrap_err();
         assert!(
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "{err:?}"
         );
-        unsafe {
-            std::env::remove_var("PATH");
+    }
+
+    use std::path::{Path, PathBuf};
+
+    use crate::testsupport::{sh_quote, EnvGuard, TestDir};
+
+    /// 假 `wpctl`：记录调用参数，回放 get-volume 与 status 固定输出。
+    fn write_ok_wpctl(dir: &TestDir, log: &Path) -> PathBuf {
+        let script = format!(
+            r#"#!/bin/sh
+log={log}
+printf '%s\n' "$*" >> "$log"
+case "$1" in
+  get-volume)
+    printf 'Volume: 0.53 [MUTED]\n' ;;
+  status)
+    printf '%s\n' 'Audio' 'Sinks:' '        * 43. Default Sink [vol: 0.52] [MUTED]' '        42. Fake Sink [vol: 0.40]' '' 'Sources:' '        * 44. Fake Mic [vol: 0.25]' ;;
+esac
+exit 0
+"#,
+            log = sh_quote(log.to_str().expect("utf-8 temp path"))
+        );
+        dir.write_exe("wpctl", &script)
+    }
+
+    fn read_calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .expect("call log")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn wpctl_success_paths_parse_status_and_dispatch_commands() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("wpctl-ok");
+        let log = dir.file("calls.log");
+        write_ok_wpctl(&dir, &log);
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+        env.unset("PIPEWIRE_RUNTIME_DIR");
+
+        let srv = PipeWireAudioServer::default();
+        assert!(!srv.is_available(), "lazy probe: still unknown");
+        assert!(srv.available().await);
+        assert!(srv.is_available(), "probe result is cached");
+        assert!(srv.available().await, "second probe hits the cache");
+        assert_eq!(srv.health().await, ComponentHealth::Healthy);
+        assert_eq!(srv.name(), "PipeWireAudioServer");
+        assert_eq!(srv.component_type(), ComponentType::AudioServer);
+
+        let state = srv.get_volume().await.expect("volume state");
+        assert_eq!(state.volume, 0.53);
+        assert!(state.muted);
+        assert_eq!(state.default_sink, "Default Sink");
+
+        srv.set_volume(0.25).await.expect("set volume");
+        srv.set_volume(1.5).await.expect("clamp above 1.0");
+        srv.set_volume(-0.2).await.expect("clamp below 0.0");
+        srv.set_mute(true).await.expect("mute");
+        srv.set_mute(false).await.expect("unmute");
+        srv.set_default_sink("Fake Sink")
+            .await
+            .expect("default sink");
+
+        let devices = srv.list_audio_devices().await.expect("devices");
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].name, "Default Sink");
+        assert_eq!(devices[0].device_type, AudioDeviceType::Sink);
+        assert!(devices[0].is_default);
+        assert!((devices[0].volume - 0.52).abs() < 1e-9);
+        assert!(devices[0].muted);
+        assert_eq!(devices[1].name, "Fake Sink");
+        assert!(!devices[1].is_default);
+        assert!((devices[1].volume - 0.40).abs() < 1e-9);
+        assert_eq!(devices[2].name, "Fake Mic");
+        assert_eq!(devices[2].device_type, AudioDeviceType::Source);
+        assert!((devices[2].volume - 0.25).abs() < 1e-9);
+
+        let calls = read_calls(&log);
+        for expected in [
+            "get-volume @DEFAULT_AUDIO_SINK@",
+            "set-volume @DEFAULT_AUDIO_SINK@ 0.25",
+            "set-volume @DEFAULT_AUDIO_SINK@ 1",
+            "set-volume @DEFAULT_AUDIO_SINK@ 0",
+            "set-mute @DEFAULT_AUDIO_SINK@ 1",
+            "set-mute @DEFAULT_AUDIO_SINK@ 0",
+            "set-default Fake Sink",
+        ] {
+            assert!(
+                calls.iter().any(|call| call == expected),
+                "missing wpctl call {expected:?} in {calls:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn get_volume_falls_back_to_alias_when_status_fails() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("wpctl-statusfail");
+        dir.write_exe(
+            "wpctl",
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             get-volume) printf 'Volume: 0.10\\n' ;;\n\
+             status) echo 'status unavailable' >&2; exit 7 ;;\n\
+             esac\n",
+        );
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+
+        let state = PipeWireAudioServer::new()
+            .get_volume()
+            .await
+            .expect("volume");
+        assert_eq!(state.volume, 0.10);
+        assert!(!state.muted);
+        assert_eq!(
+            state.default_sink, DEFAULT_SINK,
+            "status failure must fall back to the wpctl alias"
+        );
+    }
+
+    #[tokio::test]
+    async fn unparseable_volume_and_command_failures_are_structured() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("wpctl-badvol");
+        dir.write_exe("wpctl", "#!/bin/sh\nprintf 'garbage\\n'\n");
+        env.set("PATH", dir.path().as_os_str());
+        env.set("XDG_RUNTIME_DIR", dir.path().as_os_str());
+        let srv = PipeWireAudioServer::new();
+        let err = srv.get_volume().await.expect_err("garbage is unparseable");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(
+            err.to_string()
+                .contains("wpctl get-volume unparseable: garbage"),
+            "unexpected error: {err}"
+        );
+        // 非零退出：stderr 进错误文本。
+        let dir = TestDir::new("wpctl-exit");
+        dir.write_exe(
+            "wpctl",
+            "#!/bin/sh\necho 'no pipewire session' >&2\nexit 3\n",
+        );
+        env.set("PATH", dir.path().as_os_str());
+        let srv = PipeWireAudioServer::new();
+        let err = srv.get_volume().await.expect_err("non-zero exit");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert_eq!(
+            err.to_string(),
+            "D-Bus error: wpctl get-volume failed: no pipewire session"
+        );
+
+        // spawn 错误：可用性已缓存，删除可执行文件使 exec 失败。
+        assert!(srv.available().await);
+        std::fs::remove_file(dir.file("wpctl")).expect("remove fake wpctl");
+        let err = srv.get_volume().await.expect_err("exec fails");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(err.to_string().contains("wpctl spawn"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn missing_runtime_dir_and_empty_sink_name_are_rejected() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("wpctl-runtime");
+        dir.write_exe("wpctl", "#!/bin/sh\nexit 0\n");
+        env.set("PATH", dir.path().as_os_str());
+        env.unset("XDG_RUNTIME_DIR");
+        env.unset("PIPEWIRE_RUNTIME_DIR");
+
+        let srv = PipeWireAudioServer::new();
+        let err = srv.set_mute(true).await.expect_err("runtime dir missing");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("XDG_RUNTIME_DIR unset"),
+            "unexpected error: {err}"
+        );
+
+        let err = srv.set_default_sink("").await.expect_err("empty sink");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert_eq!(err.to_string(), "D-Bus error: empty sink name");
     }
 }

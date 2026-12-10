@@ -202,4 +202,67 @@ mod tests {
         // flush_queue 对测试态（无队列）必须是无害 no-op。
         assert!(b.flush_queue().is_ok());
     }
+
+    /// 裸 socket 假合成器：只应答 `wl_display.sync`，不公布任何 global。
+    fn spawn_bare_wayland_socket() -> std::os::unix::net::UnixStream {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone"));
+            let mut writer = server;
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("word"));
+                let size = (word >> 16) as usize;
+                let opcode = word & 0xffff;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if object == 1 && opcode == 0 && body.len() >= 4 {
+                    let callback = u32::from_le_bytes(body[0..4].try_into().expect("id"));
+                    let mut out = Vec::with_capacity(24);
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 0).to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 1).to_le_bytes());
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    if writer.write_all(&out).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        client
+    }
+
+    #[test]
+    fn probe_records_every_private_protocol_failure() {
+        let conn = wayland_client::Connection::from_socket(spawn_bare_wayland_socket())
+            .expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        let bindings = HyprlandBindings::probe(&ds).expect("probe completes on bare server");
+        assert_eq!(bindings.bound_count(), 0);
+        let names: Vec<&str> = bindings.bind_failures.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "hyprland_toplevel_export_manager_v1",
+                "hyprland_focus_grab_manager_v1",
+                "hyprland_global_shortcuts_manager_v1",
+                "hyprland_toplevel_mapping_manager_v1",
+            ]
+        );
+        assert!(bindings.bind_failures.iter().all(|(_, e)| !e.is_empty()));
+        assert!(bindings.toplevel_export.is_none());
+        assert!(bindings.focus_grab.is_none());
+        assert!(bindings.global_shortcuts.is_none());
+        assert!(bindings.toplevel_mapping.is_none());
+        bindings.flush_queue().expect("queue roundtrip");
+    }
 }

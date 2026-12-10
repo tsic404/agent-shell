@@ -283,4 +283,137 @@ mod tests {
             std::env::set_var("SWAYSOCK", v);
         }
     }
+
+    /// 单次请求的假 sway 服务端：收一条报文，按 `reply` 回一条 REPLY。
+    async fn one_shot_server(reply: &'static str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-shell-sway-ipc-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind fake ipc socket");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = read_message(&mut stream).await.expect("request frame");
+            write_message(&mut stream, IpcCommand::GetVersion, reply)
+                .await
+                .expect("write reply");
+        });
+        path
+    }
+
+    #[tokio::test]
+    async fn roundtrip_parses_json_reply() {
+        let path = one_shot_server(r#"{"major": 1, "minor": 9}"#).await;
+        let ipc = SwayIpc::with_socket_path(&path);
+        let value = ipc
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect("roundtrip");
+        assert_eq!(value["minor"], 9);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_invalid_json_is_other_error() {
+        let path = one_shot_server("not-json").await;
+        let ipc = SwayIpc::with_socket_path(&path);
+        let err = ipc
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect_err("invalid JSON must fail");
+        assert!(matches!(err, AgentShellError::Other(_)), "{err:?}");
+        assert!(err.to_string().contains("invalid JSON reply"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_without_server_maps_to_backend_unavailable() {
+        let path = std::env::temp_dir().join("agent-shell-sway-ipc-missing.sock");
+        let _ = std::fs::remove_file(&path);
+        let ipc = SwayIpc::with_socket_path(&path);
+        let err = ipc
+            .roundtrip(IpcCommand::GetTree, "")
+            .await
+            .expect_err("no server must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("agent-shell-sway-ipc-missing.sock"),
+            "error must name the socket: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_command_surfaces_sway_failure_text() {
+        let path = one_shot_server(r#"[{"success": false, "error": "No matching node."}]"#).await;
+        let ipc = SwayIpc::with_socket_path(&path);
+        let err = ipc
+            .run_command("[con_id=\"7\"] focus")
+            .await
+            .expect_err("failure entry must fail");
+        assert!(matches!(err, AgentShellError::Other(_)), "{err:?}");
+        assert!(err.to_string().contains("No matching node."), "{err}");
+        assert!(err.to_string().contains("[con_id=\"7\"] focus"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn run_command_accepts_empty_and_non_array_replies() {
+        let empty = one_shot_server("[]").await;
+        SwayIpc::with_socket_path(&empty)
+            .run_command("nop")
+            .await
+            .expect("empty array is success");
+        let _ = std::fs::remove_file(&empty);
+
+        let null = one_shot_server("null").await;
+        SwayIpc::with_socket_path(&null)
+            .run_command("nop")
+            .await
+            .expect("non-array reply has no failure entries");
+        let _ = std::fs::remove_file(&null);
+    }
+
+    #[tokio::test]
+    async fn ping_reports_nonnegative_elapsed_ms() {
+        let path = one_shot_server(r#"{"major": 1}"#).await;
+        let ms = SwayIpc::with_socket_path(&path)
+            .ping_ms()
+            .await
+            .expect("ping");
+        assert!(ms >= 0.0, "{ms}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn truncated_header_is_dbus_error() {
+        let (mut a, mut b) = UnixStream::pair().expect("socketpair");
+        b.write_all(b"i3-i").await.expect("partial header");
+        drop(b);
+        let err = read_message(&mut a).await.expect_err("short header");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("read header"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_payload_is_rejected() {
+        let (mut a, mut b) = UnixStream::pair().expect("socketpair");
+        let body = [0xffu8, 0xfe];
+        let mut msg = Vec::new();
+        msg.extend_from_slice(MAGIC);
+        msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&0u32.to_le_bytes());
+        msg.extend_from_slice(&body);
+        b.write_all(&msg).await.expect("write");
+        drop(b);
+        let err = read_message(&mut a).await.expect_err("non-utf8");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("non-utf8"), "{err}");
+    }
 }

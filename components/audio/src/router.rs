@@ -383,4 +383,94 @@ mod tests {
         );
         assert_eq!(router.health().await, ComponentHealth::Unavailable);
     }
+
+    use crate::testsupport::{EnvGuard, TestDir};
+
+    #[test]
+    fn channel_report_strings_are_stable() {
+        assert_eq!(AudioChannel::DeWrapper("x").as_str(), "de-wrapper");
+        assert_eq!(AudioChannel::PipeWireCli.as_str(), "pipewire-cli");
+        assert_eq!(AudioChannel::PulseAudioCli.as_str(), "pulseaudio-cli");
+    }
+
+    #[tokio::test]
+    async fn debug_and_availability_reflect_wrapper_presence() {
+        let unavailable = DePriorityRouter::new(
+            BackendKind::Dde,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PulseAudioCli,
+            None,
+        );
+        assert_eq!(
+            format!("{unavailable:?}"),
+            "DePriorityRouter { de: Dde, has_de_wrapper: false }"
+        );
+        assert!(!unavailable.is_available());
+        assert_eq!(unavailable.health().await, ComponentHealth::Unavailable);
+        assert_eq!(unavailable.last_channel(), AudioChannel::PulseAudioCli);
+
+        // 封装在位即视为可用（探测在每次调用时进行）；健康度继承公共实例。
+        let with_wrapper = DePriorityRouter::new(
+            BackendKind::Dde,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(FakeDeWrapper::new(false))),
+        );
+        assert!(with_wrapper.is_available());
+        assert_eq!(
+            format!("{with_wrapper:?}"),
+            "DePriorityRouter { de: Dde, has_de_wrapper: true }"
+        );
+        assert_eq!(with_wrapper.health().await, ComponentHealth::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn health_reports_healthy_when_de_service_answers() {
+        let router = DePriorityRouter::new(
+            BackendKind::Dde,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(FakeDeWrapper::new(true))),
+        );
+        assert_eq!(router.health().await, ComponentHealth::Healthy);
+    }
+
+    #[tokio::test]
+    async fn assemble_probes_wpctl_then_pactl_then_gives_up() {
+        let mut env = EnvGuard::acquire().await;
+        let dir = TestDir::new("router-assemble");
+        env.set("PATH", dir.path().as_os_str());
+
+        assert!(
+            assemble_audio_router(BackendKind::Tty)
+                .await
+                .expect("probe")
+                .is_none(),
+            "no audio CLI on PATH means no router"
+        );
+
+        dir.write_exe("pactl", "#!/bin/sh\nexit 0\n");
+        let pulse = assemble_audio_router(BackendKind::Dde)
+            .await
+            .expect("probe")
+            .expect("pactl fallback");
+        assert_eq!(pulse.backend(), BackendKind::Dde);
+        assert_eq!(pulse.last_channel(), AudioChannel::PulseAudioCli);
+        assert!(!pulse.is_available(), "pactl not probed yet");
+        assert_eq!(pulse.health().await, ComponentHealth::Healthy);
+        assert!(
+            pulse.is_available(),
+            "health probe caches pactl availability"
+        );
+
+        // wpctl 优先于 pactl（design/02 §4.2 探测顺序）。
+        dir.write_exe("wpctl", "#!/bin/sh\nexit 0\n");
+        let wire = assemble_audio_router(BackendKind::Gnome)
+            .await
+            .expect("probe")
+            .expect("wpctl preferred");
+        assert_eq!(wire.backend(), BackendKind::Gnome);
+        assert_eq!(wire.last_channel(), AudioChannel::PipeWireCli);
+        assert_eq!(wire.health().await, ComponentHealth::Healthy);
+    }
 }

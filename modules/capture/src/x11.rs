@@ -496,4 +496,414 @@ mod tests {
         let unviewable = window_capture_blocker(42, MapState::UNVIEWABLE).unwrap();
         assert!(unviewable.contains("not visible on screen"), "{unviewable}");
     }
+
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::shm::ConnectionExt as _;
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, CreateGCAux, CreateWindowAux, MapState, Rectangle, WindowClass,
+    };
+
+    /// 没有图形会话时整个 Xvfb 测试组直接跳过（headless 单测仍绿）。
+    fn live_server() -> Option<X11DisplayServer> {
+        if std::env::var_os("DISPLAY").is_none() {
+            eprintln!("skipped: no DISPLAY for Xvfb-backed capture tests");
+            return None;
+        }
+        match X11DisplayServer::connect() {
+            Ok(server) => Some(server),
+            Err(e) => {
+                eprintln!("skipped: cannot connect to X display: {e}");
+                None
+            }
+        }
+    }
+
+    /// 在根窗口画一块白色矩形（轮询同步，保证后续 GetImage 读到内容）。
+    fn draw_white_rect(server: &X11DisplayServer) {
+        let conn = server.connection();
+        let gc = conn.generate_id().expect("gc id");
+        conn.create_gc(
+            gc,
+            server.root_window(),
+            &CreateGCAux::new().foreground(0x00FF_FFFF),
+        )
+        .expect("create gc");
+        conn.poly_fill_rectangle(
+            server.root_window(),
+            gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            }],
+        )
+        .expect("fill rectangle");
+        conn.free_gc(gc).expect("free gc");
+        // GetInputFocus 往返确保 server 已处理绘制请求。
+        conn.get_input_focus()
+            .expect("sync request")
+            .reply()
+            .expect("sync reply");
+    }
+
+    /// 按深度创建窗口；`map` 决定是否映射并等到 IsViewable。
+    fn create_window(
+        server: &X11DisplayServer,
+        depth: u8,
+        width: u16,
+        height: u16,
+        background: u32,
+        map: bool,
+    ) -> Option<u32> {
+        let conn = server.connection();
+        let screen = conn.setup().roots.get(server.screen_index())?;
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .find(|d| d.depth == depth)?
+            .visuals
+            .first()?
+            .visual_id;
+        let window = conn.generate_id().ok()?;
+        conn.create_window(
+            depth,
+            window,
+            server.root_window(),
+            10,
+            10,
+            width,
+            height,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &CreateWindowAux::new().background_pixel(background),
+        )
+        .ok()?;
+        if map {
+            conn.map_window(window).ok()?;
+        }
+        conn.flush().ok()?;
+        if !map {
+            return Some(window);
+        }
+        for _ in 0..200 {
+            if let Ok(attrs) = conn.get_window_attributes(window).ok()?.reply() {
+                if attrs.map_state == MapState::VIEWABLE {
+                    return Some(window);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    }
+
+    fn destroy_window(server: &X11DisplayServer, window: u32) {
+        let conn = server.connection();
+        let _ = conn.destroy_window(window);
+        let _ = conn.flush();
+    }
+
+    /// 根窗口捕获：几何/格式/步长与像素内容都来自真实 GetImage。
+    #[test]
+    fn root_capture_reads_geometry_format_and_pixels() {
+        let Some(server) = live_server() else { return };
+        draw_white_rect(&server);
+        let conn = server.connection();
+        let geom = conn
+            .get_geometry(server.root_window())
+            .expect("geometry request")
+            .reply()
+            .expect("geometry reply");
+
+        let frame = capture_with(&server, None).expect("root capture");
+        assert_eq!(frame.width, u32::from(geom.width));
+        assert_eq!(frame.height, u32::from(geom.height));
+        assert_eq!(frame.format, PixelFormat::Bgrx, "root depth is 24/32");
+        assert_eq!(
+            frame.stride,
+            (frame.width as usize * 4).div_ceil(4) * 4,
+            "stride must be 32-bit scanline aligned"
+        );
+        assert_eq!(frame.data.len(), frame.stride * frame.height as usize);
+        assert_eq!(
+            &frame.data[..3],
+            &[255, 255, 255],
+            "top-left pixel must be the white fill (BGR order)"
+        );
+    }
+
+    /// 映射窗口直捕：前置 MapState 检查放行，几何来自窗口自身。
+    #[test]
+    fn mapped_window_capture_returns_window_pixels() {
+        let Some(server) = live_server() else { return };
+        let Some(window) = create_window(&server, 24, 8, 6, 0x00FF_FFFF, true) else {
+            return;
+        };
+        let frame = capture_with(&server, Some(window)).expect("window capture");
+        assert_eq!((frame.width, frame.height), (8, 6));
+        assert_eq!(frame.format, PixelFormat::Bgrx);
+        assert_eq!(&frame.data[..3], &[255, 255, 255]);
+        destroy_window(&server, window);
+    }
+
+    /// 未映射窗口在发 GetImage 之前被前置判定拒绝，给出可操作原因。
+    #[test]
+    fn unmapped_window_capture_is_rejected_before_getimage() {
+        let Some(server) = live_server() else { return };
+        let Some(window) = create_window(&server, 24, 4, 4, 0, false) else {
+            return;
+        };
+        let err = capture_with(&server, Some(window)).expect_err("unmapped window must fail");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(msg.contains("is not mapped"), "{msg}");
+                assert!(msg.contains(&window.to_string()), "{msg}");
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+        destroy_window(&server, window);
+    }
+
+    /// 无效窗口 id：GetWindowAttributes 的 X11 错误被包装成可读 Capture 错误。
+    #[test]
+    fn invalid_window_id_maps_reply_error() {
+        let Some(server) = live_server() else { return };
+        let err = capture_with(&server, Some(0x0BAD_F00D)).expect_err("bad id must fail");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(msg.contains("bad_value"), "{msg}");
+                assert!(msg.contains("195948557"), "decimal bad id: {msg}");
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+    }
+
+    /// 深度 16/8 的窗口：像素格式与按 bpp 补齐的步长都要正确。
+    #[test]
+    fn capture_maps_depth_16_and_8_to_pixel_formats() {
+        let Some(server) = live_server() else { return };
+        for (depth, format, bpp) in [
+            (16u8, PixelFormat::Rgb565, 2usize),
+            (8u8, PixelFormat::Clut8, 1usize),
+        ] {
+            let Some(window) = create_window(&server, depth, 4, 3, 1, true) else {
+                continue;
+            };
+            let frame = capture_with(&server, Some(window)).expect("depth capture");
+            assert_eq!(frame.format, format, "depth {depth}");
+            assert_eq!((frame.width, frame.height), (4, 3));
+            assert_eq!(
+                frame.stride,
+                (4 * bpp).div_ceil(4) * 4,
+                "depth {depth} stride"
+            );
+            assert_eq!(frame.data.len(), frame.stride * 3);
+            destroy_window(&server, window);
+        }
+    }
+
+    /// 不支持的深度（1 位）在分配共享内存前就被拒绝。
+    #[test]
+    fn unsupported_depth_is_rejected() {
+        let Some(server) = live_server() else { return };
+        let Some(window) = create_window(&server, 1, 4, 4, 0, true) else {
+            return;
+        };
+        let err = capture_with(&server, Some(window)).expect_err("depth 1 is unsupported");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(msg.contains("unsupported x11 depth 1"), "{msg}")
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+        destroy_window(&server, window);
+    }
+
+    /// MIT-SHM fd-passing 直测：支持的 server 读出段；拒绝 fd-passing 的
+    /// server（如 Xvfb）必须给出可读错误，而不是返回半段数据。
+    #[test]
+    fn shm_capture_returns_segment_or_surfaces_server_rejection() {
+        let Some(server) = live_server() else { return };
+        let conn = server.connection();
+        let Ok(cookie) = conn.shm_query_version() else {
+            return;
+        };
+        let Ok(version) = cookie.reply() else {
+            return;
+        };
+        if !(version.shared_pixmaps && version.major_version >= 1 && version.minor_version >= 2) {
+            eprintln!("skipped: server lacks MIT-SHM fd-passing");
+            return;
+        }
+        draw_white_rect(&server);
+        let geom = conn
+            .get_geometry(server.root_window())
+            .expect("geometry request")
+            .reply()
+            .expect("geometry reply");
+        let (w, h) = (geom.width, geom.height);
+        let seg_size = ((u32::from(w) as usize * 4).div_ceil(4) * u32::from(h) as usize) as u32;
+        match shm_capture(conn, server.root_window(), w, h, seg_size) {
+            Ok(data) => {
+                assert_eq!(data.len(), seg_size as usize);
+                assert_eq!(&data[..3], &[255, 255, 255]);
+            }
+            Err(e) => assert!(
+                e.contains("shm_get_image")
+                    || e.contains("shm_attach_fd")
+                    || e.contains("mmap")
+                    || e.contains("memfd_create"),
+                "SHM failure must name the failing step: {e}"
+            ),
+        }
+
+        let bad = shm_capture(conn, 0x0BAD_F00D, w, h, seg_size);
+        assert!(
+            bad.is_err(),
+            "invalid drawable must never produce a pixel segment"
+        );
+    }
+
+    /// 公共异步包装：连接、根窗口捕获、指定窗口捕获都走真实 X 往返。
+    #[tokio::test]
+    async fn async_capture_wrapper_reads_root_and_window() {
+        let Some(server) = live_server() else { return };
+        let Some(window) = create_window(&server, 24, 5, 4, 0x00FF_FFFF, true) else {
+            return;
+        };
+        assert!(X11Capture::display_present());
+        let capture = X11Capture::connect().expect("connect via DISPLAY");
+        let root = capture.capture_frame().await.expect("root frame");
+        assert!(root.width >= 5 && root.height >= 4);
+        let child = capture.capture_window(window).await.expect("window frame");
+        assert_eq!((child.width, child.height), (5, 4));
+        assert_eq!(child.format, PixelFormat::Bgrx);
+        destroy_window(&server, window);
+    }
+
+    /// 嵌套 Xvfb（禁用 MIT-SHM）验证 GetImage 回退路径真实可用。
+    struct NoShmXvfb {
+        child: Child,
+        display: String,
+    }
+
+    impl Drop for NoShmXvfb {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn start_no_shm_xvfb() -> Option<NoShmXvfb> {
+        if std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
+        let mut child = Command::new("Xvfb")
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                "320x240x24",
+                "-nolisten",
+                "tcp",
+                "-extension",
+                "MIT-SHM",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).ok()?;
+        let number = line.trim();
+        if number.is_empty() {
+            return None;
+        }
+        Some(NoShmXvfb {
+            child,
+            display: format!(":{number}"),
+        })
+    }
+
+    /// MIT-SHM 扩展缺失时 `capture_with` 必须回退 GetImage 并读到真实像素。
+    #[test]
+    fn getimage_fallback_used_when_shm_extension_missing() {
+        let Some(xvfb) = start_no_shm_xvfb() else {
+            return;
+        };
+        let mut server = None;
+        for _ in 0..100 {
+            if let Ok(candidate) = X11DisplayServer::connect_to(Some(&xvfb.display)) {
+                server = Some(candidate);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let Some(server) = server else {
+            eprintln!("skipped: nested Xvfb did not become reachable");
+            return;
+        };
+        let conn = server.connection();
+        assert!(
+            x11rb::connection::RequestConnection::extension_information(
+                conn,
+                x11rb::protocol::shm::X11_EXTENSION_NAME,
+            )
+            .ok()
+            .flatten()
+            .is_none(),
+            "nested Xvfb must hide MIT-SHM"
+        );
+        draw_white_rect(&server);
+        let frame = capture_with(&server, None).expect("GetImage fallback capture");
+        assert_eq!(frame.format, PixelFormat::Bgrx);
+        assert_eq!(frame.width, 320);
+        assert_eq!(frame.height, 240);
+        assert_eq!(&frame.data[..3], &[255, 255, 255]);
+    }
+
+    /// 无 DISPLAY 时 `connect` 在触碰 X server 前返回 BackendUnavailable。
+    #[test]
+    fn connect_without_display_reports_backend_unavailable() {
+        if std::env::var_os("DISPLAY").is_none() {
+            match X11Capture::connect() {
+                Err(AgentShellError::BackendUnavailable(msg)) => {
+                    assert!(msg.contains("no DISPLAY"), "{msg}")
+                }
+                Err(other) => panic!("expected BackendUnavailable, got {other:?}"),
+                Ok(_) => panic!("connect must not succeed without DISPLAY"),
+            }
+        }
+    }
+
+    /// 非 X11Error 的通道级失败也带 `x11 capture:` 前缀，便于上层归类。
+    #[test]
+    fn connection_errors_are_wrapped_as_capture_errors() {
+        let mapped = capture_reply_err(x11rb::errors::ReplyError::ConnectionError(
+            x11rb::errors::ConnectionError::UnknownError,
+        ));
+        match mapped {
+            AgentShellError::Capture(msg) => {
+                assert!(msg.starts_with("x11 capture: "), "{msg}");
+                assert!(!msg.contains("bad_value"), "{msg}");
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+    }
+
+    /// `capture_err` 统一包装底层错误描述。
+    #[test]
+    fn capture_err_prefixes_display_message() {
+        let mapped = capture_err("broken pipe");
+        match mapped {
+            AgentShellError::Capture(msg) => assert_eq!(msg, "x11 capture: broken pipe"),
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+    }
 }

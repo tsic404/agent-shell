@@ -1037,8 +1037,7 @@ mod tests {
     ///   尺寸与 SHM 可用性断言，仍验证 SHM 端到端可用。
     #[test]
     fn capture_window_shm_returns_drawn_pixels() {
-        let Ok(server) = X11DisplayServer::connect() else {
-            eprintln!("skipped: no X11 display available");
+        let Some(server) = live_server() else {
             return;
         };
 
@@ -1124,8 +1123,7 @@ mod tests {
     #[test]
     fn shm_path_directly_returns_drawn_pixels() {
         // 直击 MIT-SHM 路径：扩展必须可用，且不经降级链成功取回像素。
-        let Ok(server) = X11DisplayServer::connect() else {
-            eprintln!("skipped: no X11 display available");
+        let Some(server) = live_server() else {
             return;
         };
         if !server.is_shm_available() {
@@ -1208,8 +1206,7 @@ mod tests {
     /// 应返回空标题而非 `WindowNotFound` 错误。
     #[test]
     fn get_window_name_returns_empty_for_unnamed_window() {
-        let Ok(server) = X11DisplayServer::connect() else {
-            eprintln!("skipped: no X11 display available");
+        let Some(server) = live_server() else {
             return;
         };
 
@@ -1259,8 +1256,7 @@ mod tests {
     /// 轮询超时后给出明确错误（未映射窗口任何 WM 都不会聚焦，确定性走超时分支）。
     #[test]
     fn activate_window_confirmed_times_out_without_wm_grant() {
-        let Ok(server) = X11DisplayServer::connect() else {
-            eprintln!("skipped: no X11 display available");
+        let Some(server) = live_server() else {
             return;
         };
 
@@ -1305,8 +1301,7 @@ mod tests {
         use x11rb::protocol::xproto::PropMode;
         use x11rb::wrapper::ConnectionExt as _;
 
-        let Ok(server) = X11DisplayServer::connect() else {
-            eprintln!("skipped: no X11 display available");
+        let Some(server) = live_server() else {
             return;
         };
 
@@ -1351,5 +1346,1116 @@ mod tests {
 
         server.conn.destroy_window(win).unwrap();
         let _ = server.conn.flush();
+    }
+
+    // ─────────────── shared helpers for live-X server tests ───────────────
+
+    use std::sync::{Mutex, MutexGuard};
+
+    use x11rb::protocol::xproto::{
+        ChangeWindowAttributesAux, PropMode, Window as XWindow, WindowClass,
+    };
+    use x11rb::protocol::Event;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// Root EWMH properties are process-global on a shared Xvfb display;
+    /// serialize the tests that write them so concurrent test threads cannot
+    /// observe each other's intermediate state.
+    static ROOT_PROP_LOCK: Mutex<()> = Mutex::new(());
+
+    fn root_prop_lock() -> MutexGuard<'static, ()> {
+        ROOT_PROP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 私有 Xvfb 夹具 + 连接：用例不得连接宿主桌面（root 属性与输入注入会
+    /// 落到真实会话）。夹具随 `LiveServer` 在用例结束时关闭。
+    struct LiveServer {
+        _fixture: crate::test_fixture::PrivateDisplay,
+        server: X11DisplayServer,
+    }
+
+    impl std::ops::Deref for LiveServer {
+        type Target = X11DisplayServer;
+
+        fn deref(&self) -> &X11DisplayServer {
+            &self.server
+        }
+    }
+
+    impl std::ops::DerefMut for LiveServer {
+        fn deref_mut(&mut self) -> &mut X11DisplayServer {
+            &mut self.server
+        }
+    }
+
+    fn live_server() -> Option<LiveServer> {
+        let Some(fixture) = crate::test_fixture::PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return None;
+        };
+        let server = fixture.connect();
+        Some(LiveServer {
+            _fixture: fixture,
+            server,
+        })
+    }
+
+    fn create_window_at(
+        server: &X11DisplayServer,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        depth: u8,
+    ) -> XWindow {
+        let window = server.conn.generate_id().unwrap();
+        server
+            .conn
+            .create_window(
+                depth,
+                window,
+                server.root,
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+        server.sync().unwrap();
+        window
+    }
+
+    fn create_test_window(server: &X11DisplayServer, width: u16, height: u16) -> XWindow {
+        create_window_at(server, 0, 0, width, height, 24)
+    }
+
+    fn destroy_test_window(server: &X11DisplayServer, window: XWindow) {
+        let _ = server.conn.destroy_window(window);
+        let _ = server.conn.flush();
+    }
+
+    fn set_prop32(
+        server: &X11DisplayServer,
+        window: XWindow,
+        property: u32,
+        type_: u32,
+        values: &[u32],
+    ) {
+        server
+            .conn
+            .change_property32(PropMode::REPLACE, window, property, type_, values)
+            .unwrap();
+        server.sync().unwrap();
+    }
+
+    fn set_prop8(
+        server: &X11DisplayServer,
+        window: XWindow,
+        property: u32,
+        type_: u32,
+        bytes: &[u8],
+    ) {
+        server
+            .conn
+            .change_property8(PropMode::REPLACE, window, property, type_, bytes)
+            .unwrap();
+        server.sync().unwrap();
+    }
+
+    fn delete_prop(server: &X11DisplayServer, window: XWindow, property: u32) {
+        server.conn.delete_property(window, property).unwrap();
+        server.sync().unwrap();
+    }
+
+    fn clear_root_props(server: &X11DisplayServer) {
+        let atoms = server.atoms();
+        for property in [
+            atoms._NET_CLIENT_LIST,
+            atoms._NET_CLIENT_LIST_STACKING,
+            atoms._NET_ACTIVE_WINDOW,
+            atoms._NET_CURRENT_DESKTOP,
+            atoms._NET_NUMBER_OF_DESKTOPS,
+            atoms._NET_WORKAREA,
+        ] {
+            let _ = server.conn.delete_property(server.root, property);
+        }
+        server.sync().unwrap();
+    }
+
+    fn expect_client_message_on(
+        server: &X11DisplayServer,
+        type_atom: u32,
+        window: XWindow,
+    ) -> ClientMessageEvent {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match server.conn.poll_for_event().expect("poll X events") {
+                Some(Event::ClientMessage(ev)) if ev.type_ == type_atom && ev.window == window => {
+                    return ev;
+                }
+                Some(_) => {}
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for ClientMessage type {type_atom:#x} on window {window:#x}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Second X connection that selects `SubstructureNotify` on root, used to
+    /// capture the EWMH ClientMessages the server sends to the (absent) WM.
+    struct RootEventSpy {
+        server: LiveServer,
+    }
+
+    impl RootEventSpy {
+        /// 在调用方的同一连接/同一显示上选择 SUBSTRUCTURE_NOTIFY。
+        fn new(server: LiveServer) -> Self {
+            server
+                .conn
+                .change_window_attributes(
+                    server.root,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+                )
+                .unwrap();
+            server.sync().unwrap();
+            Self { server }
+        }
+
+        fn expect(&self, type_atom: u32, window: XWindow) -> ClientMessageEvent {
+            expect_client_message_on(&self.server, type_atom, window)
+        }
+    }
+
+    #[test]
+    fn connect_initializes_screen_atoms_and_extensions() {
+        let Some(server) = live_server() else {
+            return;
+        };
+
+        assert_eq!(server.screen_index(), 0);
+        assert_ne!(server.root_window(), 0);
+
+        let atoms = server.atoms();
+        assert_ne!(atoms._NET_CLIENT_LIST, 0);
+        assert_ne!(atoms._NET_CLIENT_LIST_STACKING, 0);
+        assert_ne!(atoms._NET_ACTIVE_WINDOW, 0);
+        assert_ne!(atoms._NET_WM_NAME, atoms.WM_CLASS);
+        assert_ne!(atoms._NET_CLOSE_WINDOW, atoms._NET_MOVERESIZE_WINDOW);
+
+        assert_ne!(server.wm_atoms.wm_protocols, 0);
+        assert_ne!(server.wm_atoms.wm_delete_window, 0);
+        assert_ne!(server.wm_atoms.wm_state, 0);
+
+        // Xvfb provides both extensions; the probes must have detected them.
+        assert!(server.is_xtest_available(), "XTest expected on Xvfb");
+        assert!(server.is_shm_available(), "MIT-SHM expected on Xvfb");
+        server.sync().expect("sync on live connection");
+    }
+
+    #[test]
+    fn client_list_and_stacking_read_root_window_order() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let _guard = root_prop_lock();
+        clear_root_props(&server);
+
+        // Missing properties are the non-EWMH-WM signal: empty list, no error.
+        assert_eq!(server.get_client_list().unwrap(), Vec::<XWindow>::new());
+        assert_eq!(
+            server.get_client_list_stacking().unwrap(),
+            Vec::<XWindow>::new()
+        );
+
+        let first = create_test_window(&server, 16, 16);
+        let second = create_test_window(&server, 16, 16);
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[first, second],
+        );
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[second, first],
+        );
+
+        assert_eq!(server.get_client_list().unwrap(), vec![first, second]);
+        assert_eq!(
+            server.get_client_list_stacking().unwrap(),
+            vec![second, first]
+        );
+
+        delete_prop(&server, server.root, server.atoms()._NET_CLIENT_LIST);
+        assert_eq!(server.get_client_list().unwrap(), Vec::<XWindow>::new());
+
+        clear_root_props(&server);
+        destroy_test_window(&server, first);
+        destroy_test_window(&server, second);
+    }
+
+    #[test]
+    fn active_window_treats_zero_pointer_as_no_focus() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let _guard = root_prop_lock();
+        clear_root_props(&server);
+
+        assert_eq!(server.get_active_window().unwrap(), None);
+
+        // EWMH uses 0 as the "no active window" sentinel.
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW.into(),
+            &[0],
+        );
+        assert_eq!(server.get_active_window().unwrap(), None);
+
+        let window = create_test_window(&server, 16, 16);
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        assert_eq!(server.get_active_window().unwrap(), Some(window));
+
+        clear_root_props(&server);
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn desktop_count_and_workarea_parse_cardinal_arrays() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let _guard = root_prop_lock();
+        clear_root_props(&server);
+
+        assert!(matches!(
+            server.get_current_desktop(),
+            Err(AgentShellError::Other(_))
+        ));
+        assert!(matches!(
+            server.get_number_of_desktops(),
+            Err(AgentShellError::Other(_))
+        ));
+        assert_eq!(server.get_work_area().unwrap(), None);
+
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_CURRENT_DESKTOP,
+            AtomEnum::CARDINAL.into(),
+            &[2],
+        );
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_NUMBER_OF_DESKTOPS,
+            AtomEnum::CARDINAL.into(),
+            &[4],
+        );
+        assert_eq!(server.get_current_desktop().unwrap(), 2);
+        assert_eq!(server.get_number_of_desktops().unwrap(), 4);
+
+        // Fewer than four cardinals cannot describe x/y/width/height.
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_WORKAREA,
+            AtomEnum::CARDINAL.into(),
+            &[10, 20, 800],
+        );
+        assert_eq!(server.get_work_area().unwrap(), None);
+
+        // Extra per-desktop entries are ignored; the first four win.
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_WORKAREA,
+            AtomEnum::CARDINAL.into(),
+            &[10, 20, 800, 600, 1, 2, 3, 4],
+        );
+        assert_eq!(
+            server.get_work_area().unwrap(),
+            Some(Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            })
+        );
+
+        clear_root_props(&server);
+    }
+
+    #[test]
+    fn window_name_prefers_net_wm_name_utf8_over_wm_name() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 16, 16);
+
+        set_prop8(
+            &server,
+            window,
+            AtomEnum::WM_NAME.into(),
+            AtomEnum::STRING.into(),
+            b"classic\0",
+        );
+        assert_eq!(server.get_window_name(window).unwrap(), "classic");
+
+        set_prop8(
+            &server,
+            window,
+            server.atoms()._NET_WM_NAME,
+            server.atoms().UTF8_STRING,
+            b"modern\0",
+        );
+        assert_eq!(server.get_window_name(window).unwrap(), "modern");
+
+        delete_prop(&server, window, server.atoms()._NET_WM_NAME);
+        assert_eq!(server.get_window_name(window).unwrap(), "classic");
+
+        delete_prop(&server, window, AtomEnum::WM_NAME.into());
+        assert_eq!(server.get_window_name(window).unwrap(), "");
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn wm_class_pid_desktop_and_states_read_window_properties() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 16, 16);
+        let atoms = server.atoms();
+
+        assert_eq!(server.get_wm_class(window).unwrap(), None);
+        assert_eq!(server.get_window_pid(window).unwrap(), None);
+        assert_eq!(server.get_window_desktop(window).unwrap(), None);
+        assert_eq!(server.get_window_states(window).unwrap(), Vec::<u32>::new());
+
+        // A property with no non-empty component yields None, not Some("").
+        set_prop8(
+            &server,
+            window,
+            atoms.WM_CLASS,
+            AtomEnum::STRING.into(),
+            b"\0\0",
+        );
+        assert_eq!(server.get_wm_class(window).unwrap(), None);
+
+        // WM_CLASS is "instance\0class\0"; an empty instance skips to class.
+        set_prop8(
+            &server,
+            window,
+            atoms.WM_CLASS,
+            AtomEnum::STRING.into(),
+            b"\0Class\0",
+        );
+        assert_eq!(
+            server.get_wm_class(window).unwrap(),
+            Some("Class".to_string())
+        );
+
+        set_prop32(
+            &server,
+            window,
+            atoms._NET_WM_PID,
+            AtomEnum::CARDINAL.into(),
+            &[4242, 9],
+        );
+        assert_eq!(server.get_window_pid(window).unwrap(), Some(4242));
+
+        set_prop32(
+            &server,
+            window,
+            atoms._NET_WM_DESKTOP,
+            AtomEnum::CARDINAL.into(),
+            &[u32::MAX],
+        );
+        assert_eq!(server.get_window_desktop(window).unwrap(), Some(u32::MAX));
+
+        set_prop32(
+            &server,
+            window,
+            atoms._NET_WM_STATE,
+            AtomEnum::ATOM.into(),
+            &[atoms._NET_WM_STATE_ABOVE, atoms._NET_WM_STATE_FULLSCREEN],
+        );
+        assert_eq!(
+            server.get_window_states(window).unwrap(),
+            vec![atoms._NET_WM_STATE_ABOVE, atoms._NET_WM_STATE_FULLSCREEN]
+        );
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn window_geometry_and_depth_match_creation_parameters() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_window_at(&server, 5, 7, 40, 30, 24);
+
+        let geometry = server.get_window_geometry(window).unwrap();
+        assert_eq!(geometry.x, 5);
+        assert_eq!(geometry.y, 7);
+        assert_eq!(geometry.width, 40);
+        assert_eq!(geometry.height, 30);
+        assert_eq!(server.window_depth(window).unwrap(), 24);
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn window_stride_pads_rows_to_32_bits_and_rejects_unknown_depth() {
+        let Some(server) = live_server() else {
+            return;
+        };
+
+        // 24 bpp: 5 px * 4 B = 20 B (already aligned), 6 px * 4 B = 24 B.
+        let five = create_test_window(&server, 5, 2);
+        assert_eq!(server.window_stride(five), Some(20));
+        let six = create_test_window(&server, 6, 2);
+        assert_eq!(server.window_stride(six), Some(24));
+
+        // InputOnly windows report depth 0: no known pixel size → None.
+        let input_only = server.conn.generate_id().unwrap();
+        server
+            .conn
+            .create_window(
+                0,
+                input_only,
+                server.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+        server.sync().unwrap();
+        assert_eq!(server.window_stride(input_only), None);
+
+        destroy_test_window(&server, five);
+        destroy_test_window(&server, six);
+        destroy_test_window(&server, input_only);
+    }
+
+    #[test]
+    fn icccm_protocols_wm_state_and_delete_window_roundtrip() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 16, 16);
+
+        assert_eq!(
+            server.get_wm_protocols(window).unwrap(),
+            Vec::<crate::icccm::WmProtocol>::new()
+        );
+        assert!(!server.supports_delete_window(window).unwrap());
+        assert!(matches!(
+            server.delete_window(window),
+            Err(AgentShellError::Input(_))
+        ));
+
+        let unknown = 0x12345u32;
+        set_prop32(
+            &server,
+            window,
+            server.wm_atoms.wm_protocols,
+            AtomEnum::ATOM.into(),
+            &[
+                server.wm_atoms.wm_delete_window,
+                server.wm_atoms.wm_take_focus,
+                server.wm_atoms.wm_ping,
+                unknown,
+            ],
+        );
+        assert_eq!(
+            server.get_wm_protocols(window).unwrap(),
+            vec![
+                crate::icccm::WmProtocol::DeleteWindow,
+                crate::icccm::WmProtocol::TakeFocus,
+                crate::icccm::WmProtocol::Ping,
+                crate::icccm::WmProtocol::Other(unknown),
+            ]
+        );
+        assert!(server.supports_delete_window(window).unwrap());
+
+        // Sent directly to the owning window: this connection receives it.
+        server
+            .send_wm_protocol(window, server.wm_atoms.wm_take_focus)
+            .unwrap();
+        let event = expect_client_message_on(&server, server.wm_atoms.wm_protocols, window);
+        assert_eq!(event.data.as_data32()[0], server.wm_atoms.wm_take_focus);
+        assert_eq!(event.format, 32);
+
+        // No WM_STATE property → WithdrawnState per ICCCM 4.1.3.1.
+        assert_eq!(
+            server.get_wm_state(window).unwrap(),
+            crate::icccm::wm_state::WITHDRAWN
+        );
+        set_prop32(
+            &server,
+            window,
+            server.wm_atoms.wm_state,
+            server.wm_atoms.wm_state,
+            &[crate::icccm::wm_state::NORMAL, 0],
+        );
+        assert_eq!(
+            server.get_wm_state(window).unwrap(),
+            crate::icccm::wm_state::NORMAL
+        );
+
+        // Protocol now advertised → graceful close is sent without error.
+        server.delete_window(window).unwrap();
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn bad_window_ids_surface_as_dbus_errors() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 16, 16);
+        destroy_test_window(&server, window);
+        let _ = server.sync();
+
+        for result in [
+            server.get_window_geometry(window).map(|_| ()),
+            server.get_window_name(window).map(|_| ()),
+            server.get_window_pid(window).map(|_| ()),
+            server
+                .property_bytes(
+                    window,
+                    server.atoms()._NET_WM_NAME,
+                    server.atoms().UTF8_STRING,
+                )
+                .map(|_| ()),
+        ] {
+            match result {
+                Err(AgentShellError::DBus(message)) => {
+                    assert!(!message.is_empty(), "error must carry X11 detail");
+                }
+                other => panic!("expected DBus error for destroyed window, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn property_helpers_distinguish_missing_wrong_type_and_truncated_data() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 16, 16);
+        let atoms = server.atoms();
+
+        assert_eq!(
+            server
+                .property_bytes(window, atoms._NET_WM_NAME, atoms.UTF8_STRING)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            server
+                .get_property_string(window, atoms._NET_WM_NAME, atoms.UTF8_STRING)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            server
+                .get_property_u32(window, atoms._NET_WM_PID, AtomEnum::CARDINAL.into())
+                .unwrap(),
+            Vec::<u32>::new()
+        );
+
+        set_prop8(
+            &server,
+            window,
+            atoms._NET_WM_NAME,
+            atoms.UTF8_STRING,
+            b"hello\0\0",
+        );
+        assert_eq!(
+            server
+                .property_bytes(window, atoms._NET_WM_NAME, atoms.UTF8_STRING)
+                .unwrap(),
+            Some(b"hello\0\0".to_vec())
+        );
+        assert_eq!(
+            server
+                .get_property_string(window, atoms._NET_WM_NAME, atoms.UTF8_STRING)
+                .unwrap(),
+            Some("hello".to_string())
+        );
+
+        // A type mismatch exposes no payload. Depending on the server it is
+        // reported either as an absent property (type None) or as the actual
+        // type with an empty value; both must decode to zero bytes.
+        let mismatched = server
+            .property_bytes(window, atoms._NET_WM_NAME, AtomEnum::CARDINAL.into())
+            .unwrap();
+        assert_eq!(
+            mismatched.unwrap_or_default(),
+            Vec::<u8>::new(),
+            "type mismatch must not expose property bytes"
+        );
+
+        // 6 bytes of CARDINAL: only the complete native-endian word decodes.
+        set_prop8(
+            &server,
+            window,
+            atoms._NET_WM_PID,
+            AtomEnum::CARDINAL.into(),
+            &[1, 0, 0, 0, 2, 3],
+        );
+        assert_eq!(
+            server
+                .get_property_u32(window, atoms._NET_WM_PID, AtomEnum::CARDINAL.into())
+                .unwrap(),
+            vec![1]
+        );
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn ewmh_root_requests_carry_expected_client_message_payloads() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let spy = RootEventSpy::new(server);
+        let server = &spy.server;
+        let window = create_test_window(server, 16, 16);
+        let atoms = server.atoms();
+
+        server.activate_window(window).unwrap();
+        let event = spy.expect(atoms._NET_ACTIVE_WINDOW, window);
+        assert_eq!(event.response_type & SEND_EVENT_FLAG, SEND_EVENT_FLAG);
+        assert_eq!(event.format, 32);
+        let data = event.data.as_data32();
+        assert_eq!(data[0], active_window_source::PAGER);
+        assert_eq!(data[1], x11rb::CURRENT_TIME);
+        assert_eq!([data[2], data[3], data[4]], [0, 0, 0]);
+
+        server.close_window(window).unwrap();
+        let event = spy.expect(atoms._NET_CLOSE_WINDOW, window);
+        assert_eq!(event.data.as_data32(), [0u32; 5]);
+
+        // Only requested fields get flags; provided values pass as two's
+        // complement (negative X on a monitor left of the primary).
+        server
+            .move_resize_window(window, Some(-5), None, Some(640), None)
+            .unwrap();
+        let event = spy.expect(atoms._NET_MOVERESIZE_WINDOW, window);
+        let data = event.data.as_data32();
+        assert_eq!(data[0], moveresize_flags::X | moveresize_flags::WIDTH);
+        assert_eq!(data[1], (-5i32) as u32);
+        assert_eq!(data[2], 0);
+        assert_eq!(data[3], 640);
+        assert_eq!(data[4], 0);
+
+        // All four fields provided: every flag set, values preserved.
+        server
+            .move_resize_window(window, Some(1), Some(2), Some(3), Some(4))
+            .unwrap();
+        let event = spy.expect(atoms._NET_MOVERESIZE_WINDOW, window);
+        assert_eq!(
+            event.data.as_data32(),
+            [
+                moveresize_flags::X
+                    | moveresize_flags::Y
+                    | moveresize_flags::WIDTH
+                    | moveresize_flags::HEIGHT,
+                1,
+                2,
+                3,
+                4
+            ]
+        );
+
+        // No fields provided: empty flag word, zero placeholders.
+        server
+            .move_resize_window(window, None, None, None, None)
+            .unwrap();
+        let event = spy.expect(atoms._NET_MOVERESIZE_WINDOW, window);
+        assert_eq!(event.data.as_data32(), [0u32; 5]);
+
+        server.set_current_desktop(3).unwrap();
+        let event = spy.expect(atoms._NET_CURRENT_DESKTOP, server.root_window());
+        let data = event.data.as_data32();
+        assert_eq!(data[0], 3);
+        assert_eq!(data[1], x11rb::CURRENT_TIME);
+        assert_eq!([data[2], data[3], data[4]], [0, 0, 0]);
+
+        server.move_window_to_desktop(window, u32::MAX).unwrap();
+        let event = spy.expect(atoms._NET_WM_DESKTOP, window);
+        assert_eq!(event.data.as_data32(), [u32::MAX, 0, 0, 0, 0]);
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn wm_state_requests_switch_expected_atoms_and_actions() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let spy = RootEventSpy::new(server);
+        let server = &spy.server;
+        let window = create_test_window(server, 16, 16);
+        let atoms = server.atoms();
+
+        server.minimize_window(window).unwrap();
+        let event = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(
+            event.data.as_data32(),
+            [wm_state_action::ADD, atoms._NET_WM_STATE_HIDDEN, 0, 0, 0]
+        );
+
+        server.maximize_window(window, true).unwrap();
+        let vertical = spy.expect(atoms._NET_WM_STATE, window);
+        let horizontal = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(
+            vertical.data.as_data32(),
+            [
+                wm_state_action::ADD,
+                atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                0,
+                0,
+                0
+            ]
+        );
+        assert_eq!(
+            horizontal.data.as_data32(),
+            [
+                wm_state_action::ADD,
+                atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                0,
+                0,
+                0
+            ]
+        );
+
+        server.maximize_window(window, false).unwrap();
+        let vertical = spy.expect(atoms._NET_WM_STATE, window);
+        let horizontal = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(vertical.data.as_data32()[0], wm_state_action::REMOVE);
+        assert_eq!(
+            vertical.data.as_data32()[1],
+            atoms._NET_WM_STATE_MAXIMIZED_VERT
+        );
+        assert_eq!(horizontal.data.as_data32()[0], wm_state_action::REMOVE);
+        assert_eq!(
+            horizontal.data.as_data32()[1],
+            atoms._NET_WM_STATE_MAXIMIZED_HORZ
+        );
+
+        server.set_fullscreen(window, true).unwrap();
+        let event = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(
+            event.data.as_data32(),
+            [
+                wm_state_action::ADD,
+                atoms._NET_WM_STATE_FULLSCREEN,
+                0,
+                0,
+                0
+            ]
+        );
+        server.set_fullscreen(window, false).unwrap();
+        let event = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(event.data.as_data32()[0], wm_state_action::REMOVE);
+
+        server.set_keep_above(window, true).unwrap();
+        let event = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(
+            event.data.as_data32(),
+            [wm_state_action::ADD, atoms._NET_WM_STATE_ABOVE, 0, 0, 0]
+        );
+        server.set_keep_above(window, false).unwrap();
+        let event = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(event.data.as_data32()[0], wm_state_action::REMOVE);
+
+        server
+            .toggle_wm_state(window, wm_state_action::TOGGLE, atoms._NET_WM_STATE_ABOVE)
+            .unwrap();
+        let event = spy.expect(atoms._NET_WM_STATE, window);
+        assert_eq!(
+            event.data.as_data32(),
+            [wm_state_action::TOGGLE, atoms._NET_WM_STATE_ABOVE, 0, 0, 0]
+        );
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn activate_window_confirmed_succeeds_when_property_already_matches() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let _guard = root_prop_lock();
+        clear_root_props(&server);
+        let window = create_test_window(&server, 16, 16);
+
+        // Simulate a WM that already granted focus before the request.
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW.into(),
+            &[window],
+        );
+        server.activate_window_confirmed(window).unwrap();
+
+        clear_root_props(&server);
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn unminimize_window_succeeds_when_hidden_state_absent() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 16, 16);
+
+        // No _NET_WM_STATE_HIDDEN → the confirmation poll exits at once.
+        server.unminimize_window(window).unwrap();
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn capture_falls_back_to_get_image_when_shm_disabled() {
+        let Some(mut server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 8, 8);
+        let gc = server.conn.generate_id().unwrap();
+        // GetImage on a window requires it to be viewable; map it so the
+        // fallback path is deterministic even on a shared/nested display.
+        server.conn.map_window(window).unwrap();
+        server.sync().unwrap();
+        server
+            .conn
+            .create_gc(
+                gc,
+                window,
+                &x11rb::protocol::xproto::CreateGCAux::new().foreground(0x00FF00FF),
+            )
+            .unwrap();
+        server
+            .conn
+            .poly_fill_rectangle(
+                window,
+                gc,
+                &[x11rb::protocol::xproto::Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 8,
+                    height: 8,
+                }],
+            )
+            .unwrap();
+        server.sync().unwrap();
+
+        server.shm_available = false;
+        let data = match server.capture_window(window) {
+            Ok(data) => data,
+            Err(AgentShellError::DBus(message)) if message.contains("Match") => {
+                // A shared display may host a WM/compositor that leaves the
+                // child unmapped (GetImage requires a viewable drawable).
+                // Root is always viewable and exercises the same XGetImage
+                // fallback path.
+                let geometry = server.get_window_geometry(server.root).unwrap();
+                let data = server
+                    .capture_window(server.root)
+                    .expect("root XGetImage fallback");
+                let stride = (geometry.width as usize * 4).div_ceil(4) * 4;
+                assert_eq!(data.len(), stride * geometry.height as usize);
+                data
+            }
+            Err(other) => panic!("unexpected capture error: {other:?}"),
+        };
+        if data.len() == 8 * 8 * 4 {
+            assert_ne!(u32::from_ne_bytes(data[0..4].try_into().unwrap()), 0);
+            for pixel in data.as_chunks::<4>().0 {
+                assert_eq!(pixel, &data[0..4], "uniform fill across XGetImage data");
+            }
+        }
+    }
+
+    #[test]
+    fn xtest_injection_moves_pointer_when_extension_present() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        if !server.is_xtest_available() {
+            eprintln!("skipped: XTest extension unavailable");
+            return;
+        }
+
+        server.fake_key_event(38, true).unwrap();
+        server.fake_key_event(38, false).unwrap();
+        server.fake_button_event(1, true).unwrap();
+        server.fake_button_event(1, false).unwrap();
+        server.fake_motion_event(7, 9).unwrap();
+        server.sync().unwrap();
+
+        let pointer = server
+            .conn
+            .query_pointer(server.root_window())
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!((pointer.root_x, pointer.root_y), (7, 9));
+    }
+
+    #[test]
+    fn xtest_injection_reports_input_error_when_extension_unavailable() {
+        let Some(mut server) = live_server() else {
+            return;
+        };
+        server.xtest_available = false;
+
+        for result in [
+            server.fake_key_event(38, true),
+            server.fake_button_event(1, true),
+            server.fake_motion_event(1, 1),
+        ] {
+            match result {
+                Err(AgentShellError::Input(message)) => {
+                    assert!(
+                        message.contains("XTest extension unavailable"),
+                        "unexpected message: {message}"
+                    );
+                }
+                other => panic!("expected Input error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn primary_output_geometry_is_a_positive_rectangle() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let geometry = server.primary_output_geometry().unwrap();
+        assert!(geometry.width > 0, "width must be positive: {geometry:?}");
+        assert!(geometry.height > 0, "height must be positive: {geometry:?}");
+        assert!(geometry.x >= 0);
+        assert!(geometry.y >= 0);
+    }
+
+    #[test]
+    fn capture_shm_rejects_segment_sizes_beyond_protocol_limit() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let window = create_test_window(&server, 8, 8);
+
+        // stride × height = 65_535_000_000 > u32::MAX: refuse instead of
+        // truncating the segment size to 32 bits.
+        let err = server
+            .capture_window_shm(window, 1, u16::MAX, 1_000_000)
+            .expect_err("oversized segment must be rejected");
+        match err {
+            AgentShellError::Capture(message) => {
+                assert!(
+                    message.contains("segment size overflow"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn capture_input_only_window_reports_dbus_error_from_get_image() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        // Depth 0 → no SHM stride; XGetImage on InputOnly is BadMatch.
+        let window = server.conn.generate_id().unwrap();
+        server
+            .conn
+            .create_window(
+                0,
+                window,
+                server.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+        server.sync().unwrap();
+
+        match server.capture_window(window) {
+            Err(AgentShellError::DBus(message)) => {
+                assert!(!message.is_empty(), "error must carry X11 detail");
+            }
+            other => panic!("expected DBus error for InputOnly capture, got {other:?}"),
+        }
+
+        destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn connect_to_malformed_display_never_panics() {
+        // Parse failure (not an I/O failure) maps to BackendUnavailable.
+        match X11DisplayServer::connect_to(Some(":::")) {
+            Err(AgentShellError::BackendUnavailable(message)) => {
+                assert!(!message.is_empty(), "error must carry X11 detail");
+            }
+            Err(other) => panic!("expected BackendUnavailable, got {other:?}"),
+            Ok(_) => panic!("malformed DISPLAY must not connect"),
+        }
+    }
+
+    #[test]
+    fn init_rejects_screen_index_out_of_range() {
+        let Ok((conn, _screen)) = RustConnection::connect(None) else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        match X11DisplayServer::init(conn, usize::MAX) {
+            Err(AgentShellError::BackendUnavailable(message)) => {
+                assert!(
+                    message.contains("screen index out of range"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected BackendUnavailable for bad screen, got {other:?}"),
+        }
     }
 }

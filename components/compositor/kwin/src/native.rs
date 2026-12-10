@@ -324,6 +324,199 @@ fn resolve_desktop_id<'a>(desktops: &'a [(u32, String, String)], id: &str) -> Op
 mod tests {
     use super::*;
     use agent_shell_core::types::WindowState;
+    use std::sync::Arc;
+
+    use crate::dbus_bridge::tests::TestBus;
+
+    #[derive(Clone)]
+    struct FakeKWinApi {
+        info: Arc<std::sync::Mutex<HashMap<String, HashMap<String, OwnedValue>>>>,
+        _conn: Connection,
+    }
+
+    #[zbus::interface(name = "org.kde.KWin")]
+    impl FakeKWinApi {
+        #[zbus(name = "getWindowInfo")]
+        fn get_window_info(&self, uuid: String) -> HashMap<String, OwnedValue> {
+            self.info
+                .lock()
+                .unwrap()
+                .get(&uuid)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeVdm {
+        desktops: Vec<(u32, String, String)>,
+        current: Arc<std::sync::Mutex<String>>,
+        _conn: Connection,
+    }
+
+    #[zbus::interface(name = "org.kde.KWin.VirtualDesktopManager")]
+    impl FakeVdm {
+        #[zbus(property, name = "desktops")]
+        fn desktops(&self) -> Vec<(u32, String, String)> {
+            self.desktops.clone()
+        }
+
+        #[zbus(property, name = "current")]
+        fn current(&self) -> String {
+            self.current.lock().unwrap().clone()
+        }
+
+        #[zbus(property, name = "current")]
+        fn set_current(&self, value: String) {
+            *self.current.lock().unwrap() = value;
+        }
+    }
+
+    /// 在私有 bus 上注册假 `/KWin` + `/VirtualDesktopManager`，返回原生通道
+    /// 与当前桌面 id 观测点。
+    async fn native_with_fake(
+        bus: &TestBus,
+        info: HashMap<String, HashMap<String, OwnedValue>>,
+    ) -> (KWinNative, Arc<std::sync::Mutex<String>>) {
+        let service_conn = bus.connect().await;
+        let current = Arc::new(std::sync::Mutex::new("vd-uuid-1".to_string()));
+        service_conn
+            .object_server()
+            .at(
+                KWIN_PATH,
+                FakeKWinApi {
+                    info: Arc::new(std::sync::Mutex::new(info)),
+                    _conn: service_conn.clone(),
+                },
+            )
+            .await
+            .expect("register /KWin");
+        service_conn
+            .object_server()
+            .at(
+                VD_PATH,
+                FakeVdm {
+                    desktops: vec![
+                        (0, "vd-uuid-1".to_string(), "Desktop 1".to_string()),
+                        (1, "vd-uuid-2".to_string(), "Desktop 2".to_string()),
+                    ],
+                    current: Arc::clone(&current),
+                    _conn: service_conn.clone(),
+                },
+            )
+            .await
+            .expect("register /VirtualDesktopManager");
+        service_conn
+            .request_name("org.kde.KWin")
+            .await
+            .expect("claim org.kde.KWin");
+        let client_conn = bus.connect().await;
+        let native = KWinNative::new(client_conn)
+            .await
+            .expect("native proxies build");
+        (native, current)
+    }
+
+    /// `getWindowInfo` 的 a{sv} 回执直接反序列化为变体映射；未知 uuid 为空 map。
+    #[tokio::test]
+    async fn window_info_roundtrips_variant_map() {
+        let bus = TestBus::start().await;
+        let mut info = HashMap::new();
+        let mut entry = HashMap::new();
+        entry.insert("uuid".to_string(), s("u-1"));
+        entry.insert("caption".to_string(), s("Terminal"));
+        entry.insert("x".to_string(), OwnedValue::from(10.0_f64));
+        info.insert("u-1".to_string(), entry);
+        let (native, _) = native_with_fake(&bus, info).await;
+
+        let map = native.window_info("u-1").await.expect("getWindowInfo");
+        assert_eq!(
+            map.get("caption").and_then(as_string).as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(map.get("x").and_then(as_coord_i32), Some(10));
+
+        let missing = native.window_info("nope").await.expect("empty map");
+        assert!(missing.is_empty());
+    }
+
+    /// VirtualDesktopManager 属性：desktops 的 a(uss) 与 current 原样回读。
+    #[tokio::test]
+    async fn desktops_and_current_properties_roundtrip() {
+        let bus = TestBus::start().await;
+        let (native, _) = native_with_fake(&bus, HashMap::new()).await;
+        assert_eq!(
+            native.desktops().await.expect("desktops"),
+            vec![
+                (0, "vd-uuid-1".to_string(), "Desktop 1".to_string()),
+                (1, "vd-uuid-2".to_string(), "Desktop 2".to_string()),
+            ]
+        );
+        assert_eq!(
+            native.current_desktop().await.expect("current"),
+            "vd-uuid-1"
+        );
+    }
+
+    /// 工作区装配：number = position + 1，当前 id 即 is_active。
+    #[tokio::test]
+    async fn workspaces_assembles_numbers_and_active_flag() {
+        let bus = TestBus::start().await;
+        let (native, _) = native_with_fake(&bus, HashMap::new()).await;
+        let ws = native.workspaces().await.expect("workspaces");
+        assert_eq!(ws.len(), 2);
+        assert_eq!(ws[0].number, 1);
+        assert!(ws[0].is_active);
+        assert_eq!(ws[0].name, "Desktop 1");
+        assert_eq!(ws[1].number, 2);
+        assert!(!ws[1].is_active);
+    }
+
+    /// 数字 id 翻译为 UUID 后写 current；未知 id 显式拒绝，不交给 KWin 夹取。
+    #[tokio::test]
+    async fn set_current_desktop_resolves_ids_and_rejects_unknown() {
+        let bus = TestBus::start().await;
+        let (native, current) = native_with_fake(&bus, HashMap::new()).await;
+
+        native.set_current_desktop("2").await.expect("numeric id");
+        assert_eq!(*current.lock().unwrap(), "vd-uuid-2");
+
+        native
+            .set_current_desktop("vd-uuid-1")
+            .await
+            .expect("uuid id");
+        assert_eq!(*current.lock().unwrap(), "vd-uuid-1");
+
+        let err = native
+            .set_current_desktop("9")
+            .await
+            .expect_err("unknown id must fail");
+        assert!(
+            err.to_string().contains("workspace not found: 9"),
+            "got: {err}"
+        );
+    }
+
+    /// 服务不可达：各 D-Bus 调用报带接口名的 Scripting 错误。
+    #[tokio::test]
+    async fn unreachable_service_errors_name_the_call() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let native = KWinNative::new(conn).await.expect("proxies build lazily");
+
+        let err = native.window_info("u-1").await.expect_err("no service");
+        assert!(err.to_string().contains("getWindowInfo(u-1)"), "got: {err}");
+        let err = native.desktops().await.expect_err("no service");
+        assert!(
+            err.to_string().contains("VirtualDesktopManager.desktops"),
+            "got: {err}"
+        );
+        let err = native.current_desktop().await.expect_err("no service");
+        assert!(
+            err.to_string().contains("VirtualDesktopManager.current"),
+            "got: {err}"
+        );
+    }
     use zbus::zvariant::{Array, Str, Value};
 
     fn s(v: &str) -> OwnedValue {
@@ -513,5 +706,63 @@ mod tests {
         assert_eq!(resolve_desktop_id(&desktops, ""), None);
         assert_eq!(resolve_desktop_id(&desktops, "abc"), None);
         assert_eq!(resolve_desktop_id(&desktops, "-1"), None);
+    }
+
+    /// NET::WindowType 整数表：每个已知值映射到对应 core 类型，未知值 Unknown。
+    #[test]
+    fn window_type_int_table_maps_every_known_value() {
+        use agent_shell_core::types::WindowType;
+        let cases = [
+            (0, WindowType::Normal),
+            (1, WindowType::Desktop),
+            (2, WindowType::Dock),
+            (4, WindowType::DropdownMenu),
+            (5, WindowType::Dialog),
+            (8, WindowType::Utility),
+            (9, WindowType::Splash),
+            (10, WindowType::DropdownMenu),
+            (12, WindowType::Tooltip),
+            (13, WindowType::Notification),
+            (3, WindowType::Unknown),
+            (99, WindowType::Unknown),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(parse_window_type_int(raw), want, "type {raw}");
+        }
+    }
+
+    /// 多状态共存与空 desktopFile 过滤；desktops 非数组时不产生 workspace。
+    #[test]
+    fn parse_window_combines_states_and_filters_empty_desktop_file() {
+        let mut map = HashMap::new();
+        map.insert("uuid".to_string(), s("u-1"));
+        map.insert("minimized".to_string(), OwnedValue::from(true));
+        map.insert("maximizeVertical".to_string(), OwnedValue::from(true));
+        map.insert("fullscreen".to_string(), OwnedValue::from(true));
+        map.insert("keepAbove".to_string(), OwnedValue::from(false));
+        map.insert("desktopFile".to_string(), s(""));
+        map.insert("desktops".to_string(), s("not-an-array"));
+
+        let w = parse_window(&map, 0).expect("window");
+        assert_eq!(
+            w.states,
+            vec![
+                WindowState::Minimized,
+                WindowState::Maximized,
+                WindowState::FullScreen
+            ]
+        );
+        assert_eq!(w.desktop_file, None);
+        assert_eq!(w.workspace_id, None);
+        assert!(!w.keep_above);
+    }
+
+    /// 几何坐标的 i64/i32 形态都被归一化；字符串等错误类型被忽略。
+    #[test]
+    fn coordinate_normalization_accepts_i64_and_i32_but_not_strings() {
+        assert_eq!(as_coord_i32(&OwnedValue::from(42_i64)), Some(42));
+        assert_eq!(as_coord_i32(&OwnedValue::from(43_i32)), Some(43));
+        assert_eq!(as_coord_i32(&s("44")), None);
+        assert!(as_string_vec(&s("not-an-array")).is_none());
     }
 }

@@ -765,4 +765,493 @@ mod tests {
             keep_above: false,
         }
     }
+
+    fn window_info(title: &str, app_id: &str) -> crate::types::WindowInfo {
+        crate::types::WindowInfo {
+            id: win_id(),
+            title: title.into(),
+            app_id: app_id.into(),
+            pid: 7,
+            geometry: Rect::default(),
+            frame_geometry: Rect::default(),
+            states: vec![],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 0,
+            desktop_file: None,
+            window_type: crate::types::WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        }
+    }
+
+    fn workspace_info() -> crate::types::WorkspaceInfo {
+        crate::types::WorkspaceInfo {
+            id: crate::types::WorkspaceId {
+                native_id: "1".into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            name: "one".into(),
+            number: 1,
+            is_active: true,
+            monitor_ids: vec![],
+            window_ids: vec![],
+        }
+    }
+
+    fn monitor_info() -> crate::types::MonitorInfo {
+        crate::types::MonitorInfo {
+            id: crate::types::MonitorId {
+                native_id: "eDP-1".into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            name: "eDP-1".into(),
+            geometry: Rect::default(),
+            physical_geometry: Rect::default(),
+            scale: 1.0,
+            is_primary: true,
+            workspace_id: None,
+        }
+    }
+
+    fn key_combo() -> KeyCombo {
+        KeyCombo {
+            keys: vec![crate::types::Key::Char('k')],
+            modifiers: crate::types::ModifierMask::NONE,
+        }
+    }
+
+    #[test]
+    fn event_source_reports_each_payloads_origin() {
+        let now = Instant::now();
+        let id = win_id();
+        let cases: Vec<(DesktopEvent, EventSource)> = vec![
+            (
+                DesktopEvent::WindowOpened {
+                    info: window_info("t", "a"),
+                    source: EventSource::KWinWayland,
+                    occurred_at: now,
+                },
+                EventSource::KWinWayland,
+            ),
+            (
+                DesktopEvent::WindowClosed {
+                    id: id.clone(),
+                    source: EventSource::KWinX11,
+                    occurred_at: now,
+                },
+                EventSource::KWinX11,
+            ),
+            (
+                DesktopEvent::WindowFocused {
+                    info: window_info("t", "a"),
+                    source: EventSource::MutterShell,
+                    occurred_at: now,
+                },
+                EventSource::MutterShell,
+            ),
+            (
+                DesktopEvent::WindowMoved {
+                    id: id.clone(),
+                    geometry: Rect::default(),
+                    source: EventSource::MutterEval,
+                    occurred_at: now,
+                },
+                EventSource::MutterEval,
+            ),
+            (
+                DesktopEvent::WindowStateChanged {
+                    id: id.clone(),
+                    states: vec![crate::types::WindowState::Maximized],
+                    source: EventSource::MutterExtension,
+                    occurred_at: now,
+                },
+                EventSource::MutterExtension,
+            ),
+            (
+                DesktopEvent::WindowMetadataChanged {
+                    id: id.clone(),
+                    title: Some("new".into()),
+                    app_id: None,
+                    source: EventSource::Hyprland,
+                    occurred_at: now,
+                },
+                EventSource::Hyprland,
+            ),
+            (
+                DesktopEvent::WindowStackingChanged {
+                    ids: vec![id.clone()],
+                    source: EventSource::Treeland,
+                    occurred_at: now,
+                },
+                EventSource::Treeland,
+            ),
+            (
+                DesktopEvent::WorkspaceChanged {
+                    info: workspace_info(),
+                    source: EventSource::Sway,
+                    occurred_at: now,
+                },
+                EventSource::Sway,
+            ),
+            (
+                DesktopEvent::WorkspaceListChanged {
+                    workspaces: vec![workspace_info()],
+                    source: EventSource::WlrWayland,
+                    occurred_at: now,
+                },
+                EventSource::WlrWayland,
+            ),
+            (
+                DesktopEvent::WorkspaceWindowMoved {
+                    window_id: id.clone(),
+                    from: None,
+                    to: Some(crate::types::WorkspaceId {
+                        native_id: "2".into(),
+                        de_type: DesktopEnvironment::KDE,
+                    }),
+                    source: EventSource::X11Generic,
+                    occurred_at: now,
+                },
+                EventSource::X11Generic,
+            ),
+            (
+                DesktopEvent::MonitorHotplug {
+                    monitor: monitor_info(),
+                    added: true,
+                    source: EventSource::KWinWayland,
+                    occurred_at: now,
+                },
+                EventSource::KWinWayland,
+            ),
+            (
+                DesktopEvent::MonitorChanged {
+                    monitor: monitor_info(),
+                    source: EventSource::KWinWayland,
+                    occurred_at: now,
+                },
+                EventSource::KWinWayland,
+            ),
+            (
+                DesktopEvent::PointerButton {
+                    window_id: Some(id.clone()),
+                    button: crate::types::MouseButton::Left,
+                    pressed: true,
+                    position: (3, 4),
+                    source: EventSource::Input,
+                    occurred_at: now,
+                },
+                EventSource::Input,
+            ),
+            (
+                DesktopEvent::KeyComboPressed {
+                    combo: key_combo(),
+                    source: EventSource::Hyprland,
+                    occurred_at: now,
+                },
+                EventSource::Hyprland,
+            ),
+            (
+                DesktopEvent::AppLaunched {
+                    app_id: "firefox".into(),
+                    pid: 42,
+                    desktop_file: None,
+                    source: EventSource::Portal,
+                    occurred_at: now,
+                },
+                EventSource::Portal,
+            ),
+            (
+                DesktopEvent::AppExited {
+                    pid: 42,
+                    source: EventSource::Portal,
+                    occurred_at: now,
+                },
+                EventSource::Portal,
+            ),
+            (
+                DesktopEvent::FullscreenChanged {
+                    enabled: true,
+                    window_id: Some(id.clone()),
+                    source: EventSource::KWinWayland,
+                    occurred_at: now,
+                },
+                EventSource::KWinWayland,
+            ),
+            (
+                DesktopEvent::PowerStateChanged {
+                    state: crate::services::PowerState::Suspend,
+                    source: EventSource::Power,
+                    occurred_at: now,
+                },
+                EventSource::Power,
+            ),
+            (
+                DesktopEvent::AccessibilityTreeChanged {
+                    app_pid: 9,
+                    change_type: crate::services::AccessibilityChange::NodeAdded,
+                    source: EventSource::AtSpi,
+                    occurred_at: now,
+                },
+                EventSource::AtSpi,
+            ),
+        ];
+        assert_eq!(cases.len(), 19, "every sourced DesktopEvent variant");
+        for (event, expected) in cases {
+            assert_eq!(event.source(), &expected, "wrong source for {event:?}");
+        }
+        // Noop 不带 source 载荷，固定归属 Portal。
+        assert_eq!(DesktopEvent::Noop.source(), &EventSource::Portal);
+    }
+
+    #[test]
+    fn priority_maps_medium_and_low_variants() {
+        let now = Instant::now();
+        let id = win_id();
+        let medium = [
+            DesktopEvent::WindowStateChanged {
+                id: id.clone(),
+                states: vec![],
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::WindowMoved {
+                id: id.clone(),
+                geometry: Rect::default(),
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::WorkspaceChanged {
+                info: workspace_info(),
+                source: EventSource::Sway,
+                occurred_at: now,
+            },
+            DesktopEvent::MonitorHotplug {
+                monitor: monitor_info(),
+                added: false,
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::MonitorChanged {
+                monitor: monitor_info(),
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::PointerButton {
+                window_id: None,
+                button: crate::types::MouseButton::Right,
+                pressed: false,
+                position: (0, 0),
+                source: EventSource::Input,
+                occurred_at: now,
+            },
+            DesktopEvent::KeyComboPressed {
+                combo: key_combo(),
+                source: EventSource::Hyprland,
+                occurred_at: now,
+            },
+        ];
+        for event in medium {
+            assert_eq!(event.priority(), EventPriority::Medium, "{event:?}");
+        }
+
+        let low = [
+            DesktopEvent::WindowMetadataChanged {
+                id: id.clone(),
+                title: None,
+                app_id: None,
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::WindowStackingChanged {
+                ids: vec![],
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::WorkspaceListChanged {
+                workspaces: vec![],
+                source: EventSource::Sway,
+                occurred_at: now,
+            },
+            DesktopEvent::WorkspaceWindowMoved {
+                window_id: id.clone(),
+                from: None,
+                to: None,
+                source: EventSource::Sway,
+                occurred_at: now,
+            },
+            DesktopEvent::AppLaunched {
+                app_id: "x".into(),
+                pid: 1,
+                desktop_file: None,
+                source: EventSource::Portal,
+                occurred_at: now,
+            },
+            DesktopEvent::AppExited {
+                pid: 1,
+                source: EventSource::Portal,
+                occurred_at: now,
+            },
+            DesktopEvent::FullscreenChanged {
+                enabled: false,
+                window_id: None,
+                source: EventSource::KWinWayland,
+                occurred_at: now,
+            },
+            DesktopEvent::PowerStateChanged {
+                state: crate::services::PowerState::On,
+                source: EventSource::Power,
+                occurred_at: now,
+            },
+            DesktopEvent::AccessibilityTreeChanged {
+                app_pid: 2,
+                change_type: crate::services::AccessibilityChange::PropertyChanged,
+                source: EventSource::AtSpi,
+                occurred_at: now,
+            },
+            DesktopEvent::Noop,
+        ];
+        for event in low {
+            assert_eq!(event.priority(), EventPriority::Low, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn filter_matches_categories_priority_and_rejects_noop() {
+        let now = Instant::now();
+        let id = win_id();
+        let window = DesktopEvent::WindowClosed {
+            id: id.clone(),
+            source: EventSource::KWinWayland,
+            occurred_at: now,
+        };
+        let fullscreen = DesktopEvent::FullscreenChanged {
+            enabled: true,
+            window_id: Some(id.clone()),
+            source: EventSource::KWinWayland,
+            occurred_at: now,
+        };
+        let workspace = DesktopEvent::WorkspaceChanged {
+            info: workspace_info(),
+            source: EventSource::Sway,
+            occurred_at: now,
+        };
+        let monitor = DesktopEvent::MonitorHotplug {
+            monitor: monitor_info(),
+            added: true,
+            source: EventSource::KWinWayland,
+            occurred_at: now,
+        };
+        let input = DesktopEvent::KeyComboPressed {
+            combo: key_combo(),
+            source: EventSource::Hyprland,
+            occurred_at: now,
+        };
+        let app = DesktopEvent::AppExited {
+            pid: 5,
+            source: EventSource::Portal,
+            occurred_at: now,
+        };
+        let a11y = DesktopEvent::AccessibilityTreeChanged {
+            app_pid: 5,
+            change_type: crate::services::AccessibilityChange::NodeRemoved,
+            source: EventSource::AtSpi,
+            occurred_at: now,
+        };
+        let power = DesktopEvent::PowerStateChanged {
+            state: crate::services::PowerState::Off,
+            source: EventSource::Power,
+            occurred_at: now,
+        };
+
+        let all = EventFilter::all();
+        assert!(all.window_events && all.workspace_events && all.monitor_events);
+        assert!(all.input_events && all.app_events && all.a11y_events && all.power_events);
+        assert_eq!(all.priority, None);
+        for event in [
+            &window,
+            &fullscreen,
+            &workspace,
+            &monitor,
+            &input,
+            &app,
+            &a11y,
+            &power,
+        ] {
+            assert!(all.matches(event), "all() must match {event:?}");
+        }
+        assert!(
+            !all.matches(&DesktopEvent::Noop),
+            "Noop is never deliverable"
+        );
+
+        // 每个类别开关独立生效：关掉后该类事件不匹配，其它类不受影响。
+        let cases: [(fn(&mut EventFilter), &DesktopEvent); 7] = [
+            (|f| f.window_events = false, &window),
+            (|f| f.workspace_events = false, &workspace),
+            (|f| f.monitor_events = false, &monitor),
+            (|f| f.input_events = false, &input),
+            (|f| f.app_events = false, &app),
+            (|f| f.a11y_events = false, &a11y),
+            (|f| f.power_events = false, &power),
+        ];
+        for (disable, event) in cases {
+            let mut filter = EventFilter::all();
+            disable(&mut filter);
+            assert!(
+                !filter.matches(event),
+                "disabled category still matched {event:?}"
+            );
+        }
+        // FullscreenChanged 归窗口类别。
+        let mut no_windows = EventFilter::all();
+        no_windows.window_events = false;
+        assert!(!no_windows.matches(&fullscreen));
+
+        let high_only = EventFilter {
+            priority: Some(EventPriority::High),
+            ..EventFilter::all()
+        };
+        assert!(high_only.matches(&window));
+        assert!(
+            !high_only.matches(&workspace),
+            "Medium must not pass High filter"
+        );
+        let medium_only = EventFilter {
+            priority: Some(EventPriority::Medium),
+            ..EventFilter::all()
+        };
+        assert!(!medium_only.matches(&window));
+        assert!(medium_only.matches(&monitor));
+    }
+
+    #[test]
+    fn hub_capacity_clamps_and_debug_reports_it() {
+        let clamped = EventHub::with_capacity(0);
+        assert_eq!(format!("{clamped:?}"), "EventHub { capacity: 1, .. }");
+        let defaulted = EventHub::default();
+        assert_eq!(format!("{defaulted:?}"), "EventHub { capacity: 1024, .. }");
+        assert_eq!(defaulted.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn unsubscribing_ends_recv_and_unknown_ids_are_noops() {
+        let hub = EventHub::new();
+        hub.unsubscribe(Uuid::new_v4());
+        assert_eq!(
+            hub.subscriber_count(),
+            0,
+            "unknown id must not create entries"
+        );
+
+        let mut sub = hub.subscribe(EventFilter::all());
+        assert_eq!(hub.subscriber_count(), 1);
+        let id = sub.id();
+        hub.unsubscribe(id);
+        assert_eq!(hub.subscriber_count(), 0);
+        assert!(
+            sub.recv().await.is_none(),
+            "receiver must end once its sender is dropped"
+        );
+    }
 }

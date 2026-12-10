@@ -854,4 +854,188 @@ mod tests {
             "close must not use w.close(); script: {script}"
         );
     }
+
+    #[test]
+    fn file_names_cover_every_template_uniquely() {
+        let names: Vec<&str> = [
+            ScriptTemplate::ListWindows,
+            ScriptTemplate::GetActiveWindow,
+            ScriptTemplate::FocusWindow,
+            ScriptTemplate::MoveWindow,
+            ScriptTemplate::ResizeWindow,
+            ScriptTemplate::CloseWindow,
+            ScriptTemplate::SetWindowGeometry,
+            ScriptTemplate::MinimizeWindow,
+            ScriptTemplate::MaximizeWindow,
+            ScriptTemplate::ListWorkspaces,
+            ScriptTemplate::SwitchWorkspace,
+            ScriptTemplate::MoveWindowToWorkspace,
+            ScriptTemplate::ListMonitors,
+            ScriptTemplate::EventMonitor,
+        ]
+        .iter()
+        .map(ScriptTemplate::file_name)
+        .collect();
+        assert_eq!(names.len(), 14);
+        for name in &names {
+            assert!(name.ends_with(".js"), "not a script name: {name}");
+        }
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), 14, "file names must be distinct");
+    }
+
+    /// 每个带参模板在 v5/v6 下都能渲染；v5 用 geometry/整数桌面，v6 用
+    /// frameGeometry/desktops 数组——版本兼容层不可整体塌成一支。
+    #[test]
+    fn parameterized_templates_render_both_versions() {
+        let cases: &[(ScriptTemplate, &[(&str, Value)])] = &[
+            (ScriptTemplate::FocusWindow, &[("ID", json!("w1"))]),
+            (
+                ScriptTemplate::MoveWindow,
+                &[("ID", json!("w1")), ("X", json!(10)), ("Y", json!(20))],
+            ),
+            (
+                ScriptTemplate::ResizeWindow,
+                &[("ID", json!("w1")), ("W", json!(800)), ("H", json!(600))],
+            ),
+            (ScriptTemplate::CloseWindow, &[("ID", json!("w1"))]),
+            (
+                ScriptTemplate::SetWindowGeometry,
+                &[
+                    ("ID", json!("w1")),
+                    ("X", json!(10)),
+                    ("Y", json!(20)),
+                    ("W", json!(800)),
+                    ("H", json!(600)),
+                ],
+            ),
+            (
+                ScriptTemplate::MinimizeWindow,
+                &[("ID", json!("w1")), ("NUM", json!(1))],
+            ),
+            (
+                ScriptTemplate::MaximizeWindow,
+                &[("ID", json!("w1")), ("NUM", json!(1))],
+            ),
+            (ScriptTemplate::SwitchWorkspace, &[("WS", json!("2"))]),
+            (
+                ScriptTemplate::MoveWindowToWorkspace,
+                &[("ID", json!("w1")), ("WS", json!("2"))],
+            ),
+        ];
+        for (tpl, args) in cases {
+            for v6 in [true, false] {
+                let script = tpl
+                    .render(v6, args)
+                    .unwrap_or_else(|e| panic!("{} v6={v6}: {e}", tpl.file_name()));
+                assert!(
+                    !script.contains('%'),
+                    "unresolved placeholder in {}: {script}",
+                    tpl.file_name()
+                );
+                assert!(script.contains("sendResult"), "{}", tpl.file_name());
+            }
+        }
+
+        let move_args: &[(&str, Value)] =
+            &[("ID", json!("w1")), ("X", json!(10)), ("Y", json!(20))];
+        let v6_move = ScriptTemplate::MoveWindow.render(true, move_args).unwrap();
+        assert!(v6_move.contains("w.frameGeometry || w.geometry"));
+        let v5_move = ScriptTemplate::MoveWindow.render(false, move_args).unwrap();
+        assert!(v5_move.contains("var g = w.geometry;"));
+        assert!(!v5_move.contains("frameGeometry ||"));
+
+        let resize_args: &[(&str, Value)] =
+            &[("ID", json!("w1")), ("W", json!(800)), ("H", json!(600))];
+        let v5_resize = ScriptTemplate::ResizeWindow
+            .render(false, resize_args)
+            .unwrap();
+        assert!(v5_resize.contains("var g = w.geometry;"));
+
+        let ws_args: &[(&str, Value)] = &[("WS", json!("2"))];
+        let v5_ws = ScriptTemplate::SwitchWorkspace
+            .render(false, ws_args)
+            .unwrap();
+        assert!(v5_ws.contains("parseInt(\"2\", 10)"));
+        assert!(v5_ws.contains("n < 1 || n > workspace.desktops"));
+        let v6_ws = ScriptTemplate::SwitchWorkspace
+            .render(true, ws_args)
+            .unwrap();
+        assert!(v6_ws.contains("workspace.desktops.find"));
+        let mv_args: &[(&str, Value)] = &[("ID", json!("w1")), ("WS", json!("2"))];
+        let v5_mv = ScriptTemplate::MoveWindowToWorkspace
+            .render(false, mv_args)
+            .unwrap();
+        assert!(v5_mv.contains("w.desktop = parseInt(\"2\", 10)"));
+        let v5_list_ws = ScriptTemplate::ListWorkspaces.render(false, &[]).unwrap();
+        assert!(v5_list_ws.contains("workspace.currentDesktop === k"));
+        let v6_list_ws = ScriptTemplate::ListWorkspaces.render(true, &[]).unwrap();
+        assert!(v6_list_ws.contains("String(cur.id) === result[j].id"));
+    }
+
+    /// 参数只接受字符串/数值；布尔/数组等必须报错，绝不把 JS 字面量拼进脚本。
+    #[test]
+    fn subst_rejects_unsupported_arg_types() {
+        let err = ScriptTemplate::ListWindows
+            .render(true, &[("X", json!(true))])
+            .expect_err("bool arg must fail");
+        assert!(
+            err.to_string().contains("unsupported arg type for %X%"),
+            "got: {err}"
+        );
+        assert!(
+            matches!(err, KWinError::InvalidScriptOutput(_)),
+            "unexpected kind: {err:?}"
+        );
+        let err = ScriptTemplate::ListWindows
+            .render(true, &[("X", json!(["a"]))])
+            .expect_err("array arg must fail");
+        assert!(matches!(err, KWinError::InvalidScriptOutput(_)));
+    }
+
+    /// 漏传参数分两种：模板根本没有该占位符 vs 渲染后仍残留占位符。
+    #[test]
+    fn subst_reports_unknown_key_and_unresolved_placeholder() {
+        let err = ScriptTemplate::FocusWindow
+            .render(true, &[("X", json!(1))])
+            .expect_err("template has no %X%");
+        assert!(
+            err.to_string().contains("template has no placeholder %X%"),
+            "got: {err}"
+        );
+
+        let err = ScriptTemplate::MoveWindow
+            .render(true, &[("ID", json!("w1"))])
+            .expect_err("missing X/Y must fail");
+        assert!(
+            err.to_string().contains("unresolved placeholder"),
+            "got: {err}"
+        );
+    }
+
+    /// JS 字符串转义：引号/反斜杠/换行/回车/制表/控制字符都必须转义，
+    /// 否则脚本注入面直接暴露。
+    #[test]
+    fn js_string_escapes_quotes_backslashes_and_controls() {
+        assert_eq!(js_string("plain"), "\"plain\"");
+        assert_eq!(js_string("a\"b"), "\"a\\\"b\"");
+        assert_eq!(js_string("a\\b"), "\"a\\\\b\"");
+        assert_eq!(js_string("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
+        assert_eq!(js_string("\u{1}"), "\"\\u0001\"");
+    }
+
+    /// 一次性回传带 req；事件推送不带 req，两者共用 sendResult 契约。
+    #[test]
+    fn result_pushes_carry_contract_and_events_omit_req() {
+        let result = send_result("x");
+        assert!(result.contains(RESPONSE_SERVICE));
+        assert!(result.contains(RESPONSE_PATH));
+        assert!(result.contains(RESPONSE_IFACE));
+        assert!(result.contains(RESPONSE_METHOD));
+        assert!(result.contains(&format!("req: \"{REQ_ID_TOKEN}\"")));
+
+        let event = push_event("{ event: \"x\" }");
+        assert!(event.contains(RESPONSE_METHOD));
+        assert!(!event.contains("req:"));
+    }
 }

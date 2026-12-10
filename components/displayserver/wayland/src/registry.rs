@@ -161,4 +161,202 @@ mod tests {
             "got: {err:?}"
         );
     }
+
+    // ---- 伪 compositor：直接用 UnixStream::pair 实现最小 wl_display 线协议 ----
+    //
+    // 只处理 registry 初始化需要的三类消息：wl_display.get_registry、
+    // wl_display.sync、wl_registry.bind。不发真实协议对象事件。
+
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+    use std::time::Duration;
+
+    use wayland_client::Proxy as _;
+
+    /// 服务端记录到的 bind 请求：(接口名, 版本, global name)。
+    type Bind = (String, u32, u32);
+
+    fn send_message(sock: &mut UnixStream, object_id: u32, opcode: u16, payload: &[u8]) {
+        let size = 8 + payload.len();
+        let mut msg = Vec::with_capacity(size);
+        msg.extend_from_slice(&object_id.to_ne_bytes());
+        msg.extend_from_slice(&(((size as u32) << 16) | u32::from(opcode)).to_ne_bytes());
+        msg.extend_from_slice(payload);
+        sock.write_all(&msg).expect("write wayland message");
+    }
+
+    fn send_global(
+        sock: &mut UnixStream,
+        registry_id: u32,
+        (name, interface, version): (u32, &str, u32),
+    ) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&name.to_ne_bytes());
+        let bytes = interface.as_bytes();
+        payload.extend_from_slice(&((bytes.len() as u32) + 1).to_ne_bytes());
+        payload.extend_from_slice(bytes);
+        payload.push(0);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        payload.extend_from_slice(&version.to_ne_bytes());
+        send_message(sock, registry_id, 0, &payload);
+    }
+
+    fn send_done(sock: &mut UnixStream, callback_id: u32) {
+        send_message(sock, callback_id, 0, &0u32.to_ne_bytes());
+    }
+
+    fn read_string(payload: &[u8]) -> (String, &[u8]) {
+        let len = u32::from_ne_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let bytes = &payload[4..4 + len.saturating_sub(1)];
+        let padded = (len + 3) & !3;
+        (
+            String::from_utf8_lossy(bytes).into_owned(),
+            &payload[4 + padded..],
+        )
+    }
+
+    /// 扮演 wl_display：回 global 列表与 sync done，并记录 bind 请求。
+    fn serve(mut sock: UnixStream, globals: Vec<(u32, &'static str, u32)>) -> Vec<Bind> {
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut binds = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = match sock.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(e) => panic!("fake compositor read: {e}"),
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            loop {
+                if buf.len() < 8 {
+                    break;
+                }
+                let object_id = u32::from_ne_bytes(buf[0..4].try_into().unwrap());
+                let word = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+                let size = (word >> 16) as usize;
+                let opcode = (word & 0xffff) as u16;
+                if size < 8 || buf.len() < size {
+                    break;
+                }
+                let payload = buf[8..size].to_vec();
+                buf.drain(..size);
+                match (object_id, opcode) {
+                    // wl_display.get_registry(new_id)
+                    (1, 1) => {
+                        let registry_id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        for global in &globals {
+                            send_global(&mut sock, registry_id, *global);
+                        }
+                    }
+                    // wl_display.sync(new_id)
+                    (1, 0) => {
+                        let callback_id = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        send_done(&mut sock, callback_id);
+                    }
+                    // wl_registry.bind(name, interface, version, new_id)
+                    (_, 0) => {
+                        let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        let (interface, rest) = read_string(&payload[4..]);
+                        let version = u32::from_ne_bytes(rest[0..4].try_into().unwrap());
+                        binds.push((interface, version, name));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        binds
+    }
+
+    fn connect_fake(
+        globals: Vec<(u32, &'static str, u32)>,
+    ) -> (WaylandDisplayServer, thread::JoinHandle<Vec<Bind>>) {
+        let (client, server) = UnixStream::pair().expect("socketpair");
+        let handle = thread::spawn(move || serve(server, globals));
+        let conn = Connection::from_socket(client).expect("wrap socket");
+        let display = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        (display, handle)
+    }
+
+    #[test]
+    fn registry_snapshot_lists_globals_and_seat_binds_at_core_version() {
+        let (display, handle) = connect_fake(vec![
+            (1, "wl_compositor", 6),
+            (2, "wl_seat", 9),
+            (3, "wl_output", 4),
+        ]);
+        assert_eq!(display.global_count(), 3);
+        assert!(global_is_advertised(display.globals(), "wl_compositor"));
+        assert!(global_is_advertised(display.globals(), "wl_seat"));
+        assert!(!global_is_advertised(display.globals(), "wl_shm"));
+        assert!(display.bind_failures().is_empty());
+
+        let qh = display
+            .connection()
+            .new_event_queue::<RegistryState>()
+            .handle();
+        let seat = display.default_seat(&qh).expect("advertised wl_seat binds");
+        // 请求版本是 min(核心最低版本 1, 公布版本 9)，不是公布版本。
+        assert_eq!(seat.version(), protocol_versions::SEAT);
+        display.flush().expect("flush bind request");
+        drop(seat);
+        drop(qh);
+        drop(display);
+
+        let binds = handle.join().expect("fake compositor thread");
+        assert_eq!(binds, vec![("wl_seat".to_string(), 1, 2)]);
+    }
+
+    #[test]
+    fn default_seat_is_absent_when_seat_global_is_not_advertised() {
+        let (display, handle) = connect_fake(vec![(1, "wl_compositor", 4)]);
+        assert_eq!(display.global_count(), 1);
+        assert!(global_is_advertised(display.globals(), "wl_compositor"));
+        assert!(!global_is_advertised(display.globals(), "wl_seat"));
+
+        let qh = display
+            .connection()
+            .new_event_queue::<RegistryState>()
+            .handle();
+        assert!(display.default_seat(&qh).is_none());
+        drop(qh);
+        drop(display);
+        assert!(handle.join().expect("fake compositor thread").is_empty());
+    }
+
+    #[test]
+    fn seat_advertised_below_core_minimum_version_is_not_bound() {
+        let (display, handle) = connect_fake(vec![(7, "wl_seat", 0)]);
+        assert!(global_is_advertised(display.globals(), "wl_seat"));
+
+        let qh = display
+            .connection()
+            .new_event_queue::<RegistryState>()
+            .handle();
+        assert!(
+            display.default_seat(&qh).is_none(),
+            "version 0 is below the core minimum"
+        );
+        drop(qh);
+        drop(display);
+        assert!(handle.join().expect("fake compositor thread").is_empty());
+    }
+
+    #[test]
+    fn connect_with_closed_peer_reports_backend_unavailable() {
+        let (client, server) = UnixStream::pair().expect("socketpair");
+        drop(server);
+        let conn = Connection::from_socket(client).expect("wrap socket");
+        let err = WaylandDisplayServer::connect_with(conn).unwrap_err();
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("wayland"), "got {err}");
+    }
 }

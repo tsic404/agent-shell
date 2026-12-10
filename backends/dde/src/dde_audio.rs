@@ -330,3 +330,436 @@ impl DdeAudio {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestBus;
+    use std::sync::{Arc, Mutex};
+
+    fn path(value: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(value).expect("valid object path")
+    }
+
+    #[derive(Default)]
+    struct SinkCalls {
+        volumes: Vec<f64>,
+        mutes: Vec<bool>,
+    }
+
+    struct RootState {
+        default_sink: OwnedObjectPath,
+        sinks: Vec<OwnedObjectPath>,
+        set_default: Vec<OwnedObjectPath>,
+    }
+
+    #[derive(Clone)]
+    struct Root25 {
+        state: Arc<Mutex<RootState>>,
+    }
+
+    #[zbus::interface(name = "org.deepin.dde.Audio")]
+    impl Root25 {
+        #[zbus(property)]
+        fn default_sink(&self) -> OwnedObjectPath {
+            self.state.lock().unwrap().default_sink.clone()
+        }
+
+        #[zbus(property)]
+        fn sinks(&self) -> Vec<OwnedObjectPath> {
+            self.state.lock().unwrap().sinks.clone()
+        }
+
+        fn set_default_sink(&self, sink: OwnedObjectPath) {
+            self.state.lock().unwrap().set_default.push(sink);
+        }
+    }
+
+    /// 探测接口（生产代码用 `com.deepin.daemon.Audio` 读 DefaultSink）。
+    #[derive(Clone)]
+    struct Probe25 {
+        sink: OwnedObjectPath,
+    }
+
+    #[zbus::interface(name = "com.deepin.daemon.Audio")]
+    impl Probe25 {
+        #[zbus(property)]
+        fn default_sink(&self) -> OwnedObjectPath {
+            self.sink.clone()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Sink25 {
+        volume: f64,
+        mute: bool,
+        calls: Arc<Mutex<SinkCalls>>,
+    }
+
+    #[zbus::interface(name = "org.deepin.dde.Audio")]
+    impl Sink25 {
+        #[zbus(property)]
+        fn volume(&self) -> f64 {
+            self.volume
+        }
+
+        #[zbus(property)]
+        fn mute(&self) -> bool {
+            self.mute
+        }
+
+        fn set_volume(&self, volume: f64) {
+            self.calls.lock().unwrap().volumes.push(volume);
+        }
+
+        fn set_mute(&self, mute: bool) {
+            self.calls.lock().unwrap().mutes.push(mute);
+        }
+    }
+
+    /// Sink 对象只有方法、不暴露 Volume/Mute 属性：设备列表必须回落默认值。
+    struct BareSink25;
+
+    #[zbus::interface(name = "org.deepin.dde.Audio")]
+    impl BareSink25 {
+        fn set_volume(&self, _volume: f64) {}
+    }
+
+    /// DefaultSink 返回字符串（类型错误）：解码路径必须报错。
+    struct BadTypeRoot25;
+
+    #[zbus::interface(name = "org.deepin.dde.Audio")]
+    impl BadTypeRoot25 {
+        #[zbus(property)]
+        fn default_sink(&self) -> String {
+            "/org/deepin/dde/Audio1/Sink0".to_string()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Root20 {
+        state: Arc<Mutex<RootState>>,
+    }
+
+    #[zbus::interface(name = "com.deepin.daemon.Audio")]
+    impl Root20 {
+        #[zbus(property)]
+        fn default_sink(&self) -> OwnedObjectPath {
+            self.state.lock().unwrap().default_sink.clone()
+        }
+
+        #[zbus(property)]
+        fn sinks(&self) -> Vec<OwnedObjectPath> {
+            self.state.lock().unwrap().sinks.clone()
+        }
+
+        fn set_default_sink(&self, sink: OwnedObjectPath) {
+            self.state.lock().unwrap().set_default.push(sink);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Sink20 {
+        volume: f64,
+        mute: bool,
+        calls: Arc<Mutex<SinkCalls>>,
+    }
+
+    #[zbus::interface(name = "com.deepin.daemon.Audio")]
+    impl Sink20 {
+        #[zbus(property)]
+        fn volume(&self) -> f64 {
+            self.volume
+        }
+
+        #[zbus(property)]
+        fn mute(&self) -> bool {
+            self.mute
+        }
+
+        fn set_volume(&self, volume: f64) {
+            self.calls.lock().unwrap().volumes.push(volume);
+        }
+
+        fn set_mute(&self, mute: bool) {
+            self.calls.lock().unwrap().mutes.push(mute);
+        }
+    }
+
+    const DDE25_ROOT: &str = "/org/deepin/dde/Audio1";
+    const DDE20_ROOT: &str = "/com/deepin/daemon/Audio";
+
+    #[tokio::test]
+    async fn dde25_probe_reads_sink_state_and_clamps_volume() {
+        let bus = TestBus::start().await;
+        let sink0 = path("/org/deepin/dde/Audio1/Sink0");
+        let sink1 = path("/org/deepin/dde/Audio1/Sink1");
+        let state = Arc::new(Mutex::new(RootState {
+            default_sink: sink0.clone(),
+            sinks: vec![sink0.clone(), sink1.clone()],
+            set_default: Vec::new(),
+        }));
+        let calls = Arc::new(Mutex::new(SinkCalls::default()));
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(
+                DDE25_ROOT,
+                Root25 {
+                    state: Arc::clone(&state),
+                },
+            )
+            .await
+            .unwrap();
+        conn.object_server()
+            .at(
+                DDE25_ROOT,
+                Probe25 {
+                    sink: sink0.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        conn.object_server()
+            .at(
+                sink0.as_str(),
+                Sink25 {
+                    volume: 0.35,
+                    mute: false,
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .unwrap();
+        conn.object_server()
+            .at(sink1.as_str(), BareSink25)
+            .await
+            .unwrap();
+        crate::test_support::claim_name(&conn, DDE25_AUDIO).await;
+
+        let audio = DdeAudio::with_connection(&conn)
+            .await
+            .expect("DDE25 fake service must be discovered");
+        assert_eq!(audio.variant(), AudioServiceVariant::Dde25);
+        assert_eq!(audio.service_name(), DDE25_AUDIO);
+        assert_eq!(audio.root_path.as_str(), DDE25_ROOT);
+        assert!(audio.service_exists().await);
+        assert!(format!("{audio:?}").contains("Dde25"));
+
+        let state_before = audio.get_volume().await.expect("sink state readable");
+        assert!((state_before.volume - 0.35).abs() < f64::EPSILON);
+        assert!(!state_before.muted);
+        assert_eq!(state_before.default_sink, "Sink0");
+
+        audio.set_volume(1.5).await.expect("clamped high volume");
+        audio.set_volume(-0.2).await.expect("clamped low volume");
+        audio.set_mute(true).await.expect("mute");
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.volumes, vec![1.0, 0.0], "SetVolume must clamp");
+        assert_eq!(recorded.mutes, vec![true]);
+        drop(recorded);
+
+        let devices = audio.list_audio_devices().await.expect("sink list");
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].name, "Sink0");
+        assert_eq!(devices[0].description, "DDE Sink0");
+        assert_eq!(devices[0].device_type, AudioDeviceType::Sink);
+        assert!(devices[0].is_default);
+        assert!((devices[0].volume - 0.35).abs() < f64::EPSILON);
+        assert_eq!(devices[1].name, "Sink1");
+        assert!(!devices[1].is_default);
+        assert_eq!(devices[1].volume, 0.0, "missing Volume falls back to 0");
+        assert!(!devices[1].muted, "missing Mute falls back to false");
+
+        audio
+            .set_default_sink("Sink1")
+            .await
+            .expect("known sink is routed");
+        assert_eq!(state.lock().unwrap().set_default, vec![sink1]);
+
+        let err = audio
+            .set_default_sink("SinkX")
+            .await
+            .expect_err("unknown sink must be rejected");
+        assert!(
+            format!("{err}").contains("unknown sink"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            state.lock().unwrap().set_default.len(),
+            1,
+            "rejected sink must not reach the service"
+        );
+
+        assert!(matches!(audio.health().await, ComponentHealth::Healthy));
+        assert!(audio.channel_report().contains("(DDE25)"));
+        assert!(audio.channel_report().contains(DDE25_ROOT));
+    }
+
+    #[tokio::test]
+    async fn dde20_alias_uses_legacy_service_and_paths() {
+        let bus = TestBus::start().await;
+        let sink0 = path("/com/deepin/daemon/Audio/Sink0");
+        let state = Arc::new(Mutex::new(RootState {
+            default_sink: sink0.clone(),
+            sinks: vec![sink0.clone()],
+            set_default: Vec::new(),
+        }));
+        let calls = Arc::new(Mutex::new(SinkCalls::default()));
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(
+                DDE20_ROOT,
+                Root20 {
+                    state: Arc::clone(&state),
+                },
+            )
+            .await
+            .unwrap();
+        conn.object_server()
+            .at(
+                sink0.as_str(),
+                Sink20 {
+                    volume: 0.6,
+                    mute: true,
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .unwrap();
+        crate::test_support::claim_name(&conn, DDE20_AUDIO).await;
+
+        let audio = DdeAudio::with_connection(&conn)
+            .await
+            .expect("DDE20 alias must be discovered");
+        assert_eq!(audio.variant(), AudioServiceVariant::Dde20);
+        assert_eq!(audio.service_name(), DDE20_AUDIO);
+        assert_eq!(audio.root_path.as_str(), DDE20_ROOT);
+
+        let state_before = audio.get_volume().await.expect("legacy sink state");
+        assert!((state_before.volume - 0.6).abs() < f64::EPSILON);
+        assert!(state_before.muted);
+        assert_eq!(state_before.default_sink, "Sink0");
+
+        audio.set_volume(0.2).await.expect("legacy SetVolume");
+        assert_eq!(calls.lock().unwrap().volumes, vec![0.2]);
+
+        let report = audio.channel_report();
+        assert!(report.contains("com.deepin.daemon.Audio @ /com/deepin/daemon/Audio"));
+        assert!(report.contains("(DDE20-compatible)"));
+    }
+
+    #[tokio::test]
+    async fn missing_sink_object_degrades_health() {
+        let bus = TestBus::start().await;
+        let state = Arc::new(Mutex::new(RootState {
+            default_sink: path("/org/deepin/dde/Audio1/NoSuchSink"),
+            sinks: Vec::new(),
+            set_default: Vec::new(),
+        }));
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(DDE25_ROOT, Root25 { state })
+            .await
+            .unwrap();
+        conn.object_server()
+            .at(
+                DDE25_ROOT,
+                Probe25 {
+                    sink: path("/org/deepin/dde/Audio1/NoSuchSink"),
+                },
+            )
+            .await
+            .unwrap();
+        crate::test_support::claim_name(&conn, DDE25_AUDIO).await;
+
+        let audio = DdeAudio::with_connection(&conn).await.unwrap();
+        assert!(
+            audio.service_exists().await,
+            "DefaultSink is still readable"
+        );
+        let err = audio.get_volume().await.expect_err("sink object is absent");
+        assert!(
+            format!("{err}").contains("DdeAudio(Volume)"),
+            "unexpected error: {err}"
+        );
+        match audio.health().await {
+            ComponentHealth::Degraded(message) => {
+                assert!(message.contains(DDE25_AUDIO), "got: {message}");
+                assert!(message.contains("sink state unreadable"), "got: {message}");
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_object_default_sink_reports_decode_error() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(DDE25_ROOT, BadTypeRoot25)
+            .await
+            .unwrap();
+        // 探测接口返回合法路径，命中后 root proxy 才读到字符串类型。
+        conn.object_server()
+            .at(
+                DDE25_ROOT,
+                Probe25 {
+                    sink: path("/org/deepin/dde/Audio1/Sink0"),
+                },
+            )
+            .await
+            .unwrap();
+        crate::test_support::claim_name(&conn, DDE25_AUDIO).await;
+
+        let audio = DdeAudio::with_connection(&conn)
+            .await
+            .expect("probe only requires a readable property");
+        let err = audio
+            .get_volume()
+            .await
+            .expect_err("string is not an object path");
+        assert!(
+            format!("{err}").contains("sink path decode"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_service_is_reported_as_backend_unavailable() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let err = DdeAudio::with_connection(&conn)
+            .await
+            .expect_err("no audio service on empty bus");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("org.deepin.dde.Audio1"),
+            "error must name the probes: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_instance_reports_missing_service_and_unreadable_state() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        // 直接构造：模拟装配成功后服务从总线上消失（或从未提供）。
+        let audio = DdeAudio {
+            conn,
+            variant: AudioServiceVariant::Dde20,
+            root_path: path(DDE20_ROOT),
+        };
+        assert!(!audio.service_exists().await);
+        assert_eq!(
+            audio.channel_report(),
+            format!("{DDE20_AUDIO} @ {DDE20_ROOT} (DDE20-compatible)")
+        );
+        let err = audio.set_mute(false).await.expect_err("no service to call");
+        assert!(
+            format!("{err}").contains("DdeAudio(get DefaultSink)"),
+            "unexpected error: {err}"
+        );
+    }
+}

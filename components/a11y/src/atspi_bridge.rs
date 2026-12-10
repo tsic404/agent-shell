@@ -1172,8 +1172,683 @@ fn should_probe_address(has_owner: bool, activatable: &[zbus::names::OwnedBusNam
     has_owner || activatable.iter().any(|n| n.as_str() == BUS_SERVICE)
 }
 
+/// 测试支撑（仅 `#[cfg(test)]`）：私有 session bus + 最小 AT-SPI 服务端。
+///
+/// 服务端只注册被测代码实际会调用的接口，行为由 [`MockNode`] 配置驱动；用例
+/// 可在注册后修改配置（每次方法调用都从共享表重新读取）。不需要真实桌面、
+/// 系统 D-Bus 或无障碍总线。
+#[cfg(test)]
+pub(crate) mod testkit {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::{AtspiBridge, BUS_SERVICE, REGISTRY_SERVICE, ROOT_PATH, STATUS_PATH};
+    use zbus::zvariant::OwnedObjectPath;
+
+    /// 测试用应用总线名（与 Registry / launcher 名同属一个私有连接）。
+    pub(crate) const APP_BUS: &str = "org.agent_shell.MockApp";
+
+    /// 私有 session bus：用例内自建（`dbus-daemon --print-address`），使断言
+    /// 不依赖宿主 session bus——CI（无 session bus）下同样执行。
+    pub(crate) struct PrivateBus {
+        pub(crate) child: std::process::Child,
+        pub(crate) address: String,
+    }
+
+    impl PrivateBus {
+        /// 启动私有 session bus；`address` 显式给定时改用该地址（用例借此构造
+        /// 启动失败：不可绑定的路径 → daemon 立即退出、stdout 无地址行）。
+        ///
+        /// `child` 先移入 `Self`（带 `Drop`）再读取地址：地址行读不到而提前
+        /// 返回时同样走 Drop 的 kill + wait + unlink，不留存活进程、zombie 或
+        /// stale socket。启动失败（缺 `dbus-daemon`）返回 `None`，由调用方输出
+        /// 可见 SKIP 行。
+        pub(crate) fn start_with(address: Option<&str>) -> Option<Self> {
+            let mut command = std::process::Command::new("dbus-daemon");
+            command
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            if let Some(address) = address {
+                command.arg(format!("--address={address}"));
+            }
+            let mut bus = Self {
+                child: command.spawn().ok()?,
+                address: String::new(),
+            };
+            let mut stdout = bus.child.stdout.take()?;
+            bus.address = read_address_line(&mut stdout)?;
+            (!bus.address.is_empty()).then_some(bus)
+        }
+
+        pub(crate) fn start() -> Option<Self> {
+            Self::start_with(None)
+        }
+
+        /// 最小配置的私有总线（无 `<servicedir>`）：`ListActivatableNames` 为空，
+        /// 用于稳定构造「`org.a11y.Bus` 未注册且不可激活」。
+        pub(crate) fn start_minimal() -> Option<Self> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir();
+            let config_path = dir.join(format!(
+                "agent-shell-a11y-bus-{}-{}.conf",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let config = format!(
+                r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir={}</listen>
+  <policy context="default">
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+                dir.display()
+            );
+            std::fs::write(&config_path, config).ok()?;
+            let child = std::process::Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config_path.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok();
+            let _ = std::fs::remove_file(&config_path);
+            let mut bus = Self {
+                child: child?,
+                address: String::new(),
+            };
+            let mut stdout = bus.child.stdout.take()?;
+            bus.address = read_address_line(&mut stdout)?;
+            (!bus.address.is_empty()).then_some(bus)
+        }
+
+        pub(crate) async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.address.as_str())
+                .expect("private bus address must parse")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+
+        /// 地址中的 socket 路径（`unix:path=<p>[,guid=…]`）。
+        fn socket_path(&self) -> Option<&str> {
+            let rest = self.address.strip_prefix("unix:path=")?;
+            Some(rest.split(',').next().unwrap_or(rest))
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            // `lib.rs` 禁止 unsafe（不能用 libc 发 SIGTERM），而 SIGKILL 跳过
+            // dbus-daemon 的清理路径——显式 unlink 其 socket，避免在 /tmp 累积
+            // stale /tmp/dbus-* 文件。
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(path) = self.socket_path() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// 逐字节读地址行（`--print-address=1` 恰好一行；缓存读会吞掉后续输出）。
+    fn read_address_line(stdout: &mut std::process::ChildStdout) -> Option<String> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 1];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) if buf[0] == b'\n' => break,
+                Ok(_) => bytes.push(buf[0]),
+                Err(_) => return None,
+            }
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    /// 单个 mock 节点：属性/方法返回值全部由该配置驱动。
+    #[derive(Clone, Default)]
+    pub(crate) struct MockNode {
+        pub(crate) name: String,
+        pub(crate) role_code: u32,
+        pub(crate) role_name: String,
+        pub(crate) states: Vec<u32>,
+        pub(crate) child_count: i32,
+        /// `GetChildAtIndex` 的返回序列。
+        pub(crate) children: Vec<(String, String)>,
+        pub(crate) extents: (i32, i32, i32, i32),
+        pub(crate) n_actions: i32,
+        pub(crate) action_result: bool,
+        pub(crate) focus_result: bool,
+        pub(crate) text_count: i32,
+        pub(crate) text: String,
+        /// `SetTextContents` 期望收到的整体覆写内容；不一致即报错。
+        pub(crate) expected_text: Option<String>,
+        pub(crate) set_text_result: bool,
+        /// 对该方法名返回一个 D-Bus 失败（模拟节点不可读）。
+        pub(crate) fail: Option<String>,
+    }
+
+    fn lookup(nodes: &Arc<Mutex<HashMap<String, MockNode>>>, path: &str) -> MockNode {
+        nodes
+            .lock()
+            .expect("mock node map poisoned")
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn check_fail(
+        nodes: &Arc<Mutex<HashMap<String, MockNode>>>,
+        path: &str,
+        method: &str,
+    ) -> zbus::fdo::Result<()> {
+        if lookup(nodes, path).fail.as_deref() == Some(method) {
+            Err(zbus::fdo::Error::Failed(format!(
+                "mock {method} unavailable"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    struct MockAccessible {
+        path: String,
+        nodes: Arc<Mutex<HashMap<String, MockNode>>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl MockAccessible {
+        #[zbus(property)]
+        fn name(&self) -> zbus::fdo::Result<String> {
+            check_fail(&self.nodes, &self.path, "Name")?;
+            Ok(lookup(&self.nodes, &self.path).name)
+        }
+
+        #[zbus(property)]
+        fn child_count(&self) -> zbus::fdo::Result<i32> {
+            check_fail(&self.nodes, &self.path, "ChildCount")?;
+            Ok(lookup(&self.nodes, &self.path).child_count)
+        }
+
+        async fn get_child_at_index(
+            &self,
+            index: i32,
+        ) -> zbus::fdo::Result<(String, OwnedObjectPath)> {
+            check_fail(&self.nodes, &self.path, "GetChildAtIndex")?;
+            let node = lookup(&self.nodes, &self.path);
+            let (bus, path) = node
+                .children
+                .get(index as usize)
+                .cloned()
+                .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("index {index}")))?;
+            let path = OwnedObjectPath::try_from(path)
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            Ok((bus, path))
+        }
+
+        async fn get_state(&self) -> zbus::fdo::Result<Vec<u32>> {
+            check_fail(&self.nodes, &self.path, "GetState")?;
+            Ok(lookup(&self.nodes, &self.path).states)
+        }
+
+        async fn get_role(&self) -> zbus::fdo::Result<u32> {
+            check_fail(&self.nodes, &self.path, "GetRole")?;
+            Ok(lookup(&self.nodes, &self.path).role_code)
+        }
+
+        async fn get_role_name(&self) -> zbus::fdo::Result<String> {
+            check_fail(&self.nodes, &self.path, "GetRoleName")?;
+            Ok(lookup(&self.nodes, &self.path).role_name)
+        }
+    }
+
+    struct MockComponent {
+        path: String,
+        nodes: Arc<Mutex<HashMap<String, MockNode>>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl MockComponent {
+        async fn get_extents(&self, coord_type: u32) -> zbus::fdo::Result<(i32, i32, i32, i32)> {
+            if coord_type != 0 {
+                return Err(zbus::fdo::Error::InvalidArgs(format!(
+                    "coord type {coord_type}"
+                )));
+            }
+            check_fail(&self.nodes, &self.path, "GetExtents")?;
+            Ok(lookup(&self.nodes, &self.path).extents)
+        }
+
+        async fn grab_focus(&self) -> zbus::fdo::Result<bool> {
+            check_fail(&self.nodes, &self.path, "GrabFocus")?;
+            Ok(lookup(&self.nodes, &self.path).focus_result)
+        }
+    }
+
+    struct MockAction {
+        path: String,
+        nodes: Arc<Mutex<HashMap<String, MockNode>>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Action")]
+    impl MockAction {
+        #[zbus(property)]
+        fn n_actions(&self) -> zbus::fdo::Result<i32> {
+            check_fail(&self.nodes, &self.path, "NActions")?;
+            Ok(lookup(&self.nodes, &self.path).n_actions)
+        }
+
+        async fn do_action(&self, index: i32) -> zbus::fdo::Result<bool> {
+            if index != 0 {
+                return Err(zbus::fdo::Error::InvalidArgs(format!(
+                    "action index {index}"
+                )));
+            }
+            check_fail(&self.nodes, &self.path, "DoAction")?;
+            Ok(lookup(&self.nodes, &self.path).action_result)
+        }
+    }
+
+    struct MockText {
+        path: String,
+        nodes: Arc<Mutex<HashMap<String, MockNode>>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Text")]
+    impl MockText {
+        #[zbus(property)]
+        fn character_count(&self) -> zbus::fdo::Result<i32> {
+            check_fail(&self.nodes, &self.path, "CharacterCount")?;
+            Ok(lookup(&self.nodes, &self.path).text_count)
+        }
+
+        async fn get_text(&self, start: i32, end: i32) -> zbus::fdo::Result<String> {
+            let node = lookup(&self.nodes, &self.path);
+            if start != 0 || end != node.text_count {
+                return Err(zbus::fdo::Error::InvalidArgs(format!(
+                    "range {start}..{end}"
+                )));
+            }
+            check_fail(&self.nodes, &self.path, "GetText")?;
+            Ok(node.text)
+        }
+    }
+
+    struct MockEditableText {
+        path: String,
+        nodes: Arc<Mutex<HashMap<String, MockNode>>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.EditableText")]
+    impl MockEditableText {
+        async fn set_text_contents(&self, contents: String) -> zbus::fdo::Result<bool> {
+            let node = lookup(&self.nodes, &self.path);
+            if node.expected_text.as_deref() != Some(contents.as_str()) {
+                return Err(zbus::fdo::Error::InvalidArgs(format!(
+                    "unexpected contents {contents:?}"
+                )));
+            }
+            check_fail(&self.nodes, &self.path, "SetTextContents")?;
+            Ok(node.set_text_result)
+        }
+    }
+
+    struct MockApplication;
+
+    #[zbus::interface(name = "org.a11y.atspi.Application")]
+    impl MockApplication {}
+
+    struct MockStatusRead {
+        status: Arc<Mutex<(bool, bool)>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl MockStatusRead {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.status.lock().expect("status lock").0
+        }
+
+        #[zbus(property)]
+        fn screen_reader_enabled(&self) -> bool {
+            self.status.lock().expect("status lock").1
+        }
+    }
+
+    struct MockStatusWrite {
+        status: Arc<Mutex<(bool, bool)>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl MockStatusWrite {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.status.lock().expect("status lock").0
+        }
+
+        #[zbus(property)]
+        fn set_is_enabled(&mut self, value: bool) {
+            self.status.lock().expect("status lock").0 = value;
+        }
+
+        #[zbus(property)]
+        fn screen_reader_enabled(&self) -> bool {
+            self.status.lock().expect("status lock").1
+        }
+
+        #[zbus(property)]
+        fn set_screen_reader_enabled(&mut self, value: bool) {
+            self.status.lock().expect("status lock").1 = value;
+        }
+    }
+
+    /// 只有 `IsEnabled` 可写：`ScreenReaderEnabled` 的写入会失败。
+    struct MockStatusPartial {
+        status: Arc<Mutex<(bool, bool)>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl MockStatusPartial {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.status.lock().expect("status lock").0
+        }
+
+        #[zbus(property)]
+        fn set_is_enabled(&mut self, value: bool) {
+            self.status.lock().expect("status lock").0 = value;
+        }
+
+        #[zbus(property)]
+        fn screen_reader_enabled(&self) -> bool {
+            self.status.lock().expect("status lock").1
+        }
+    }
+
+    struct MockLauncher {
+        address: String,
+    }
+
+    #[zbus::interface(name = "org.a11y.Bus")]
+    impl MockLauncher {
+        async fn get_address(&self) -> String {
+            self.address.clone()
+        }
+    }
+
+    /// 私有总线 + mock 服务端；持有它即保证 daemon 生命周期覆盖整个用例。
+    pub(crate) struct MockBus {
+        pub(crate) bus: PrivateBus,
+        pub(crate) conn: zbus::Connection,
+        nodes: Arc<Mutex<HashMap<String, MockNode>>>,
+        status: Arc<Mutex<(bool, bool)>>,
+    }
+
+    impl MockBus {
+        /// 启动私有总线并占用 app / Registry / launcher 三个服务名。
+        pub(crate) async fn start() -> Option<Self> {
+            let bus = PrivateBus::start()?;
+            let conn = bus.connect().await;
+            for name in [APP_BUS, REGISTRY_SERVICE, BUS_SERVICE] {
+                conn.request_name(name)
+                    .await
+                    .expect("private bus must accept mock service names");
+            }
+            Some(Self {
+                bus,
+                conn,
+                nodes: Arc::new(Mutex::new(HashMap::new())),
+                status: Arc::new(Mutex::new((false, false))),
+            })
+        }
+
+        pub(crate) fn address(&self) -> &str {
+            &self.bus.address
+        }
+
+        /// 修改已注册节点的行为（方法调用时读取）。
+        pub(crate) fn set_node(&self, path: &str, node: MockNode) {
+            self.nodes
+                .lock()
+                .expect("mock node map")
+                .insert(path.to_string(), node);
+        }
+
+        /// 注册节点的 Accessible 接口（同时写入配置）。
+        pub(crate) async fn register(&self, path: &str, node: MockNode) {
+            self.set_node(path, node);
+            self.conn
+                .object_server()
+                .at(
+                    path,
+                    MockAccessible {
+                        path: path.to_string(),
+                        nodes: Arc::clone(&self.nodes),
+                    },
+                )
+                .await
+                .expect("register mock Accessible");
+        }
+
+        pub(crate) async fn add_application(&self, path: &str) {
+            self.conn
+                .object_server()
+                .at(path, MockApplication)
+                .await
+                .expect("register mock Application");
+        }
+
+        pub(crate) async fn add_component(&self, path: &str) {
+            self.conn
+                .object_server()
+                .at(
+                    path,
+                    MockComponent {
+                        path: path.to_string(),
+                        nodes: Arc::clone(&self.nodes),
+                    },
+                )
+                .await
+                .expect("register mock Component");
+        }
+
+        pub(crate) async fn add_action(&self, path: &str) {
+            self.conn
+                .object_server()
+                .at(
+                    path,
+                    MockAction {
+                        path: path.to_string(),
+                        nodes: Arc::clone(&self.nodes),
+                    },
+                )
+                .await
+                .expect("register mock Action");
+        }
+
+        pub(crate) async fn add_text(&self, path: &str) {
+            self.conn
+                .object_server()
+                .at(
+                    path,
+                    MockText {
+                        path: path.to_string(),
+                        nodes: Arc::clone(&self.nodes),
+                    },
+                )
+                .await
+                .expect("register mock Text");
+        }
+
+        pub(crate) async fn add_editable_text(&self, path: &str) {
+            self.conn
+                .object_server()
+                .at(
+                    path,
+                    MockEditableText {
+                        path: path.to_string(),
+                        nodes: Arc::clone(&self.nodes),
+                    },
+                )
+                .await
+                .expect("register mock EditableText");
+        }
+
+        /// `writable=false` 时属性只读：`org.a11y.Status.Set` 必然失败。
+        pub(crate) async fn add_status(&self, writable: bool) {
+            if writable {
+                self.conn
+                    .object_server()
+                    .at(
+                        STATUS_PATH,
+                        MockStatusWrite {
+                            status: Arc::clone(&self.status),
+                        },
+                    )
+                    .await
+                    .expect("register writable status");
+            } else {
+                self.conn
+                    .object_server()
+                    .at(
+                        STATUS_PATH,
+                        MockStatusRead {
+                            status: Arc::clone(&self.status),
+                        },
+                    )
+                    .await
+                    .expect("register read-only status");
+            }
+        }
+
+        /// 只让 `IsEnabled` 可写，用于覆盖「部分置位成功」的分支。
+        pub(crate) async fn add_status_partial(&self) {
+            self.conn
+                .object_server()
+                .at(
+                    STATUS_PATH,
+                    MockStatusPartial {
+                        status: Arc::clone(&self.status),
+                    },
+                )
+                .await
+                .expect("register partially writable status");
+        }
+
+        pub(crate) async fn add_launcher(&self) {
+            self.conn
+                .object_server()
+                .at(
+                    STATUS_PATH,
+                    MockLauncher {
+                        address: self.bus.address.clone(),
+                    },
+                )
+                .await
+                .expect("register mock launcher");
+        }
+
+        /// 未写总线的初始启用态（`(is_enabled, screen_reader_enabled)`）。
+        pub(crate) fn status(&self) -> (bool, bool) {
+            *self.status.lock().expect("status lock")
+        }
+
+        /// 桥接实例：两个连接槽位都指向私有总线，不触碰真实 session bus。
+        pub(crate) async fn bridge(&self) -> AtspiBridge {
+            let bridge = AtspiBridge::deferred();
+            *bridge.inner.conn.write().await = Some(self.conn.clone());
+            *bridge.inner.session.write().await = Some(self.conn.clone());
+            bridge
+        }
+
+        /// 基础树：Registry 根 → `/app`（Application）→ `/app/win`（FRAME）→
+        /// `/app/win/btn`（带 Action/Text/EditableText/Component）与 ghost。
+        pub(crate) async fn setup_basic(&self) {
+            self.register(
+                ROOT_PATH,
+                MockNode {
+                    child_count: 1,
+                    children: vec![(APP_BUS.to_string(), "/app".to_string())],
+                    ..MockNode::default()
+                },
+            )
+            .await;
+            self.register(
+                "/app",
+                MockNode {
+                    name: "App".to_string(),
+                    role_code: 75,
+                    role_name: "application".to_string(),
+                    child_count: 1,
+                    children: vec![(APP_BUS.to_string(), "/app/win".to_string())],
+                    ..MockNode::default()
+                },
+            )
+            .await;
+            self.add_application("/app").await;
+            self.register(
+                "/app/win",
+                MockNode {
+                    name: "Main".to_string(),
+                    role_code: 23,
+                    role_name: "frame".to_string(),
+                    states: vec![1 << 25],
+                    child_count: 2,
+                    children: vec![
+                        (APP_BUS.to_string(), "/app/win/btn".to_string()),
+                        (APP_BUS.to_string(), "/app/win/ghost".to_string()),
+                    ],
+                    ..MockNode::default()
+                },
+            )
+            .await;
+            self.add_component("/app/win").await;
+            self.register(
+                "/app/win/btn",
+                MockNode {
+                    name: "OK".to_string(),
+                    role_code: 43,
+                    role_name: "push button".to_string(),
+                    states: vec![1 << 25 | 1 << 7 | 1 << 11],
+                    extents: (10, 20, 30, 40),
+                    n_actions: 1,
+                    action_result: true,
+                    focus_result: true,
+                    text_count: 5,
+                    text: "hello".to_string(),
+                    expected_text: Some("typed".to_string()),
+                    set_text_result: true,
+                    ..MockNode::default()
+                },
+            )
+            .await;
+            self.add_component("/app/win/btn").await;
+            self.add_action("/app/win/btn").await;
+            self.add_text("/app/win/btn").await;
+            self.add_editable_text("/app/win/btn").await;
+            self.register(
+                "/app/win/ghost",
+                MockNode {
+                    name: "ghost".to_string(),
+                    ..MockNode::default()
+                },
+            )
+            .await;
+            self.add_component("/app/win/ghost").await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testkit::{MockBus, MockNode, PrivateBus, APP_BUS};
     use super::*;
 
     #[test]
@@ -1301,87 +1976,6 @@ mod tests {
             A11yBusOutcome::Unsupported.reason().as_deref(),
             Some("org.a11y.Bus not registered and not activatable (at-spi2-core missing?)")
         );
-    }
-
-    /// 私有 session bus：用例内自建（`dbus-daemon --print-address`），使断言
-    /// 不依赖宿主 session bus——CI（无 session bus）下同样执行。
-    struct PrivateBus {
-        child: std::process::Child,
-        address: String,
-    }
-
-    impl PrivateBus {
-        /// 启动私有 session bus；`address` 显式给定时改用该地址（用例借此构造
-        /// 启动失败：不可绑定的路径 → daemon 立即退出、stdout 无地址行）。
-        ///
-        /// `child` 先移入 `Self`（带 `Drop`）再读取地址：地址行读不到而提前
-        /// 返回时同样走 Drop 的 kill + wait + unlink，不留存活进程、zombie 或
-        /// stale socket。启动失败（缺 `dbus-daemon`）返回 `None`，由调用方输出
-        /// 可见 SKIP 行。
-        fn start_with(address: Option<&str>) -> Option<Self> {
-            let mut command = std::process::Command::new("dbus-daemon");
-            command
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null());
-            if let Some(address) = address {
-                command.arg(format!("--address={address}"));
-            }
-            let mut bus = Self {
-                child: command.spawn().ok()?,
-                address: String::new(),
-            };
-            let mut stdout = bus.child.stdout.take()?;
-            bus.address = read_address_line(&mut stdout)?;
-            (!bus.address.is_empty()).then_some(bus)
-        }
-
-        fn start() -> Option<Self> {
-            Self::start_with(None)
-        }
-
-        async fn connect(&self) -> zbus::Connection {
-            zbus::connection::Builder::address(self.address.as_str())
-                .expect("private bus address must parse")
-                .build()
-                .await
-                .expect("connect to private bus")
-        }
-
-        /// 地址中的 socket 路径（`unix:path=<p>[,guid=…]`）。
-        fn socket_path(&self) -> Option<&str> {
-            let rest = self.address.strip_prefix("unix:path=")?;
-            Some(rest.split(',').next().unwrap_or(rest))
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            // `lib.rs` 禁止 unsafe（不能用 libc 发 SIGTERM），而 SIGKILL 跳过
-            // dbus-daemon 的清理路径——显式 unlink 其 socket，避免在 /tmp 累积
-            // stale /tmp/dbus-* 文件。
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if let Some(path) = self.socket_path() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-
-    /// 逐字节读地址行（`--print-address=1` 恰好一行；缓存读会吞掉后续输出）。
-    fn read_address_line(stdout: &mut std::process::ChildStdout) -> Option<String> {
-        use std::io::Read as _;
-        let mut bytes = Vec::new();
-        let mut buf = [0u8; 1];
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) if buf[0] == b'\n' => break,
-                Ok(_) => bytes.push(buf[0]),
-                Err(_) => return None,
-            }
-        }
-        String::from_utf8(bytes).ok()
     }
 
     /// 本进程当前处于 zombie 态的子进程 PID（`/proc` 扫描；不可读项跳过）。
@@ -1542,5 +2136,887 @@ mod tests {
                 && msg.contains("Accessible.Name"),
             "timeout must name the node and method: {msg}"
         );
+    }
+
+    fn skip(what: &str) {
+        eprintln!("SKIP: dbus-daemon unavailable; {what}");
+    }
+
+    fn mock_window(path: &str) -> WindowNode {
+        WindowNode {
+            bus_name: APP_BUS.to_string(),
+            path: path.to_string(),
+            name: path.to_string(),
+            states: AtspiState(1 << 25),
+        }
+    }
+
+    fn mock_app() -> ApplicationNode {
+        ApplicationNode {
+            bus_name: APP_BUS.to_string(),
+            path: "/app".to_string(),
+            name: "App".to_string(),
+            pid: Some(1),
+        }
+    }
+
+    /// 属性/角色/几何/子引用都经真实 D-Bus 往返解码，断言原始值不丢。
+    #[tokio::test]
+    async fn accessibility_calls_read_and_decode_over_private_bus() {
+        let Some(mock) = MockBus::start().await else {
+            skip("accessibility_calls_read_and_decode_over_private_bus");
+            return;
+        };
+        mock.setup_basic().await;
+        let bridge = mock.bridge().await;
+
+        assert_eq!(
+            bridge.get_name(APP_BUS, "/app/win/btn").await.unwrap(),
+            "OK"
+        );
+        assert_eq!(bridge.child_count(APP_BUS, "/app/win").await.unwrap(), 2);
+        assert_eq!(
+            bridge.get_role(APP_BUS, "/app/win/btn").await.unwrap(),
+            AtspiRole {
+                code: 43,
+                name: "push button".to_string(),
+            }
+        );
+        assert_eq!(
+            bridge.get_extents(APP_BUS, "/app/win/btn").await.unwrap(),
+            Rect {
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            }
+        );
+        assert_eq!(
+            bridge.child_at(APP_BUS, "/app/win", 1).await.unwrap(),
+            (APP_BUS.to_string(), "/app/win/ghost".to_string())
+        );
+        assert!(
+            bridge.child_at(APP_BUS, "/app/win", 9).await.is_err(),
+            "out-of-range child index must surface as an error"
+        );
+
+        // call_checked 解包单返回值（动作/文本路径共用）。
+        let proxy = bridge
+            .proxy_for(APP_BUS, "/app", "org.a11y.atspi.Accessible")
+            .await
+            .expect("proxy for mock app");
+        let role_name: String =
+            AtspiBridge::call_checked(&proxy, "GetRoleName", &(), "GetRoleName")
+                .await
+                .unwrap();
+        assert_eq!(role_name, "application");
+    }
+
+    /// 状态位图空字/高字都要按 0 补齐，不能因缺项丢高位状态。
+    #[tokio::test]
+    async fn state_bitmap_decodes_empty_and_high_words() {
+        let Some(mock) = MockBus::start().await else {
+            skip("state_bitmap_decodes_empty_and_high_words");
+            return;
+        };
+        mock.setup_basic().await;
+        mock.register(
+            "/app/win/empty",
+            MockNode {
+                states: vec![],
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/app/win/high",
+            MockNode {
+                states: vec![0b10, 0b100],
+                ..MockNode::default()
+            },
+        )
+        .await;
+        let bridge = mock.bridge().await;
+
+        assert_eq!(
+            bridge.get_state(APP_BUS, "/app/win/empty").await.unwrap(),
+            AtspiState(0)
+        );
+        let high = bridge.get_state(APP_BUS, "/app/win/high").await.unwrap();
+        assert!(high.contains(AtspiState::ACTIVE));
+        assert_eq!(
+            high.0 >> 32,
+            0b100,
+            "second word must be shifted into place"
+        );
+    }
+
+    /// 接口探测走 Introspect；非法对象路径/总线名按「没有该能力」返回 false，
+    /// 而 proxy_for 对同一非法路径给出可诊断的 DBus 错误。
+    #[tokio::test]
+    async fn interface_probe_uses_introspection_and_rejects_invalid_path() {
+        let Some(mock) = MockBus::start().await else {
+            skip("interface_probe_uses_introspection_and_rejects_invalid_path");
+            return;
+        };
+        mock.setup_basic().await;
+        let bridge = mock.bridge().await;
+
+        assert!(
+            bridge
+                .has_interface_public(APP_BUS, "/app/win/btn", "org.a11y.atspi.Action")
+                .await
+        );
+        assert!(
+            bridge
+                .has_interface_public(APP_BUS, "/app/win/btn", "org.a11y.atspi.Text")
+                .await
+        );
+        assert!(
+            bridge
+                .has_interface_public(APP_BUS, "/app", "org.a11y.atspi.Application")
+                .await
+        );
+        assert!(
+            !bridge
+                .has_interface_public(APP_BUS, "/app/win/ghost", "org.a11y.atspi.Text")
+                .await,
+            "leaf node without Text must not advertise it"
+        );
+        assert!(
+            !bridge
+                .has_interface_public(APP_BUS, "not-an-object-path", "org.a11y.atspi.Action")
+                .await,
+            "invalid object path is a probe failure, not a panic"
+        );
+
+        let err = bridge
+            .proxy_for(APP_BUS, "not-an-object-path", "org.a11y.atspi.Accessible")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("proxy path"), "{err}");
+
+        let err = bridge
+            .proxy_for("not a bus name", "/app", "org.a11y.atspi.Accessible")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+    }
+
+    /// 直接按二元组读元素；DEFUNCT 节点必须报 WindowNotFound（动作层据此回退
+    /// 语义定位），遍历槽位记录最近节点供超时归因。
+    #[tokio::test]
+    async fn element_node_at_reads_directly_and_tracks_in_flight_node() {
+        let Some(mock) = MockBus::start().await else {
+            skip("element_node_at_reads_directly_and_tracks_in_flight_node");
+            return;
+        };
+        mock.setup_basic().await;
+        let bridge = mock.bridge().await;
+
+        let node = bridge
+            .element_node_at(APP_BUS, "/app/win/btn")
+            .await
+            .expect("direct element read");
+        assert_eq!(node.path, "/app/win/btn");
+        assert_eq!(node.bus_name, APP_BUS);
+        assert_eq!(node.name, "OK");
+        assert_eq!(node.role.code, 43);
+        assert!(node.states.contains(AtspiState::EDITABLE));
+        assert_eq!(
+            bridge.in_flight_node(),
+            Some((APP_BUS.to_string(), "/app/win/btn".to_string()))
+        );
+        bridge.clear_in_flight_node();
+        assert_eq!(bridge.in_flight_node(), None);
+
+        // 同一节点重复记录不改变槽位（提前返回分支）。
+        bridge.note_in_flight_node(":1.5", "/n");
+        bridge.note_in_flight_node(":1.5", "/n");
+        assert_eq!(
+            bridge.in_flight_node(),
+            Some((":1.5".to_string(), "/n".to_string()))
+        );
+
+        mock.set_node(
+            "/app/win/ghost",
+            MockNode {
+                states: vec![1 << 6],
+                ..MockNode::default()
+            },
+        );
+        let err = bridge
+            .element_node_at(APP_BUS, "/app/win/ghost")
+            .await
+            .expect_err("DEFUNCT node must not be returned");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("/app/win/ghost"), "{err}");
+
+        mock.set_node(
+            "/app/win/ghost",
+            MockNode {
+                role_code: 43,
+                fail: Some("Name".to_string()),
+                ..MockNode::default()
+            },
+        );
+        let err = bridge
+            .element_node_at(APP_BUS, "/app/win/ghost")
+            .await
+            .expect_err("unreadable name must fail the element read");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+    }
+
+    /// 应用枚举只保留声明了 Application 接口的子节点；不可探测的子节点被跳过，
+    /// 名称读取失败降级为空串，PID 经 D-Bus daemon 解析。
+    #[tokio::test]
+    async fn list_applications_requires_application_interface_and_skips_unreadable() {
+        let Some(mock) = MockBus::start().await else {
+            skip("list_applications_requires_application_interface_and_skips_unreadable");
+            return;
+        };
+        mock.register(
+            ROOT_PATH,
+            MockNode {
+                child_count: 4,
+                children: vec![
+                    (APP_BUS.to_string(), "/app1".to_string()),
+                    (APP_BUS.to_string(), "/self".to_string()),
+                    (APP_BUS.to_string(), "/missing".to_string()),
+                    (APP_BUS.to_string(), "/app2".to_string()),
+                ],
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/app1",
+            MockNode {
+                name: "App One".to_string(),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.add_application("/app1").await;
+        mock.register(
+            "/self",
+            MockNode {
+                name: "self".to_string(),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/app2",
+            MockNode {
+                name: "unreadable".to_string(),
+                fail: Some("Name".to_string()),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.add_application("/app2").await;
+        let bridge = mock.bridge().await;
+
+        let apps = bridge
+            .list_applications()
+            .await
+            .expect("application enumeration");
+        let paths: Vec<&str> = apps.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/app1", "/app2"],
+            "only Application nodes remain"
+        );
+        assert_eq!(apps[0].name, "App One");
+        assert_eq!(apps[0].pid, Some(std::process::id()));
+        assert_eq!(apps[1].name, "", "unreadable name degrades to empty");
+        assert_eq!(apps[1].pid, Some(std::process::id()));
+    }
+
+    /// 按 PID 取应用：命中返回该应用，未知 PID 明确报 WindowNotFound。
+    #[tokio::test]
+    async fn get_app_tree_matches_pid_or_reports_not_found() {
+        let Some(mock) = MockBus::start().await else {
+            skip("get_app_tree_matches_pid_or_reports_not_found");
+            return;
+        };
+        mock.setup_basic().await;
+        let bridge = mock.bridge().await;
+
+        let app = bridge
+            .get_app_tree(std::process::id())
+            .await
+            .expect("app registered by this process");
+        assert_eq!(app.path, "/app");
+        assert_eq!(app.name, "App");
+
+        let err = bridge
+            .get_app_tree(999_999)
+            .await
+            .expect_err("unknown PID must fail");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+        assert!(err.to_string().contains("999999"), "{err}");
+    }
+
+    /// 窗口枚举按 FRAME/WINDOW 角色过滤，跳过 DEFUNCT 与不可读节点；
+    /// 名称读取失败降级为空串而不是丢掉整个窗口。
+    #[tokio::test]
+    async fn app_windows_filters_roles_states_and_unreadable_nodes() {
+        let Some(mock) = MockBus::start().await else {
+            skip("app_windows_filters_roles_states_and_unreadable_nodes");
+            return;
+        };
+        mock.register(
+            "/app",
+            MockNode {
+                child_count: 7,
+                children: (1..=7)
+                    .map(|i| (APP_BUS.to_string(), format!("/w{i}")))
+                    .collect(),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        let window = |role: u32, states: Vec<u32>, name: &str| MockNode {
+            name: name.to_string(),
+            role_code: role,
+            role_name: "frame".to_string(),
+            states,
+            ..MockNode::default()
+        };
+        mock.register("/w1", window(23, vec![1 << 25], "w1")).await;
+        mock.register("/w2", window(69, vec![], "w2")).await;
+        mock.register("/w3", window(43, vec![1 << 25], "w3")).await;
+        mock.register("/w4", window(23, vec![1 << 6], "w4")).await;
+        mock.register(
+            "/w5",
+            MockNode {
+                fail: Some("GetRole".to_string()),
+                ..window(23, vec![], "w5")
+            },
+        )
+        .await;
+        mock.register(
+            "/w6",
+            MockNode {
+                fail: Some("GetState".to_string()),
+                ..window(23, vec![], "w6")
+            },
+        )
+        .await;
+        mock.register(
+            "/w7",
+            MockNode {
+                fail: Some("Name".to_string()),
+                ..window(23, vec![], "w7")
+            },
+        )
+        .await;
+        let bridge = mock.bridge().await;
+
+        let windows = bridge
+            .app_windows(&mock_app())
+            .await
+            .expect("window enumeration");
+        let paths: Vec<&str> = windows.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(paths, vec!["/w1", "/w2", "/w7"]);
+        assert_eq!(windows[0].name, "w1");
+        assert_eq!(windows[1].name, "w2");
+        assert_eq!(windows[2].name, "", "unreadable name degrades to empty");
+    }
+
+    /// 活动窗口优先级：ACTIVE/FOCUSED → 第一个 SHOWING → WindowNotFound。
+    #[tokio::test]
+    async fn active_window_prefers_active_then_showing_then_errors() {
+        let Some(mock) = MockBus::start().await else {
+            skip("active_window_prefers_active_then_showing_then_errors");
+            return;
+        };
+        mock.register(
+            ROOT_PATH,
+            MockNode {
+                child_count: 1,
+                children: vec![(APP_BUS.to_string(), "/app".to_string())],
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/app",
+            MockNode {
+                name: "App".to_string(),
+                role_code: 75,
+                child_count: 3,
+                children: ["/active", "/showing", "/hidden"]
+                    .iter()
+                    .map(|p| (APP_BUS.to_string(), p.to_string()))
+                    .collect(),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.add_application("/app").await;
+        let window = |name: &str, states: Vec<u32>| MockNode {
+            name: name.to_string(),
+            role_code: 23,
+            role_name: "frame".to_string(),
+            states,
+            ..MockNode::default()
+        };
+        mock.register("/active", window("active", vec![1 << 1]))
+            .await;
+        mock.register("/showing", window("showing", vec![1 << 25]))
+            .await;
+        mock.register("/hidden", window("hidden", vec![])).await;
+        let bridge = mock.bridge().await;
+
+        let active = bridge.get_active_window().await.expect("active window");
+        assert_eq!(active.path, "/active");
+
+        // 无 ACTIVE/FOCUSED：降级到第一个 SHOWING。
+        mock.set_node("/active", window("active", vec![]));
+        let showing = bridge.get_active_window().await.expect("showing fallback");
+        assert_eq!(showing.path, "/showing");
+
+        // 全无 ACTIVE/SHOWING：明确报错而不是返回任意窗口。
+        mock.set_node("/showing", window("showing", vec![]));
+        let err = bridge
+            .get_active_window()
+            .await
+            .expect_err("no usable window must fail");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+    }
+
+    /// 子元素枚举：DEFUNCT 与任一属性不可读的子节点整体跳过（不返回半读节点）。
+    #[tokio::test]
+    async fn children_skips_unusable_nodes_and_keeps_readable() {
+        let Some(mock) = MockBus::start().await else {
+            skip("children_skips_unusable_nodes_and_keeps_readable");
+            return;
+        };
+        mock.register(
+            "/parent",
+            MockNode {
+                child_count: 5,
+                children: ["/ok", "/defunct", "/statefail", "/rolefail", "/namefail"]
+                    .iter()
+                    .map(|p| (APP_BUS.to_string(), p.to_string()))
+                    .collect(),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/ok",
+            MockNode {
+                name: "ok".to_string(),
+                role_code: 43,
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/defunct",
+            MockNode {
+                states: vec![1 << 6],
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/statefail",
+            MockNode {
+                fail: Some("GetState".to_string()),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/rolefail",
+            MockNode {
+                fail: Some("GetRole".to_string()),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        mock.register(
+            "/namefail",
+            MockNode {
+                role_code: 43,
+                fail: Some("Name".to_string()),
+                ..MockNode::default()
+            },
+        )
+        .await;
+        let bridge = mock.bridge().await;
+        let parent = ElementNode {
+            bus_name: APP_BUS.to_string(),
+            path: "/parent".to_string(),
+            name: "parent".to_string(),
+            role: AtspiRole {
+                code: 23,
+                name: "frame".to_string(),
+            },
+            states: AtspiState(0),
+        };
+
+        let children = bridge.children(&parent).await.expect("children");
+        let paths: Vec<&str> = children.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["/ok"]);
+        assert_eq!(children[0].name, "ok");
+    }
+
+    /// 窗口提升为元素视图：角色必需，名称失败降级为空串。
+    #[tokio::test]
+    async fn window_as_element_reads_role_and_tolerates_name_failure() {
+        let Some(mock) = MockBus::start().await else {
+            skip("window_as_element_reads_role_and_tolerates_name_failure");
+            return;
+        };
+        mock.setup_basic().await;
+        let bridge = mock.bridge().await;
+
+        let element = bridge
+            .window_as_element(&mock_window("/app/win"))
+            .await
+            .expect("window element");
+        assert_eq!(element.role.code, 23);
+        assert_eq!(element.name, "Main");
+        assert!(element.states.contains(AtspiState::SHOWING));
+
+        mock.set_node(
+            "/app/win/ghost",
+            MockNode {
+                role_code: 23,
+                fail: Some("Name".to_string()),
+                ..MockNode::default()
+            },
+        );
+        let element = bridge
+            .window_as_element(&mock_window("/app/win/ghost"))
+            .await
+            .expect("window element with unreadable name");
+        assert_eq!(element.name, "");
+
+        mock.set_node(
+            "/app/win/ghost",
+            MockNode {
+                fail: Some("GetRole".to_string()),
+                ..MockNode::default()
+            },
+        );
+        let err = bridge
+            .window_as_element(&mock_window("/app/win/ghost"))
+            .await
+            .expect_err("unreadable role must fail the window view");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+    }
+
+    /// 会话没有 `org.a11y.Status` 接口（老 at-spi2）：属性读取失败按 false 处理。
+    #[tokio::test]
+    async fn session_status_defaults_to_disabled_without_status_interface() {
+        let Some(mock) = MockBus::start().await else {
+            skip("session_status_defaults_to_disabled_without_status_interface");
+            return;
+        };
+        // 对象存在但缺 Status 接口：属性读取快速失败（不是 5s 超时）。
+        mock.add_launcher().await;
+        let bridge = mock.bridge().await;
+
+        let status = bridge
+            .session_status()
+            .await
+            .expect("missing properties are not a transport failure");
+        assert!(!status.is_active());
+        assert!(!status.is_enabled);
+        assert!(!status.screen_reader_enabled);
+    }
+
+    /// 会话启用态读取 + 置位幂等：已置位后不再写总线。
+    #[tokio::test]
+    async fn session_status_and_ensure_enabled_write_once() {
+        let Some(mock) = MockBus::start().await else {
+            skip("session_status_and_ensure_enabled_write_once");
+            return;
+        };
+        mock.add_status(true).await;
+        let bridge = mock.bridge().await;
+
+        let status = bridge.session_status().await.expect("session status");
+        assert_eq!(
+            status,
+            SessionA11yStatus {
+                is_enabled: false,
+                screen_reader_enabled: false,
+            }
+        );
+        assert!(!status.is_active());
+
+        assert!(
+            bridge.ensure_enabled().await.expect("enable write"),
+            "first enable must report a state change"
+        );
+        assert_eq!(mock.status(), (true, true));
+        assert!(
+            !bridge.ensure_enabled().await.expect("second enable"),
+            "already-enabled session must not write again"
+        );
+        assert_eq!(mock.status(), (true, true));
+    }
+
+    /// 只读属性无法置位：两个属性都写不进时如实报错（不能静默当成功）。
+    #[tokio::test]
+    async fn ensure_enabled_reports_failure_when_status_is_read_only() {
+        let Some(mock) = MockBus::start().await else {
+            skip("ensure_enabled_reports_failure_when_status_is_read_only");
+            return;
+        };
+        mock.add_status(false).await;
+        let bridge = mock.bridge().await;
+
+        let err = bridge
+            .ensure_enabled()
+            .await
+            .expect_err("read-only status must not report success");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("org.a11y.Status enable failed"),
+            "{err}"
+        );
+    }
+
+    /// 一个属性置位成功、另一个失败：已成功即视为启用（不把部分成功当失败）。
+    #[tokio::test]
+    async fn ensure_enabled_succeeds_when_one_property_is_writable() {
+        let Some(mock) = MockBus::start().await else {
+            skip("ensure_enabled_succeeds_when_one_property_is_writable");
+            return;
+        };
+        mock.add_status_partial().await;
+        let bridge = mock.bridge().await;
+
+        assert!(
+            bridge.ensure_enabled().await.expect("partial enable"),
+            "one writable flag is enough to enable AT-SPI"
+        );
+        assert_eq!(mock.status(), (true, false));
+    }
+
+    /// launcher 注册态/地址解析：已注册 → 地址；未注册且不可激活 → Unsupported；
+    /// 地址解析调用失败 → Failed（分级可辨）。
+    #[tokio::test]
+    async fn launcher_state_and_address_resolution_over_private_bus() {
+        let Some(mock) = MockBus::start().await else {
+            skip("launcher_state_and_address_resolution_over_private_bus");
+            return;
+        };
+        mock.add_launcher().await;
+
+        let state = AtspiBridge::launcher_state_on(&mock.conn)
+            .await
+            .expect("launcher state on private bus");
+        assert!(state.has_owner);
+        assert!(!state.activatable);
+        assert!(state.is_supported());
+
+        let address = launcher_address(&mock.conn, LauncherActivation::Allowed)
+            .await
+            .unwrap_or_else(|_| panic!("launcher must resolve an address"));
+        assert_eq!(address, mock.address());
+        // 已注册的 launcher 不会因 Forbidden 被拒绝（无需激活）。
+        let address = launcher_address(&mock.conn, LauncherActivation::Forbidden)
+            .await
+            .unwrap_or_else(|_| panic!("owned launcher needs no activation"));
+        assert_eq!(address, mock.address());
+
+        // 未占用 org.a11y.Bus 的私有总线：未注册且不可激活。
+        let Some(plain) = PrivateBus::start_minimal() else {
+            skip("minimal private bus");
+            return;
+        };
+        let plain_conn = plain.connect().await;
+        let state = AtspiBridge::launcher_state_on(&plain_conn)
+            .await
+            .expect("launcher state on plain bus");
+        assert!(!state.has_owner);
+        assert!(
+            !state.activatable,
+            "minimal config has no servicedir, so nothing is activatable"
+        );
+        assert!(!state.is_supported());
+        let err = launcher_address(&plain_conn, LauncherActivation::Allowed)
+            .await
+            .expect_err("no launcher means no address");
+        assert!(
+            matches!(err, LauncherAddressError::Unsupported),
+            "no launcher must classify as Unsupported"
+        );
+
+        // 服务名在位但 GetAddress 方法缺失：归类为调用失败（Failed）。
+        let Some(no_method) = MockBus::start().await else {
+            skip("mock bus without launcher method");
+            return;
+        };
+        let err = launcher_address(&no_method.conn, LauncherActivation::Allowed)
+            .await
+            .expect_err("missing GetAddress must fail address resolution");
+        assert!(
+            matches!(err, LauncherAddressError::Failed(_)),
+            "missing GetAddress must classify as Failed"
+        );
+    }
+
+    /// 地址 dial：私有总线可连；不可达/非法地址分别给出可诊断错误。
+    #[tokio::test]
+    async fn dial_connects_to_private_bus_and_classifies_failures() {
+        let Some(mock) = MockBus::start().await else {
+            skip("dial_connects_to_private_bus_and_classifies_failures");
+            return;
+        };
+        let conn = dial(mock.address()).await.expect("dial private bus");
+        assert!(!conn.is_closed());
+
+        let err = dial("unix:path=/nonexistent-agent-shell-dir/bus").await;
+        let err = err.expect_err("missing socket must not connect");
+        assert!(err.contains("a11y bus dial"), "{err}");
+
+        let err = dial("garbage")
+            .await
+            .expect_err("invalid address must fail");
+        assert!(err.contains("a11y bus addr"), "{err}");
+    }
+
+    /// 有界调用：超时与总线错误都归一为 BackendUnavailable，且文案区分二者。
+    #[tokio::test]
+    async fn call_bounded_wraps_timeout_and_backend_errors() {
+        let err = call_bounded(
+            std::future::pending::<zbus::fdo::Result<()>>(),
+            std::time::Duration::from_millis(20),
+            "NameHasOwner",
+        )
+        .await
+        .expect_err("pending call must time out");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("NameHasOwner timed out"), "{err}");
+
+        let err = call_bounded(
+            async { Err::<(), _>(zbus::fdo::Error::Failed("boom".to_string())) },
+            std::time::Duration::from_secs(1),
+            "GetAddress",
+        )
+        .await
+        .expect_err("bus error must surface");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("GetAddress:"), "{err}");
+    }
+
+    /// 连接层错误（I/O/握手/连接建立）必须可与普通 D-Bus 错误区分——读路径
+    /// 只在连接层失败时清槽重连。
+    #[test]
+    fn call_error_classification_separates_connection_loss() {
+        let io = || {
+            std::sync::Arc::new(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            ))
+        };
+        let address = zbus::Address::try_from("unix:path=/tmp/x").expect("valid address");
+        let connection = zbus::Error::Connection(io(), address);
+        for err in [
+            zbus::Error::InputOutput(io()),
+            connection,
+            zbus::Error::Handshake("handshake".to_string()),
+        ] {
+            assert!(is_connection_loss(&err), "{err:?} is a connection loss");
+            assert!(matches!(
+                map_call_error(err, "Accessible.Name"),
+                AgentShellError::BackendUnavailable(_)
+            ));
+        }
+        let err = zbus::Error::Failure("object gone".to_string());
+        assert!(!is_connection_loss(&err));
+        let mapped = map_call_error(err, "Accessible.Name");
+        assert!(matches!(mapped, AgentShellError::DBus(_)), "{mapped:?}");
+        assert!(mapped.to_string().contains("Accessible.Name"), "{mapped}");
+    }
+
+    /// 连接槽位复用与 Registry 归属查询：不重新拨号、不触发被动探测。
+    #[tokio::test]
+    async fn connection_slots_are_reused_and_registry_ownership_detected() {
+        let Some(mock) = MockBus::start().await else {
+            skip("connection_slots_are_reused_and_registry_ownership_detected");
+            return;
+        };
+        let bridge = mock.bridge().await;
+        bridge
+            .ensure_connected()
+            .await
+            .expect("cached slots connect");
+        assert!(!bridge.conn().await.unwrap().is_closed());
+        assert!(!bridge.session().await.unwrap().is_closed());
+        assert!(bridge.clone_bridge().conn().await.is_ok());
+
+        assert_eq!(
+            AtspiBridge::registry_owned(&mock.conn).await,
+            Some(true),
+            "mock owns the Registry name"
+        );
+        assert!(bridge.registry_reachable().await);
+
+        let outcome = A11yBusOutcome::Connected(mock.conn.clone());
+        assert!(
+            outcome.connected().is_some(),
+            "connected outcome yields conn"
+        );
+        assert!(outcome.reason().is_none());
+        assert!(A11yBusOutcome::NotStarted.connected().is_none());
+
+        let Some(plain) = PrivateBus::start() else {
+            skip("plain private bus");
+            return;
+        };
+        let plain_conn = plain.connect().await;
+        assert_eq!(AtspiBridge::registry_owned(&plain_conn).await, Some(false));
+        let bridge = AtspiBridge::deferred();
+        *bridge.inner.conn.write().await = Some(plain_conn);
+        assert!(
+            !bridge.registry_reachable().await,
+            "reachable bus without Registry owner is not reachable"
+        );
+    }
+
+    /// Introspect XML 两种引号形态都要匹配（busctl 转义 vs gdbus 普通引号）。
+    #[test]
+    fn interface_declared_matches_escaped_and_plain_quotes() {
+        let plain = r#"<node><interface name="org.a11y.atspi.Application"></interface></node>"#;
+        assert!(interface_declared(plain, "org.a11y.atspi.Application"));
+        assert!(!interface_declared(plain, "org.a11y.atspi.Action"));
+        let escaped =
+            "<node><interface name=\\\"org.a11y.atspi.Application\\\"></interface></node>";
+        assert!(interface_declared(escaped, "org.a11y.atspi.Application"));
+        assert!(!interface_declared("", "org.a11y.atspi.Application"));
+    }
+
+    /// 无错误时重试包装器只调用一次，不触碰连接槽位。
+    #[tokio::test]
+    async fn retry_without_error_calls_operation_once() {
+        let bridge = AtspiBridge::deferred();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = bridge
+            .retry_on_connection_loss(|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(7u32) }
+            })
+            .await;
+        assert_eq!(out.unwrap(), 7);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

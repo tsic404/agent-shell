@@ -6,6 +6,10 @@
 pub mod ewmh;
 pub mod icccm;
 
+/// 测试专用：私有 Xvfb 显示夹具（用例不得连接宿主桌面）。
+#[cfg(any(test, feature = "test-fixture"))]
+pub mod test_fixture;
+
 pub use ewmh::server::X11DisplayServer;
 pub use ewmh::{moveresize_flags, wm_state_action, EwmhAtoms};
 pub use icccm::{size_hints_flags, wm_state as icccm_wm_state, WmProtocol, WmProtocolAtoms};

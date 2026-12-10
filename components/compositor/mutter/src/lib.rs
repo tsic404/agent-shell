@@ -15,6 +15,9 @@ pub mod extension;
 pub mod install;
 pub mod version;
 
+#[cfg(test)]
+mod fork_guard;
+
 mod mutter_compositor;
 
 pub use display_config::{

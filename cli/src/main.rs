@@ -2143,3 +2143,1621 @@ mod tests {
         }
     }
 }
+
+/// 命令处理器的端到端覆盖：进程内假 daemon 承载 JSON-RPC，`dispatch_command`
+/// 走真实连接/分派/渲染路径，断言退出码与发往 daemon 的方法/参数形状。
+#[cfg(test)]
+mod handler_tests {
+    use super::{dispatch_command, CmdResult};
+    use crate::cli::{
+        A11yCommand, BluetoothCommand, BrightnessCommand, Command, DaemonCommand, EventsCommand,
+        ExtensionCommand, FileCommand, FlatpakCommand, FsCommand, HostnameCommand, ImeCommand,
+        ImeEngineCommand, InputCommand, JobCommand, KbdCommand, KbdLayoutCommand, LogCommand,
+        MatchMode, MimeCommand, OutputFormat, PkgCommand, ScreenshotCommand, SecretCommand,
+        SecurityCommand, ServiceCommand, ShortcutCommand, SoftwareCommand, SysctlCommand,
+        TimerCommand, TouchpadCommand, WindowsCommand, WorkspacesCommand,
+    };
+    use crate::client::fake_daemon::{FakeDaemon, FakeReply};
+    use agent_shell_rpc::{method, RpcErrorCode};
+    use serde_json::{json, Value};
+
+    async fn run_cmd(d: &FakeDaemon, cmd: Command, out: OutputFormat) -> CmdResult {
+        dispatch_command(cmd, out, 0, Some(d.path().to_path_buf())).await
+    }
+
+    fn window(id: &str, title: &str) -> Value {
+        json!({
+            "native_id": id,
+            "title": title,
+            "app_id": "org.kde.kate",
+            "pid": 42,
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doctor_exit_code_follows_health_and_both_formats_render() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::DOCTOR => {
+                FakeReply::Ok(json!({ "lines": ["✓ DE 检测 : KDE"], "healthy": true }))
+            }
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(&d, Command::Doctor, OutputFormat::Table).await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(&d, Command::Doctor, OutputFormat::Json).await,
+            Ok(0)
+        );
+        assert_eq!(d.methods(), vec![method::DOCTOR, method::DOCTOR]);
+
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "lines": [], "healthy": false })));
+        assert_eq!(
+            run_cmd(&d, Command::Doctor, OutputFormat::Table).await,
+            Ok(2)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn info_renders_backend_and_capabilities() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({
+                "detection": "KDE (wayland)",
+                "backend": "mutter-compositor",
+                "capabilities": [["window_management", "enabled"], ["native_capture", "lazy"]],
+            }))
+        });
+        assert_eq!(run_cmd(&d, Command::Info, OutputFormat::Table).await, Ok(0));
+        assert_eq!(run_cmd(&d, Command::Info, OutputFormat::Json).await, Ok(0));
+        assert_eq!(d.methods(), vec![method::INFO, method::INFO]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extension_readiness_controls_exit_code() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::EXTENSION_STATUS => FakeReply::Ok(json!({
+                "id": "ext", "installed": false, "enabled": false,
+                "dir": null, "note": "not installed",
+            })),
+            method::EXTENSION_INSTALL | method::EXTENSION_ENABLE => FakeReply::Ok(json!({
+                "id": "ext", "installed": true, "enabled": true,
+                "dir": "/d", "note": null,
+            })),
+            method::EXTENSION_UNINSTALL => FakeReply::Ok(json!({
+                "id": "ext", "installed": false, "enabled": false,
+                "dir": null, "note": null,
+            })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Extension(ExtensionCommand::Status),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(2)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Extension(ExtensionCommand::Install),
+                OutputFormat::Json
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Extension(ExtensionCommand::Enable),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Extension(ExtensionCommand::Uninstall),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            d.methods(),
+            vec![
+                method::EXTENSION_STATUS,
+                method::EXTENSION_INSTALL,
+                method::EXTENSION_ENABLE,
+                method::EXTENSION_UNINSTALL,
+            ]
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({
+                "id": "ext", "installed": true, "enabled": false,
+                "dir": "/d", "note": "not enabled",
+            }))
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Extension(ExtensionCommand::Enable),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(2)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_list_emits_json_and_table_and_passes_filter() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({ "windows": [window("w1", "Editor")], "from_cache": true }))
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Windows(WindowsCommand::List {
+                    filter: None,
+                    match_mode: None,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Windows(WindowsCommand::List {
+                    filter: Some("Edit".into()),
+                    match_mode: Some(MatchMode::Glob),
+                }),
+                OutputFormat::Json,
+            )
+            .await,
+            Ok(0)
+        );
+        let reqs = d.requests();
+        assert_eq!(reqs[0].1, Value::Null);
+        assert_eq!(reqs[1].1, json!({ "filter": "Edit", "match": "glob" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_info_json_queries_details_and_table_uses_list_entry() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::WINDOWS_LIST => {
+                FakeReply::Ok(json!({ "windows": [window("w1", "Editor")], "from_cache": false }))
+            }
+            method::WINDOW_INFO => FakeReply::Ok(json!({ "native_id": "w1", "title": "Editor" })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Windows(WindowsCommand::Info {
+                    target: "w1".into(),
+                }),
+                OutputFormat::Json,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.methods(), vec![method::WINDOWS_LIST, method::WINDOW_INFO]);
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Windows(WindowsCommand::Info {
+                    target: "w1".into(),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            d.methods(),
+            vec![
+                method::WINDOWS_LIST,
+                method::WINDOW_INFO,
+                method::WINDOWS_LIST
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_info_unknown_target_reports_visible_candidates() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({ "windows": [window("w1", "Editor")], "from_cache": false }))
+        });
+        let e = run_cmd(
+            &d,
+            Command::Windows(WindowsCommand::Info {
+                target: "nope".into(),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            e.contains("window not found") && e.contains("Editor"),
+            "{e}"
+        );
+        assert_eq!(d.methods(), vec![method::WINDOWS_LIST]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_operations_resolve_target_then_send_geometry() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::WINDOWS_LIST => {
+                FakeReply::Ok(json!({ "windows": [window("w1", "Editor")], "from_cache": false }))
+            }
+            method::WINDOW_OP => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        let cases = [
+            (
+                WindowsCommand::Focus {
+                    target: "w1".into(),
+                },
+                "focus",
+                [0, 0, 0, 0],
+            ),
+            (
+                WindowsCommand::Move {
+                    target: "w1".into(),
+                    x: 10,
+                    y: 20,
+                },
+                "move",
+                [10, 20, 0, 0],
+            ),
+            (
+                WindowsCommand::Resize {
+                    target: "w1".into(),
+                    width: 800,
+                    height: 600,
+                },
+                "resize",
+                [0, 0, 800, 600],
+            ),
+            (
+                WindowsCommand::Minimize {
+                    target: "w1".into(),
+                },
+                "minimize",
+                [0, 0, 0, 0],
+            ),
+            (
+                WindowsCommand::Restore {
+                    target: "w1".into(),
+                },
+                "restore",
+                [0, 0, 0, 0],
+            ),
+            (
+                WindowsCommand::Close {
+                    target: "w1".into(),
+                },
+                "close",
+                [0, 0, 0, 0],
+            ),
+        ];
+        for (cmd, op, geo) in cases {
+            assert_eq!(
+                run_cmd(&d, Command::Windows(cmd), OutputFormat::Table).await,
+                Ok(0),
+                "op {op}"
+            );
+            let reqs = d.requests();
+            let last = reqs.last().expect("request");
+            assert_eq!(last.0, method::WINDOW_OP);
+            assert_eq!(
+                last.1,
+                json!({
+                    "op": op, "target": "w1",
+                    "x": geo[0], "y": geo[1], "width": geo[2], "height": geo[3],
+                })
+            );
+        }
+        assert_eq!(d.methods().len(), 12);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_wait_returns_first_match_and_times_out() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({ "windows": [window("w1", "Editor")], "from_cache": false }))
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Windows(WindowsCommand::Wait {
+                    app_id: "org.kde.kate".into(),
+                    match_mode: Some(MatchMode::Substring),
+                    timeout: None,
+                    timeout_ms: Some(1000),
+                }),
+                OutputFormat::Json,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            d.requests()[0].1,
+            json!({ "filter": "org.kde.kate", "match": "substring" })
+        );
+
+        let d =
+            FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "windows": [], "from_cache": false })));
+        let e = run_cmd(
+            &d,
+            Command::Windows(WindowsCommand::Wait {
+                app_id: "ghost".into(),
+                match_mode: None,
+                timeout: None,
+                timeout_ms: Some(0),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("did not appear within 0ms"), "{e}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspaces_list_and_switch_forward_parameters() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::WORKSPACES_LIST => FakeReply::Ok(json!({
+                "workspaces": [{"id": "wid", "name": "Desk", "number": 1, "is_active": true}],
+            })),
+            method::WORKSPACE_SWITCH => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Workspaces(WorkspacesCommand::List),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Workspaces(WorkspacesCommand::List),
+                OutputFormat::Json
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Workspaces(WorkspacesCommand::Switch { id: "2".into() }),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.requests()[2].1, json!({ "id": "2" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn input_commands_forward_kind_and_payload() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "backend": "xtest" })));
+        let cmds = [
+            InputCommand::Key {
+                combo: "ctrl+c".into(),
+            },
+            InputCommand::Type {
+                text: "hello".into(),
+            },
+            InputCommand::Click {
+                button: "right".into(),
+                at: Some("5,6".into()),
+            },
+            InputCommand::Click {
+                button: "left".into(),
+                at: None,
+            },
+            InputCommand::Scroll { dx: -2, dy: 3 },
+        ];
+        for (i, cmd) in cmds.into_iter().enumerate() {
+            let out = if i == 1 {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Table
+            };
+            assert_eq!(run_cmd(&d, Command::Input(cmd), out).await, Ok(0));
+        }
+        let reqs = d.requests();
+        assert_eq!(
+            reqs[0].1,
+            json!({ "kind": "key", "payload": { "combo": "ctrl+c" } })
+        );
+        assert_eq!(
+            reqs[1].1,
+            json!({ "kind": "type_text", "payload": { "text": "hello" } })
+        );
+        assert_eq!(
+            reqs[2].1,
+            json!({ "kind": "click", "payload": { "button": "right", "at": [5, 6] } })
+        );
+        assert_eq!(
+            reqs[3].1,
+            json!({ "kind": "click", "payload": { "button": "left", "at": null } })
+        );
+        assert_eq!(
+            reqs[4].1,
+            json!({ "kind": "scroll", "payload": { "dx": -2, "dy": 3 } })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn input_validation_fails_before_any_rpc() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        let e = run_cmd(
+            &d,
+            Command::Input(InputCommand::Key {
+                combo: "ctrl+notakey".into(),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("unknown key name: notakey"), "{e}");
+        let e = run_cmd(
+            &d,
+            Command::Input(InputCommand::Click {
+                button: "left".into(),
+                at: Some("abc".into()),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("expected X,Y"), "{e}");
+        assert!(d.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn screenshot_requests_area_and_clamps_wait() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({ "width": 10, "height": 20, "path": "/tmp/out.ppm" }))
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Screenshot(ScreenshotCommand {
+                    window: Some("w1".into()),
+                    area: Some(vec![1, 2, 3, 4]),
+                    output: "/tmp/out.ppm".into(),
+                    wait: 0,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Screenshot(ScreenshotCommand {
+                    window: None,
+                    area: None,
+                    output: "/tmp/out.ppm".into(),
+                    wait: 400,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        let reqs = d.requests();
+        assert_eq!(
+            reqs[0].1,
+            json!({
+                "window": "w1", "area": [1, 2, 3, 4],
+                "output_path": "/tmp/out.ppm", "wait_ms": 500,
+            })
+        );
+        assert_eq!(
+            reqs[1].1,
+            json!({
+                "window": null, "area": null,
+                "output_path": "/tmp/out.ppm", "wait_ms": 120000,
+            })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a11y_exit_codes_follow_availability_and_query_count() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::A11Y_STATUS => {
+                FakeReply::Ok(json!({ "available": true, "detail": "registry ready" }))
+            }
+            method::A11Y_QUERY => FakeReply::Ok(json!({
+                "count": 1,
+                "elements": [{
+                    "bus_name": "b", "path": "/p", "name": "n",
+                    "role": "pushButton", "role_code": 1, "states": 0,
+                }],
+            })),
+            method::A11Y_ACTION => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(&d, Command::A11y(A11yCommand::Status), OutputFormat::Table).await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::A11y(A11yCommand::Query {
+                    role: Some("pushButton".into()),
+                    name: None,
+                    all: false,
+                    fail_on_empty: true,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::A11y(A11yCommand::Click {
+                    path: "/p".into(),
+                    bus: Some("b".into()),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::A11y(A11yCommand::Action {
+                    path: "/p".into(),
+                    bus: None,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.requests()[2].1, json!({ "path": "/p", "bus": "b" }));
+
+        let d = FakeDaemon::new(|m, _| match m {
+            method::A11Y_STATUS => {
+                FakeReply::Ok(json!({ "available": false, "detail": "no registry" }))
+            }
+            method::A11Y_QUERY => FakeReply::Ok(json!({ "count": 0, "elements": [] })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(&d, Command::A11y(A11yCommand::Status), OutputFormat::Table).await,
+            Ok(2)
+        );
+        for fail_on_empty in [false, true] {
+            assert_eq!(
+                run_cmd(
+                    &d,
+                    Command::A11y(A11yCommand::Query {
+                        role: None,
+                        name: None,
+                        all: true,
+                        fail_on_empty,
+                    }),
+                    OutputFormat::Json,
+                )
+                .await,
+                Ok(if fail_on_empty { 2 } else { 0 })
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn events_unsubscribe_and_replay_forward_parameters() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::EVENTS_UNSUBSCRIBE => FakeReply::Ok(json!({})),
+            method::EVENTS_REPLAY => FakeReply::Ok(json!({ "events": [] })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Events(EventsCommand::Unsubscribe { id: "s1".into() }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        for filter in [Some("window".into()), None] {
+            assert_eq!(
+                run_cmd(
+                    &d,
+                    Command::Events(EventsCommand::Replay { filter }),
+                    OutputFormat::Table,
+                )
+                .await,
+                Ok(0)
+            );
+        }
+        let reqs = d.requests();
+        assert_eq!(reqs[0].1, json!({ "subscriber_id": "s1" }));
+        assert_eq!(reqs[1].1, json!({ "filter": "window" }));
+        assert_eq!(reqs[2].1, Value::Null);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn events_subscribe_streams_until_daemon_eof() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::EVENTS_SUBSCRIBE => FakeReply::OkThenClose(json!({ "subscriber_id": "s1" })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Events(EventsCommand::Subscribe { filter: None }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.methods(), vec![method::EVENTS_SUBSCRIBE]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn daemon_status_and_sessions_forward_no_params() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::DAEMON_STATUS => FakeReply::Ok(json!({ "running": true })),
+            method::DAEMON_SESSIONS => FakeReply::Ok(json!({ "sessions": [] })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Daemon(DaemonCommand::Status),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Daemon(DaemonCommand::Sessions),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            d.methods(),
+            vec![method::DAEMON_STATUS, method::DAEMON_SESSIONS]
+        );
+        assert!(d.requests().iter().all(|(_, p)| p.is_null()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn security_commands_forward_contract_params() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "ok": true })));
+        let cmds = [
+            SecurityCommand::Status,
+            SecurityCommand::Grant {
+                agent_id: "alice".into(),
+                level: "L2".into(),
+            },
+            SecurityCommand::Revoke {
+                agent_id: "alice".into(),
+            },
+            SecurityCommand::Audit {
+                agent_id: Some("alice".into()),
+                op: None,
+                decision: Some("deny".into()),
+                result: Some(false),
+            },
+        ];
+        for cmd in cmds {
+            assert_eq!(
+                run_cmd(&d, Command::Security(cmd), OutputFormat::Json).await,
+                Ok(0)
+            );
+        }
+        let reqs = d.requests();
+        assert!(reqs[0].1.is_null());
+        assert_eq!(reqs[1].1, json!({ "agent_id": "alice", "level": "L2" }));
+        assert_eq!(reqs[2].1, json!({ "agent_id": "alice" }));
+        assert_eq!(
+            reqs[3].1,
+            json!({ "agent_id": "alice", "decision": "deny", "result": false })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ime_engine_and_type_forward_payloads() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::IME_ENGINE_LIST => FakeReply::Ok(json!({ "engines": ["pinyin"] })),
+            method::IME_ENGINE_SET => FakeReply::Ok(json!({})),
+            method::IME_ENGINE_CURRENT => FakeReply::Ok(json!({ "engine": "pinyin" })),
+            method::IME_TYPE => FakeReply::Ok(json!({ "committed": "hi", "verified": true })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        let cmds = [
+            ImeCommand::Engine(ImeEngineCommand::List),
+            ImeCommand::Engine(ImeEngineCommand::Set {
+                engine: "pinyin".into(),
+            }),
+            ImeCommand::Engine(ImeEngineCommand::Current),
+            ImeCommand::Type { text: "hi".into() },
+        ];
+        for cmd in cmds {
+            assert_eq!(
+                run_cmd(&d, Command::Ime(cmd), OutputFormat::Json).await,
+                Ok(0)
+            );
+        }
+        assert_eq!(d.requests()[1].1, json!({ "engine": "pinyin" }));
+        assert_eq!(d.requests()[3].1, json!({ "text": "hi" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn brightness_maps_set_and_get_results_and_errors() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::BRIGHTNESS_SET => FakeReply::Ok(json!({ "value": 50 })),
+            method::BRIGHTNESS_GET => FakeReply::Ok(json!({ "value": 70 })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Brightness(BrightnessCommand { value: Some(50) }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Brightness(BrightnessCommand { value: None }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            d.methods(),
+            vec![method::BRIGHTNESS_SET, method::BRIGHTNESS_GET]
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendUnavailable as i32,
+                "brightnessctl not installed",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Brightness(BrightnessCommand { value: None }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(2)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(RpcErrorCode::BackendError as i32, "write failed")
+        });
+        let e = run_cmd(
+            &d,
+            Command::Brightness(BrightnessCommand { value: Some(10) }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1005: write failed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generic_passthrough_commands_forward_methods_and_params() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "status": "not_implemented" })));
+        let cmds = [
+            (Command::File(FileCommand::Pick), method::FILE_PICK),
+            (
+                Command::File(FileCommand::Trash {
+                    path: "/tmp/a".into(),
+                }),
+                method::FILE_TRASH,
+            ),
+            (
+                Command::File(FileCommand::OpenDirectory {
+                    path: "/tmp".into(),
+                }),
+                method::FILE_OPEN_DIR,
+            ),
+            (
+                Command::Mime(MimeCommand::Get {
+                    mime: "text/plain".into(),
+                }),
+                method::MIME_GET,
+            ),
+            (
+                Command::Mime(MimeCommand::Set {
+                    mime: "text/plain".into(),
+                    app: "kate".into(),
+                }),
+                method::MIME_SET,
+            ),
+            (
+                Command::Mime(MimeCommand::DefaultBrowser),
+                method::MIME_DEFAULT_BROWSER,
+            ),
+            (
+                Command::Bluetooth(BluetoothCommand::Scan),
+                method::BLUETOOTH_SCAN,
+            ),
+            (
+                Command::Bluetooth(BluetoothCommand::Connect {
+                    address: "AA".into(),
+                }),
+                method::BLUETOOTH_CONNECT,
+            ),
+            (
+                Command::Bluetooth(BluetoothCommand::Disconnect {
+                    address: "AA".into(),
+                }),
+                method::BLUETOOTH_DISCONNECT,
+            ),
+            (
+                Command::Bluetooth(BluetoothCommand::List),
+                method::BLUETOOTH_LIST,
+            ),
+            (
+                Command::Software(SoftwareCommand::Flatpak(FlatpakCommand::List)),
+                method::FLATPAK_LIST,
+            ),
+            (
+                Command::Software(SoftwareCommand::Flatpak(FlatpakCommand::Install {
+                    app_id: "org.x".into(),
+                })),
+                method::FLATPAK_INSTALL,
+            ),
+            (
+                Command::Software(SoftwareCommand::Updates),
+                method::SOFTWARE_UPDATES,
+            ),
+            (
+                Command::Touchpad(TouchpadCommand::Status),
+                method::TOUCHPAD_STATUS,
+            ),
+            (Command::Touchpad(TouchpadCommand::On), method::TOUCHPAD_SET),
+            (
+                Command::Touchpad(TouchpadCommand::Off),
+                method::TOUCHPAD_SET,
+            ),
+            (
+                Command::Touchpad(TouchpadCommand::NaturalScroll { state: "on".into() }),
+                method::TOUCHPAD_SET,
+            ),
+            (
+                Command::Kbd(KbdCommand::Layout(KbdLayoutCommand::List)),
+                method::KBD_LAYOUT_LIST,
+            ),
+            (
+                Command::Kbd(KbdCommand::Layout(KbdLayoutCommand::Set {
+                    layout: "us".into(),
+                })),
+                method::KBD_LAYOUT_SET,
+            ),
+            (
+                Command::Secret(SecretCommand::Set {
+                    key: "k".into(),
+                    value: "v".into(),
+                }),
+                method::SECRET_SET,
+            ),
+            (
+                Command::Secret(SecretCommand::Get { key: "k".into() }),
+                method::SECRET_GET,
+            ),
+            (
+                Command::Shortcut(ShortcutCommand::Bind {
+                    combo: "ctrl+t".into(),
+                    action: "a".into(),
+                }),
+                method::SHORTCUT_BIND,
+            ),
+            (
+                Command::Shortcut(ShortcutCommand::Trigger {
+                    combo: "ctrl+t".into(),
+                }),
+                method::SHORTCUT_TRIGGER,
+            ),
+            (Command::Timer(TimerCommand::List), method::TIMER_LIST),
+            (
+                Command::Timer(TimerCommand::Next { name: "t".into() }),
+                method::TIMER_NEXT,
+            ),
+        ];
+        let mut expected = Vec::new();
+        for (cmd, m) in cmds {
+            assert_eq!(
+                run_cmd(&d, cmd, OutputFormat::Json).await,
+                Ok(0),
+                "method {m}"
+            );
+            expected.push(m.to_string());
+        }
+        assert_eq!(d.methods(), expected);
+        let reqs = d.requests();
+        assert!(reqs.iter().any(|(_, p)| *p == json!({ "path": "/tmp/a" })));
+        assert!(reqs
+            .iter()
+            .any(|(_, p)| *p == json!({ "mime": "text/plain", "app": "kate" })));
+        assert!(reqs.iter().any(|(_, p)| *p == json!({ "enabled": true })));
+        assert!(reqs.iter().any(|(_, p)| *p == json!({ "enabled": false })));
+        assert!(reqs
+            .iter()
+            .any(|(_, p)| *p == json!({ "natural_scroll": true })));
+        assert!(reqs.iter().any(|(_, p)| *p == json!({ "layout": "us" })));
+        assert!(reqs
+            .iter()
+            .any(|(_, p)| *p == json!({ "key": "k", "value": "v" })));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn touchpad_natural_scroll_rejects_unknown_state_before_rpc() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        let e = run_cmd(
+            &d,
+            Command::Touchpad(TouchpadCommand::NaturalScroll {
+                state: "maybe".into(),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "invalid natural-scroll state: maybe (expected on/off)");
+        assert!(d.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn service_control_actions_forward_and_map_rootd_errors() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        for cmd in [
+            ServiceCommand::Start {
+                unit: "sshd".into(),
+            },
+            ServiceCommand::Stop {
+                unit: "sshd".into(),
+            },
+            ServiceCommand::Restart {
+                unit: "sshd".into(),
+            },
+            ServiceCommand::Enable {
+                unit: "sshd".into(),
+            },
+            ServiceCommand::Disable {
+                unit: "sshd".into(),
+            },
+            ServiceCommand::Reload {
+                unit: "sshd".into(),
+            },
+        ] {
+            assert_eq!(
+                run_cmd(&d, Command::Service(cmd), OutputFormat::Table).await,
+                Ok(0)
+            );
+        }
+        let reqs = d.requests();
+        assert_eq!(reqs[0].1, json!({ "action": "start", "unit": "sshd" }));
+        assert_eq!(reqs[5].1, json!({ "action": "reload", "unit": "sshd" }));
+
+        let d = FakeDaemon::new(|m, _| match m {
+            method::DAEMON_RELOAD => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Service(ServiceCommand::DaemonReload),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.methods(), vec![method::DAEMON_RELOAD]);
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendUnavailable as i32,
+                "rootd not installed — privileged operation unavailable",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Service(ServiceCommand::Enable {
+                    unit: "sshd".into()
+                }),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(1)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Service(ServiceCommand::DaemonReload),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(1)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.AuthFailed: polkit denied action: \
+                 org.freedesktop.systemd1.manage-units",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Service(ServiceCommand::Reload {
+                    unit: "sshd".into()
+                }),
+                OutputFormat::Table
+            )
+            .await,
+            Ok(2)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::ConfirmationRequired as i32,
+                "service.control (Always)",
+            )
+        });
+        let e = run_cmd(
+            &d,
+            Command::Service(ServiceCommand::Start {
+                unit: "sshd".into(),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1006: service.control (Always)");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn kill_maps_success_and_rootd_errors() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Kill {
+                    pid: 123,
+                    signal: 9
+                },
+                OutputFormat::Table
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.requests()[0].1, json!({ "pid": 123, "signal": 9 }));
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.Failed: pid must be a positive integer",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Kill {
+                    pid: -1,
+                    signal: 15
+                },
+                OutputFormat::Table
+            )
+            .await,
+            Ok(1)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.AuthFailed: polkit denied action: \
+                 com.agentshell.process.kill",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Kill { pid: 1, signal: 15 },
+                OutputFormat::Table
+            )
+            .await,
+            Ok(2)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::ConfirmationRequired as i32,
+                "process.kill (Always)",
+            )
+        });
+        let e = run_cmd(
+            &d,
+            Command::Kill { pid: 1, signal: 15 },
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1006: process.kill (Always)");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pkg_without_wait_reports_queue_and_forwards_packages() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "job_id": "job-1", "pm": "apt" })));
+        let cmds = [
+            (
+                PkgCommand::Install {
+                    packages: vec!["vim".into()],
+                    wait: false,
+                },
+                method::PACKAGE_INSTALL,
+            ),
+            (
+                PkgCommand::Remove {
+                    packages: vec!["vim".into()],
+                    wait: false,
+                },
+                method::PACKAGE_REMOVE,
+            ),
+            (
+                PkgCommand::Update {
+                    packages: vec![],
+                    wait: false,
+                },
+                method::PACKAGE_UPDATE,
+            ),
+            (PkgCommand::Refresh { wait: false }, method::PACKAGE_REFRESH),
+        ];
+        for (cmd, m) in cmds {
+            assert_eq!(
+                run_cmd(&d, Command::Pkg(cmd), OutputFormat::Table).await,
+                Ok(0),
+                "method {m}"
+            );
+        }
+        let reqs = d.requests();
+        assert_eq!(reqs[0].1, json!({ "packages": ["vim"] }));
+        assert_eq!(reqs[3].1, json!({}));
+        assert_eq!(
+            d.methods(),
+            vec![
+                method::PACKAGE_INSTALL,
+                method::PACKAGE_REMOVE,
+                method::PACKAGE_UPDATE,
+                method::PACKAGE_REFRESH,
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pkg_wait_polls_job_and_reports_success_or_failure() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::PACKAGE_INSTALL => FakeReply::Ok(json!({ "job_id": "job-1", "pm": "apt" })),
+            method::JOB_STATUS => {
+                FakeReply::Ok(json!({ "found": true, "done": true, "success": true }))
+            }
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Pkg(PkgCommand::Install {
+                    packages: vec!["vim".into()],
+                    wait: true,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            d.methods(),
+            vec![method::PACKAGE_INSTALL, method::JOB_STATUS]
+        );
+
+        let d = FakeDaemon::new(|m, _| match m {
+            method::PACKAGE_INSTALL => FakeReply::Ok(json!({ "job_id": "job-1", "pm": "apt" })),
+            method::JOB_STATUS => FakeReply::Ok(json!({
+                "found": true, "done": true, "success": false,
+                "exit_code": 1, "stderr": "boom",
+            })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Pkg(PkgCommand::Install {
+                    packages: vec!["vim".into()],
+                    wait: true,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(1)
+        );
+        assert_eq!(
+            d.methods(),
+            vec![
+                method::PACKAGE_INSTALL,
+                method::JOB_STATUS,
+                method::JOB_STATUS
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pkg_malformed_response_and_rootd_errors_map_cleanly() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "pm": "apt" })));
+        let e = run_cmd(
+            &d,
+            Command::Pkg(PkgCommand::Refresh { wait: false }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("missing job_id"), "{e}");
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendUnavailable as i32,
+                "rootd not installed — privileged operation unavailable",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Pkg(PkgCommand::Refresh { wait: false }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(1)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::ConfirmationRequired as i32,
+                "package.install (Always)",
+            )
+        });
+        let e = run_cmd(
+            &d,
+            Command::Pkg(PkgCommand::Refresh { wait: false }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1006: package.install (Always)");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn log_forwards_parsed_filter_and_rejects_non_object() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "entries": [] })));
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Log(LogCommand {
+                    filter: r#"{"unit":"sshd"}"#.into(),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.requests()[0].1, json!({ "filter": { "unit": "sshd" } }));
+
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        let e = run_cmd(
+            &d,
+            Command::Log(LogCommand {
+                filter: "[]".into(),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "--filter must be a JSON object");
+        assert!(d.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fs_mount_and_unmount_forward_and_map_auth_errors() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Fs(FsCommand::Mount {
+                    device: "/dev/sda1".into(),
+                    target: "/mnt".into(),
+                    fstype: "ext4".into(),
+                    options: Some(vec!["rw".into(), "noatime".into()]),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Fs(FsCommand::Unmount {
+                    target: "/mnt".into(),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        let reqs = d.requests();
+        assert_eq!(
+            reqs[0].1,
+            json!({
+                "device": "/dev/sda1", "target": "/mnt",
+                "fstype": "ext4", "options": ["rw", "noatime"],
+            })
+        );
+        assert_eq!(reqs[1].1, json!({ "target": "/mnt" }));
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.AuthFailed: polkit denied action: \
+                 com.agentshell.mount",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Fs(FsCommand::Mount {
+                    device: "/dev/sda1".into(),
+                    target: "/mnt".into(),
+                    fstype: "ext4".into(),
+                    options: None,
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(2)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Fs(FsCommand::Unmount {
+                    target: "/mnt".into(),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(2)
+        );
+
+        let d =
+            FakeDaemon::new(|_, _| FakeReply::Err(RpcErrorCode::NotFound as i32, "no such mount"));
+        let e = run_cmd(
+            &d,
+            Command::Fs(FsCommand::Unmount {
+                target: "/mnt".into(),
+            }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1003: no such mount");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hostname_maps_rootd_errors_to_exit_codes() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Hostname(HostnameCommand::Set { name: "box".into() }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.requests()[0].1, json!({ "hostname": "box" }));
+
+        let cases = [
+            (
+                RpcErrorCode::BackendUnavailable,
+                "rootd not installed — privileged operation unavailable",
+                1,
+            ),
+            (
+                RpcErrorCode::BackendError,
+                "rootd: org.freedesktop.DBus.Error.AuthFailed: polkit denied action: \
+                 com.agentshell.hostname.set",
+                2,
+            ),
+            (
+                RpcErrorCode::BackendError,
+                "rootd: org.freedesktop.DBus.Error.Failed: hostnamectl failed: stderr",
+                1,
+            ),
+            (
+                RpcErrorCode::BackendError,
+                "rootd: org.freedesktop.DBus.Error.Failed: illegal character in hostname",
+                1,
+            ),
+        ];
+        for (code, message, expected) in cases {
+            let d = FakeDaemon::new(move |_, _| FakeReply::Err(code as i32, message.into()));
+            assert_eq!(
+                run_cmd(
+                    &d,
+                    Command::Hostname(HostnameCommand::Set { name: "box".into() }),
+                    OutputFormat::Table,
+                )
+                .await,
+                Ok(expected),
+                "message {message}"
+            );
+        }
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::ConfirmationRequired as i32,
+                "hostname.set (Always)",
+            )
+        });
+        let e = run_cmd(
+            &d,
+            Command::Hostname(HostnameCommand::Set { name: "box".into() }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1006: hostname.set (Always)");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn job_status_prints_payload_and_surfaces_rpc_errors() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({ "found": false, "done": false, "success": false }))
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Job(JobCommand::Status { job_id: "j".into() }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(d.requests()[0].1, json!({ "job_id": "j" }));
+
+        let d = FakeDaemon::new(|_, _| FakeReply::Err(RpcErrorCode::NotFound as i32, "no job"));
+        let e = run_cmd(
+            &d,
+            Command::Job(JobCommand::Status { job_id: "j".into() }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1003: no job");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sysctl_get_set_and_error_mapping() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::SYSCTL_GET => FakeReply::Ok(json!("1")),
+            method::SYSCTL_SET => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Sysctl(SysctlCommand::Get { key: "k".into() }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Sysctl(SysctlCommand::Set {
+                    key: "k".into(),
+                    value: "2".into(),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(0)
+        );
+        let reqs = d.requests();
+        assert_eq!(reqs[0].1, json!({ "key": "k" }));
+        assert_eq!(reqs[1].1, json!({ "key": "k", "value": "2" }));
+
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!(7)));
+        let e = run_cmd(
+            &d,
+            Command::Sysctl(SysctlCommand::Get { key: "k".into() }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "sysctl.get: malformed response");
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::AuthenticationRequired as i32,
+                "authentication required: com.agentshell.sysctl.set",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Sysctl(SysctlCommand::Set {
+                    key: "k".into(),
+                    value: "2".into(),
+                }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(2)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.Failed: cannot write /proc/sys/k",
+            )
+        });
+        assert_eq!(
+            run_cmd(
+                &d,
+                Command::Sysctl(SysctlCommand::Get { key: "k".into() }),
+                OutputFormat::Table,
+            )
+            .await,
+            Ok(1)
+        );
+
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(
+                RpcErrorCode::ConfirmationRequired as i32,
+                "sysctl.get (Always)",
+            )
+        });
+        let e = run_cmd(
+            &d,
+            Command::Sysctl(SysctlCommand::Get { key: "k".into() }),
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, "rpc error 1006: sysctl.get (Always)");
+    }
+}

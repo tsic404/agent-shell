@@ -836,6 +836,7 @@ mod staged_tests {
     /// Drop 后文件被删除（不留脚本体在磁盘上）。
     #[test]
     fn staged_script_roundtrip_and_cleanup() {
+        super::tests::ensure_writable_tmpdir();
         let path;
         let name_a;
         {
@@ -874,6 +875,7 @@ mod staged_tests {
     /// 本身不得失败）——审查建议的异常路径覆盖。
     #[test]
     fn stage_accepts_empty_body() {
+        super::tests::ensure_writable_tmpdir();
         let s = StagedScript::stage("empty.js", "").unwrap();
         assert!(std::path::Path::new(s.path().as_ref()).exists());
     }
@@ -1043,9 +1045,299 @@ fn script_object_path(id: i32, v6: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::scripts::{push_event, ScriptTemplate};
+    /// 把测试临时目录指向 `CARGO_TARGET_DIR` 下（避免共享 `/tmp` 项目配额
+    /// 耗尽时所有落盘脚本测试集体失败）。仅测试进程内设置一次。
+    pub(crate) fn ensure_writable_tmpdir() {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let base = std::env::var_os("CARGO_TARGET_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("kwin-unit-test-tmp");
+            if std::fs::create_dir_all(&base).is_ok() {
+                std::env::set_var("TMPDIR", &base);
+            }
+        });
+    }
+
+    // ─────────── 共享测试支撑：私有 session bus + 假 KWin Scripting 服务 ───────────
+
+    /// 独立私有 session bus（避免 `Connection::session()` 环境变量在并行
+    /// 测试间竞争）。
+    pub(crate) struct TestBus {
+        addr: String,
+        _child: std::process::Child,
+    }
+
+    impl TestBus {
+        pub(crate) async fn start() -> Self {
+            ensure_writable_tmpdir();
+            use std::process::Stdio;
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for kwin d-bus tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(
+                addr.starts_with("unix:"),
+                "dbus-daemon printed unexpected address: {addr:?}"
+            );
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        pub(crate) async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("dbus-daemon address must parse")
+                .build()
+                .await
+                .expect("connect to private session bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SIGTERM 让 dbus-daemon 走正常退出路径清理 /tmp/dbus-* socket。
+            // SAFETY: `_child.id()` 是存活子进程 PID，发 SIGTERM 无内存安全风险。
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            bytes.push(buf[0]);
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("dbus-daemon address must be UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address line");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// 假 KWin Scripting 服务状态：每次 `run` 按队列回传一份结果/推送。
+    pub(crate) struct FakeScriptingState {
+        path: Option<String>,
+        pub(crate) plugin_name: Option<String>,
+        pub(crate) load_id: i32,
+        pub(crate) unload_result: bool,
+        pub(crate) loaded: bool,
+        pub(crate) fail_load: Option<String>,
+        pub(crate) fail_run: Option<String>,
+        pub(crate) fail_stop: Option<String>,
+        pub(crate) results: std::collections::VecDeque<Value>,
+        /// 每次 run 先按序推送的原始 payload（注册标记 / 事件）。
+        pub(crate) pre_pushes: std::collections::VecDeque<String>,
+        /// 覆盖回传正文（测试非法 JSON / req id 不匹配）。
+        pub(crate) raw_reply: Option<String>,
+        pub(crate) stop_calls: u32,
+        pub(crate) load_calls: u32,
+    }
+
+    impl Default for FakeScriptingState {
+        fn default() -> Self {
+            Self {
+                path: None,
+                plugin_name: None,
+                load_id: 0,
+                unload_result: true,
+                loaded: false,
+                fail_load: None,
+                fail_run: None,
+                fail_stop: None,
+                results: std::collections::VecDeque::new(),
+                pre_pushes: std::collections::VecDeque::new(),
+                raw_reply: None,
+                stop_calls: 0,
+                load_calls: 0,
+            }
+        }
+    }
+
+    pub(crate) struct FakeScripting {
+        pub(crate) state: Arc<std::sync::Mutex<FakeScriptingState>>,
+        _conn: Connection,
+    }
+
+    impl FakeScripting {
+        pub(crate) fn push_result(&self, v: Value) {
+            self.state.lock().unwrap().results.push_back(v);
+        }
+        pub(crate) fn push_payload(&self, payload: impl Into<String>) {
+            self.state
+                .lock()
+                .unwrap()
+                .pre_pushes
+                .push_back(payload.into());
+        }
+        pub(crate) fn set(&self, f: impl FnOnce(&mut FakeScriptingState)) {
+            f(&mut self.state.lock().unwrap());
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeScriptingService {
+        state: Arc<std::sync::Mutex<FakeScriptingState>>,
+    }
+
+    #[zbus::interface(name = "org.kde.kwin.Scripting")]
+    impl FakeScriptingService {
+        #[zbus(name = "loadScript")]
+        fn load_script(&self, file_path: String, plugin_name: String) -> zbus::fdo::Result<i32> {
+            let mut st = self.state.lock().unwrap();
+            st.load_calls += 1;
+            if let Some(e) = st.fail_load.take() {
+                return Err(zbus::fdo::Error::Failed(e));
+            }
+            st.path = Some(file_path);
+            st.plugin_name = Some(plugin_name);
+            Ok(st.load_id)
+        }
+
+        #[zbus(name = "unloadScript")]
+        fn unload_script(&self, _plugin_name: String) -> bool {
+            self.state.lock().unwrap().unload_result
+        }
+
+        #[zbus(name = "isScriptLoaded")]
+        fn is_script_loaded(&self, _plugin_name: String) -> bool {
+            self.state.lock().unwrap().loaded
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeScriptService {
+        state: Arc<std::sync::Mutex<FakeScriptingState>>,
+        conn: Connection,
+    }
+
+    #[zbus::interface(name = "org.kde.kwin.Script")]
+    impl FakeScriptService {
+        /// 读取落盘脚本中的 req id，按配置回传结果与推送。
+        #[zbus(name = "run")]
+        async fn run(&self) -> zbus::fdo::Result<()> {
+            let (path, fail_run, raw_reply, result, pushes) = {
+                let mut st = self.state.lock().unwrap();
+                let pushes: Vec<String> = st.pre_pushes.drain(..).collect();
+                (
+                    st.path.clone(),
+                    st.fail_run.take(),
+                    st.raw_reply.take(),
+                    st.results.pop_front(),
+                    pushes,
+                )
+            };
+            if let Some(e) = fail_run {
+                return Err(zbus::fdo::Error::Failed(e));
+            }
+            let path =
+                path.ok_or_else(|| zbus::fdo::Error::Failed("no staged script path".into()))?;
+            let js = std::fs::read_to_string(&path)
+                .map_err(|e| zbus::fdo::Error::Failed(format!("read staged script: {e}")))?;
+            let req = extract_req_id(&js);
+            let proxy = Proxy::new(&self.conn, RESPONSE_SERVICE, RESPONSE_PATH, RESPONSE_IFACE)
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            for push in pushes {
+                proxy
+                    .call_method("sendResult", &(push,))
+                    .await
+                    .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            }
+            // 长驻事件脚本不带 req：只推送事件/注册标记，没有一次性结果回传。
+            let payload = match (raw_reply, req) {
+                (Some(raw), _) => Some(raw),
+                (None, Some(req)) => Some(
+                    serde_json::json!({
+                        "req": req,
+                        "result": result.unwrap_or(Value::Null),
+                    })
+                    .to_string(),
+                ),
+                (None, None) => None,
+            };
+            if let Some(payload) = payload {
+                proxy
+                    .call_method("sendResult", &(payload,))
+                    .await
+                    .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            }
+            Ok(())
+        }
+
+        #[zbus(name = "stop")]
+        fn stop(&self) -> zbus::fdo::Result<()> {
+            let mut st = self.state.lock().unwrap();
+            st.stop_calls += 1;
+            if let Some(e) = st.fail_stop.take() {
+                return Err(zbus::fdo::Error::Failed(e));
+            }
+            Ok(())
+        }
+    }
+
+    fn extract_req_id(js: &str) -> Option<String> {
+        let marker = "req: \"";
+        let start = js.find(marker)? + marker.len();
+        let rest = &js[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    /// 在既有连接上注册假 `org.kde.KWin` `/Scripting`（含 `/Scripting/Script0`
+    /// 实例对象）并申领总线名。
+    pub(crate) async fn spawn_fake_scripting(conn: &Connection) -> FakeScripting {
+        let state = Arc::new(std::sync::Mutex::new(FakeScriptingState::default()));
+        let scripting = FakeScriptingService {
+            state: Arc::clone(&state),
+        };
+        let instance = FakeScriptService {
+            state: Arc::clone(&state),
+            conn: conn.clone(),
+        };
+        conn.object_server()
+            .at("/Scripting", scripting)
+            .await
+            .expect("register /Scripting");
+        conn.object_server()
+            .at("/Scripting/Script0", instance)
+            .await
+            .expect("register /Scripting/Script0");
+        conn.request_name("org.kde.KWin")
+            .await
+            .expect("claim org.kde.KWin");
+        FakeScripting {
+            state,
+            _conn: conn.clone(),
+        }
+    }
+
+    /// 注册 `org.kde.KWin` 但不注册 `/Scripting`（确证缺失形态）。
+    pub(crate) async fn spawn_kwin_without_scripting(conn: &Connection) {
+        let _ = conn.object_server();
+        conn.request_name("org.kde.KWin")
+            .await
+            .expect("claim org.kde.KWin");
+    }
 
     /// 跨模块契约（复审 🔴1 + 🟡3）：EventMonitor 模板的推送语句产物
     /// 必须被 ResponseService 分流到**事件队列**而非按 req 路由丢弃；
@@ -1616,5 +1908,383 @@ mod tests {
             !xml.contains(r#"method name="SendResult""#),
             "default PascalCase SendResult must NOT appear; got: {xml}"
         );
+    }
+
+    async fn bridge_on(bus: &TestBus) -> KWinBridge {
+        KWinBridge::with_connection(bus.connect().await)
+            .await
+            .expect("build bridge on private bus")
+    }
+
+    /// 完整链路：loadScript → run → callDBus 回传 → 按 req 路由 → 结果 JSON。
+    #[tokio::test]
+    async fn run_template_roundtrips_script_result() {
+        let bus = TestBus::start().await;
+        let fake_conn = bus.connect().await;
+        let fake = spawn_fake_scripting(&fake_conn).await;
+        let bridge = bridge_on(&bus).await;
+
+        fake.push_result(serde_json::json!([{ "id": "w1" }]));
+        let got = bridge
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect("template roundtrip");
+        assert_eq!(got, serde_json::json!([{ "id": "w1" }]));
+
+        // 落盘文件在回传后被删除，插件名由桥接生成（UUID，非固定）。
+        let state = fake.state.lock().unwrap();
+        assert_eq!(state.load_calls, 1);
+        assert_eq!(state.stop_calls, 1);
+        let plugin = state.plugin_name.clone().expect("plugin name recorded");
+        assert!(plugin.starts_with("agent_shell-"), "got {plugin}");
+    }
+
+    #[tokio::test]
+    async fn run_script_returns_raw_result_value() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let bridge = bridge_on(&bus).await;
+        fake.push_result(serde_json::json!({ "ok": true }));
+
+        let js = format!(
+            "var payload = {{ req: \"{}\" }};",
+            crate::scripts::REQ_ID_TOKEN
+        );
+        let got = bridge
+            .run_script("inline.js", true, &js)
+            .await
+            .expect("run_script parses result");
+        assert_eq!(got, serde_json::json!({ "ok": true }));
+    }
+
+    /// loadScript 返回 -1（插件名已加载）必须报根因，不构造非法对象路径。
+    #[tokio::test]
+    async fn negative_load_id_reports_plugin_conflict() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        fake.set(|s| s.load_id = -1);
+        let bridge = bridge_on(&bus).await;
+
+        let err = bridge
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect_err("negative id must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("pluginName conflict"), "got: {msg}");
+        assert!(msg.contains("returned -1"), "got: {msg}");
+    }
+
+    /// 回传不是合法 JSON → InvalidScriptOutput（不静默当空结果）。
+    #[tokio::test]
+    async fn malformed_response_reports_invalid_output() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        fake.set(|s| s.raw_reply = Some("not-json".to_string()));
+        let bridge = bridge_on(&bus).await;
+
+        let err = bridge
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect_err("malformed payload must fail");
+        assert!(
+            err.to_string().contains("list_windows.js"),
+            "error must name the script: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_script_failure_is_wrapped_with_script_name() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        fake.set(|s| s.fail_load = Some("boom".to_string()));
+        let bridge = bridge_on(&bus).await;
+
+        let err = bridge
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect_err("load failure must surface");
+        let msg = err.to_string();
+        assert!(msg.contains("loadScript(list_windows.js)"), "got: {msg}");
+        assert!(msg.contains("boom"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn script_run_failure_stops_and_reports() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        fake.set(|s| s.fail_run = Some("run blew up".to_string()));
+        let bridge = bridge_on(&bus).await;
+
+        let err = bridge
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect_err("run failure must surface");
+        let msg = err.to_string();
+        assert!(msg.contains("run(list_windows.js)"), "got: {msg}");
+        assert!(msg.contains("run blew up"), "got: {msg}");
+        // run 失败仍必须清理脚本实例（stop 被调用）。
+        assert_eq!(fake.state.lock().unwrap().stop_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn probe_scripting_reports_ok_when_interface_advertised() {
+        let bus = TestBus::start().await;
+        let _fake = spawn_fake_scripting(&bus.connect().await).await;
+        let probe_conn = bus.connect().await;
+        assert!(probe_scripting(&probe_conn).await.is_ok());
+    }
+
+    /// 服务可达但 `/Scripting` 未注册 → 确证缺失（能力缺失，非时序）。
+    #[tokio::test]
+    async fn probe_scripting_reports_missing_object_as_unavailable() {
+        let bus = TestBus::start().await;
+        let kwin_conn = bus.connect().await;
+        spawn_kwin_without_scripting(&kwin_conn).await;
+        let probe_conn = bus.connect().await;
+
+        let err = probe_scripting(&probe_conn)
+            .await
+            .expect_err("missing /Scripting must fail");
+        assert!(
+            matches!(err, KWinError::ScriptingUnavailable(_)),
+            "expected permanent failure, got {err:?}"
+        );
+        assert!(err.to_string().contains("not registered"), "got: {err}");
+    }
+
+    /// 无 org.kde.KWin 服务 → 瞬时不可达，消息必须保留重试提示。
+    #[tokio::test]
+    async fn probe_scripting_reports_unreachable_with_retry_hint() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+
+        let err = probe_scripting(&conn)
+            .await
+            .expect_err("unreachable service must fail");
+        assert!(
+            matches!(err, KWinError::Scripting(_)),
+            "expected transient failure, got {err:?}"
+        );
+        assert!(err.to_string().contains("retry later"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn unload_and_is_loaded_roundtrip() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let conn = bus.connect().await;
+
+        fake.set(|s| s.unload_result = true);
+        assert!(unload_event_monitor(&conn, "agent_shell_event_monitor")
+            .await
+            .expect("unload succeeds"));
+        fake.set(|s| {
+            s.unload_result = false;
+            s.loaded = true;
+        });
+        assert!(!unload_event_monitor(&conn, "agent_shell_event_monitor")
+            .await
+            .expect("unload returns false"));
+        assert!(event_monitor_loaded(&conn, "agent_shell_event_monitor")
+            .await
+            .expect("isScriptLoaded succeeds"));
+        fake.set(|s| s.loaded = false);
+        assert!(!event_monitor_loaded(&conn, "agent_shell_event_monitor")
+            .await
+            .expect("isScriptLoaded succeeds"));
+    }
+
+    /// 长驻脚本装配：固定插件名 + 暂存文件必须存活到调用方 stop。
+    #[tokio::test]
+    async fn load_script_via_returns_path_and_live_staged_file() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let conn = bus.connect().await;
+
+        let (path, staged) =
+            load_script_via(&conn, "var x = 1;", true, "agent_shell_event_monitor")
+                .await
+                .expect("load script");
+        assert_eq!(path, "/Scripting/Script0");
+        assert_eq!(staged.plugin_name, "agent_shell_event_monitor");
+        assert!(std::path::Path::new(staged.path().as_ref()).exists());
+        assert_eq!(
+            fake.state.lock().unwrap().plugin_name.as_deref(),
+            Some("agent_shell_event_monitor")
+        );
+    }
+
+    #[tokio::test]
+    async fn script_instance_rejects_invalid_object_path() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let err = ScriptInstance::new(&conn, "not/a/path")
+            .await
+            .err()
+            .expect("invalid path must fail");
+        assert!(err.to_string().contains("bad path"), "got: {err}");
+    }
+
+    /// 路由表语义：注册→投递成功；未知 id 丢弃；放弃后不再投递。
+    #[tokio::test]
+    async fn response_router_dispatches_once_and_forgets_abandoned() {
+        let mut router = ResponseRouter::default();
+        let rx = router.register("r1".to_string());
+        assert!(router.dispatch("r1", "payload".to_string()));
+        assert_eq!(rx.await.expect("delivered"), "payload");
+        // 已消费的等待者不可重复投递。
+        assert!(!router.dispatch("r1", "again".to_string()));
+        // 未知 id 直接丢弃。
+        assert!(!router.dispatch("nope", "x".to_string()));
+
+        let _rx = router.register("r2".to_string());
+        router.abandon("r2");
+        assert!(!router.dispatch("r2", "late".to_string()));
+        assert!(router.waiters.is_empty());
+    }
+
+    /// 非 JSON payload 只记诊断：既不投递事件，也不污染注册标记。
+    #[tokio::test]
+    async fn non_json_payload_is_dropped_without_side_effects() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let late_registration = Arc::new(std::sync::Mutex::new(None::<RegistrationOutcome>));
+        let service = ResponseService {
+            router: Arc::new(Mutex::new(ResponseRouter::default())),
+            events: event_tx,
+            registration: Arc::new(Mutex::new(None)),
+            dedup: EventDeduper::new_shared(),
+            late_registration: Arc::clone(&late_registration),
+        };
+
+        service.send_result("not-json".to_string()).await;
+        assert!(event_rx.try_recv().is_err());
+        assert!(late_registration.lock().unwrap().is_none());
+    }
+
+    /// `__signal_error__` 是非致命诊断：轮询兜底仍在，标记不得进事件队列。
+    #[tokio::test]
+    async fn signal_error_marker_does_not_enter_event_queue() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let late_registration = Arc::new(std::sync::Mutex::new(None::<RegistrationOutcome>));
+        let service = ResponseService {
+            router: Arc::new(Mutex::new(ResponseRouter::default())),
+            events: event_tx,
+            registration: Arc::new(Mutex::new(None)),
+            dedup: EventDeduper::new_shared(),
+            late_registration: Arc::clone(&late_registration),
+        };
+
+        service
+            .send_result(r#"{"event": "__signal_error__", "error": "connect failed"}"#.to_string())
+            .await;
+        assert!(event_rx.try_recv().is_err());
+        assert!(late_registration.lock().unwrap().is_none());
+    }
+
+    /// 事件队列是一次性取走的：raw 与近似映射流互斥，第二次取返回 None。
+    #[tokio::test]
+    async fn event_streams_are_taken_at_most_once() {
+        let bus = TestBus::start().await;
+        let bridge = bridge_on(&bus).await;
+        assert!(bridge.take_raw_event_rx().await.is_some());
+        assert!(bridge.take_raw_event_rx().await.is_none());
+
+        let bridge = bridge_on(&bus).await;
+        assert!(bridge.take_event_stream().await.is_some());
+        assert!(bridge.take_event_stream().await.is_none());
+    }
+
+    /// 新一轮注册尝试清除上一轮的「无等待者」残留证据。
+    #[tokio::test]
+    async fn prepare_registration_clears_late_marker() {
+        let bus = TestBus::start().await;
+        let bridge = bridge_on(&bus).await;
+        bridge.record_late_registration(RegistrationOutcome::Ready);
+        assert_eq!(bridge.late_registration(), Some(RegistrationOutcome::Ready));
+        let _rx = bridge.prepare_registration().await;
+        assert_eq!(bridge.late_registration(), None);
+    }
+
+    #[tokio::test]
+    async fn load_script_via_wraps_load_failure() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        fake.set(|s| s.fail_load = Some("disk full".into()));
+        let conn = bus.connect().await;
+
+        let err = load_script_via(&conn, "var x = 1;", true, "plugin")
+            .await
+            .expect_err("load failure must surface");
+        let msg = err.to_string();
+        assert!(msg.contains("loadScript:"), "got: {msg}");
+        assert!(msg.contains("disk full"), "got: {msg}");
+    }
+
+    /// 无 org.kde.KWin 时卸载/装载查询报带方法名的 Scripting 错误。
+    #[tokio::test]
+    async fn monitor_lifecycle_queries_report_unreachable_calls() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let err = event_monitor_loaded(&conn, "plugin")
+            .await
+            .expect_err("unreachable isScriptLoaded must fail");
+        assert!(
+            err.to_string().contains("isScriptLoaded D-Bus call"),
+            "got: {err}"
+        );
+        let err = unload_event_monitor(&conn, "plugin")
+            .await
+            .expect_err("unreachable unloadScript must fail");
+        assert!(
+            err.to_string().contains("unloadScript D-Bus call"),
+            "got: {err}"
+        );
+    }
+
+    /// 服务在、`/Scripting` 对象在，但接口不是 org.kde.kwin.Scripting：
+    /// introspection 未广告该接口 → 确证缺失（不误判为可用）。
+    struct WrongScriptingInterface;
+
+    #[zbus::interface(name = "com.example.NotScripting")]
+    impl WrongScriptingInterface {
+        fn ping(&self) {}
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_object_without_scripting_interface() {
+        let bus = TestBus::start().await;
+        let service_conn = bus.connect().await;
+        service_conn
+            .object_server()
+            .at("/Scripting", WrongScriptingInterface)
+            .await
+            .expect("register wrong interface");
+        service_conn
+            .request_name("org.kde.KWin")
+            .await
+            .expect("claim org.kde.KWin");
+        let probe_conn = bus.connect().await;
+
+        let err = probe_scripting(&probe_conn)
+            .await
+            .expect_err("missing interface must fail");
+        assert!(
+            matches!(err, KWinError::ScriptingUnavailable(_)),
+            "got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("interface not advertised"),
+            "got: {err}"
+        );
+    }
+
+    /// 无 event/id 的载荷不参与去重（理论不可达，但契约是直接放行）。
+    #[test]
+    fn deduper_passes_payloads_without_event_or_id() {
+        let mut dedup = EventDeduper::new();
+        assert!(!dedup.is_duplicate(&serde_json::json!({ "event": "windowClosed" })));
+        assert!(!dedup.is_duplicate(&serde_json::json!({ "id": "w1" })));
+        assert!(!dedup.is_duplicate(&serde_json::json!({ "other": true })));
+        assert!(dedup.seen.is_empty(), "no bucket for unrecognized payloads");
     }
 }
