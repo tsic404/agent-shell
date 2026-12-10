@@ -119,6 +119,48 @@ jobs:
         if: matrix.profile == 'no-pipewire'
         run: cargo build --release --workspace --no-default-features
 
+  # AC-123 单测行覆盖率门禁：复用 scripts/coverage.sh（与本地同一入口）。
+  # 先跑裁决器自检（80/100 通过、7999/10000 失败、未加载文件不可判定），
+  # 再对当前提交取覆盖率；单测失败或 5*N < 4*D 时 job 失败。
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust (pinned via rust-toolchain.toml)
+        # 覆盖率插桩依赖 llvm-tools-preview；版本仍唯一来自 rust-toolchain.toml。
+        run: |
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel" || { echo "rust-toolchain.toml has no channel"; exit 1; }
+          rustup toolchain install "$channel" --profile minimal --no-self-update \
+            --component rustfmt,clippy,llvm-tools-preview
+          active=$(rustup show active-toolchain)
+          printf 'active toolchain: %s（由本仓声明文件覆盖：rust-toolchain.toml）\n' "$active"
+          rustup show active-toolchain | grep -qF "$channel-" || \
+            { echo "ERROR: active toolchain does not match pinned channel $channel"; exit 1; }
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --locked --version 0.9.4
+
+      - name: Coverage gate (unit tests, AC-123)
+        # 自检先证明裁决两条路径可复算；正式入口未达标仍使 job 失败。
+        run: |
+          sh scripts/coverage_report_selftest.sh
+          sh scripts/coverage.sh
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: target/coverage/
+
   # arm64 交叉编译门禁：company-04（UOS arm64）系统 libspa-0.2-dev 头（0.3.15.x）
   # 与 libspa-sys 0.10.1 不兼容，arm64 发行构建须显式 --no-default-features
   # （capture 走 Screenshot/X11 降级链，§20.2）。x86_64 的 no-pipewire profile 只
