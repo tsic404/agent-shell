@@ -697,11 +697,76 @@ mod tests {
         assert!(!scratchpad_hidden(&tree, "abc"), "non-numeric id");
     }
 
-    /// 假 sway IPC 服务端：GET_TREE 回固定树，RUN_COMMAND 记录命令并回成功。
-    /// 返回 (socket 路径, 已收命令)。
-    async fn spawn_fake_sway(
-        tree: &'static str,
-    ) -> (std::path::PathBuf, Arc<parking_lot::Mutex<Vec<String>>>) {
+    /// 假 sway IPC 服务端：按 i3 IPC 报文类型回固定载荷，并记录每条请求。
+    /// 事件订阅连接在回执后立即推送预置事件帧再关闭（客户端按序读完即 EOF）。
+    pub(crate) struct FakeSwayReplies {
+        pub(crate) version: &'static str,
+        pub(crate) tree: &'static str,
+        pub(crate) workspaces: &'static str,
+        pub(crate) outputs: &'static str,
+        pub(crate) run: &'static str,
+        pub(crate) subscribe_ack: &'static str,
+        pub(crate) subscribe_events: Vec<(u32, &'static str)>,
+    }
+
+    impl Default for FakeSwayReplies {
+        fn default() -> Self {
+            Self {
+                version: r#"{"major":1,"minor":9,"full_version":"1.9"}"#,
+                tree: TREE,
+                workspaces: "[]",
+                outputs: "[]",
+                run: r#"[{"success":true}]"#,
+                subscribe_ack: r#"{"success":true}"#,
+                subscribe_events: Vec::new(),
+            }
+        }
+    }
+
+    pub(crate) struct FakeSway {
+        pub(crate) path: std::path::PathBuf,
+        pub(crate) requests: Arc<parking_lot::Mutex<Vec<(u32, String)>>>,
+    }
+
+    impl FakeSway {
+        pub(crate) fn ipc(&self) -> SwayIpc {
+            SwayIpc::with_socket_path(self.path.clone())
+        }
+
+        /// 已收到的 RUN_COMMAND 命令文本（按到达顺序）。
+        pub(crate) fn run_commands(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .iter()
+                .filter(|(ty, body)| *ty == 0 && !body.is_empty())
+                .map(|(_, body)| body.clone())
+                .collect()
+        }
+    }
+
+    impl Drop for FakeSway {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// 编码一条 i3 IPC 帧（测试侧原始回包，类型不受 IpcCommand 枚举限制）。
+    pub(crate) async fn write_frame(
+        stream: &mut tokio::net::UnixStream,
+        reply_type: u32,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let mut buf = Vec::with_capacity(14 + body.len());
+        buf.extend_from_slice(b"i3-ipc");
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&reply_type.to_le_bytes());
+        buf.extend_from_slice(body.as_bytes());
+        let _ = stream.write_all(&buf).await;
+        let _ = stream.flush().await;
+    }
+
+    pub(crate) async fn spawn_fake_sway(replies: FakeSwayReplies) -> FakeSway {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -710,66 +775,450 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         let listener = tokio::net::UnixListener::bind(&path).expect("bind fake sway socket");
-        let commands: Arc<parking_lot::Mutex<Vec<String>>> =
+        let requests: Arc<parking_lot::Mutex<Vec<(u32, String)>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&commands);
+        let recorded = Arc::clone(&requests);
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 let Ok((reply_type, body)) = crate::ipc::read_message(&mut stream).await else {
-                    break;
+                    continue;
                 };
-                // sway-ipc(7)：GET_TREE=4 求树，RUN_COMMAND=0 带命令文本。
-                if reply_type == 4 {
-                    let _ = crate::ipc::write_message(&mut stream, IpcCommand::GetTree, tree).await;
-                } else {
-                    recorded.lock().push(body);
-                    let _ = crate::ipc::write_message(
-                        &mut stream,
-                        IpcCommand::RunCommand,
-                        r#"[{"success": true}]"#,
-                    )
-                    .await;
+                let empty_body = body.is_empty();
+                recorded.lock().push((reply_type, body));
+                match reply_type {
+                    // SUBSCRIBE=100：回执 + 预置事件帧后断开。
+                    100 => {
+                        write_frame(&mut stream, 0, replies.subscribe_ack).await;
+                        for (ty, event) in &replies.subscribe_events {
+                            write_frame(&mut stream, *ty, event).await;
+                        }
+                    }
+                    // GET_VERSION=0 与 RUN_COMMAND=0 共用类型，以空载荷区分。
+                    0 if empty_body => {
+                        write_frame(&mut stream, 0, replies.version).await;
+                    }
+                    0 => write_frame(&mut stream, 0, replies.run).await,
+                    1 => write_frame(&mut stream, 1, replies.workspaces).await,
+                    3 => write_frame(&mut stream, 3, replies.outputs).await,
+                    4 => write_frame(&mut stream, 4, replies.tree).await,
+                    _ => {}
                 }
             }
         });
-        (path, commands)
+        FakeSway { path, requests }
+    }
+
+    /// 用 socketpair 起的裸 Wayland 服务端：无任何 global，只驱动 wl_display
+    /// 的 sync 回调，使 `WaylandDisplayServer` / `WlrWaylandCompositor` 能完成
+    /// registry 与协议绑定的 roundtrip。
+    pub(crate) struct WaylandTestServer {
+        done: Arc<std::sync::atomic::AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WaylandTestServer {
+        pub(crate) fn start() -> (Self, wayland_client::Connection) {
+            use std::os::unix::net::UnixStream;
+            use std::sync::atomic::Ordering;
+            use std::time::Duration;
+
+            let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_t = Arc::clone(&done);
+            let join = std::thread::spawn(move || {
+                let mut backend =
+                    wayland_backend::rs::server::Backend::<()>::new().expect("wayland backend");
+                let mut handle = backend.handle();
+                handle
+                    .insert_client(server_stream, Arc::new(()))
+                    .expect("insert client");
+                for _ in 0..100_000 {
+                    if done_t.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = backend.dispatch_all_clients(&mut ());
+                    let _ = backend.flush(None);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            });
+            let conn =
+                wayland_client::Connection::from_socket(client_stream).expect("client connection");
+            (
+                Self {
+                    done,
+                    join: Some(join),
+                },
+                conn,
+            )
+        }
+    }
+
+    impl Drop for WaylandTestServer {
+        fn drop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    /// 构造一个 IPC 已注入的 SwayCompositor：Wayland 基类连接裸 socketpair
+    /// 服务端（0 globals，全部 wlr 协议绑定失败但装配成功）。
+    pub(crate) fn compositor_with(ipc: SwayIpc) -> (SwayCompositor, WaylandTestServer) {
+        use agent_shell_compositor_wlr_wayland::WlrWaylandCompositor;
+        use agent_shell_displayserver_wayland::WaylandDisplayServer;
+
+        let (server, conn) = WaylandTestServer::start();
+        let ds = WaylandDisplayServer::connect_with(conn).expect("wayland core connect");
+        let base = WlrWaylandCompositor::connect_with(ds).expect("wlr base connect");
+        (
+            SwayCompositor {
+                base,
+                ipc,
+                version: "1.9".to_string(),
+                ipc_rtt_ms: 0.42,
+                window_count: 3,
+                workspace_count: 2,
+                event_stream: tokio::sync::Mutex::new(None),
+            },
+            server,
+        )
+    }
+
+    const WORKSPACES_JSON: &str = r#"[
+        {"name":"1","num":1,"focused":true,"output":"HEADLESS-1"},
+        {"name":"2","num":2,"focused":false,"output":"HEADLESS-2"}
+    ]"#;
+
+    const OUTPUTS_JSON: &str = r#"[
+        {"name":"HEADLESS-1","primary":true,"scale":1.5,
+         "rect":{"x":0,"y":0,"width":1920,"height":1080},
+         "current_mode":{"width":1920,"height":1080},
+         "current_workspace":"1"},
+        {"name":null},
+        {"name":"HDMI-A-1","primary":false,"scale":1.0,
+         "rect":{"x":1920,"y":0,"width":2560,"height":1440},
+         "current_mode":{"width":2560,"height":1440}}
+    ]"#;
+
+    const ACTIVE_TREE: &str = r#"{
+        "id": 1, "type": "root", "name": "root",
+        "nodes": [{"id": 2, "type": "output", "name": "HEADLESS-1", "nodes": [
+            {"id": 10, "app_id": "foot", "pid": 100, "name": "term",
+             "focused": true, "visible": true,
+             "rect": {"x": 0, "y": 0, "width": 800, "height": 600}}
+        ]}],
+        "floating_nodes": []
+    }"#;
+
+    #[tokio::test]
+    async fn query_workspaces_maps_name_number_focus_and_output() {
+        let fake = spawn_fake_sway(FakeSwayReplies {
+            workspaces: WORKSPACES_JSON,
+            ..Default::default()
+        })
+        .await;
+        let (comp, _server) = compositor_with(fake.ipc());
+
+        let spaces = comp.query_workspaces().await.expect("workspaces");
+        assert_eq!(spaces.len(), 2);
+        assert_eq!(spaces[0].id.native_id, "1");
+        assert_eq!(spaces[0].number, 1);
+        assert!(spaces[0].is_active);
+        assert_eq!(spaces[0].monitor_ids[0].native_id, "HEADLESS-1");
+        assert_eq!(spaces[1].name, "2");
+        assert!(!spaces[1].is_active);
+        assert_eq!(spaces[1].monitor_ids[0].native_id, "HEADLESS-2");
     }
 
     #[tokio::test]
-    async fn unminimize_sends_scratchpad_show_only_for_hidden_container() {
-        let (path, commands) = spawn_fake_sway(TREE_WITH_SCRATCHPAD).await;
-        let ipc = SwayIpc::with_socket_path(path.clone());
-        unminimize_via_ipc(&ipc, "30")
-            .await
-            .expect("hidden scratchpad window restores");
-        assert_eq!(
-            commands.lock().as_slice(),
-            ["[con_id=\"30\"] scratchpad show".to_string()]
-        );
-        let _ = std::fs::remove_file(&path);
+    async fn query_monitors_parses_geometry_mode_and_skips_nameless_outputs() {
+        let fake = spawn_fake_sway(FakeSwayReplies {
+            outputs: OUTPUTS_JSON,
+            ..Default::default()
+        })
+        .await;
+        let (comp, _server) = compositor_with(fake.ipc());
+
+        let monitors = comp.query_monitors().await.expect("outputs");
+        assert_eq!(monitors.len(), 2, "output without name is skipped");
+        assert_eq!(monitors[0].geometry.width, 1920);
+        assert_eq!(monitors[0].physical_geometry.width, 1920);
+        assert_eq!(monitors[0].scale, 1.5);
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].workspace_id.as_ref().unwrap().native_id, "1");
+        assert_eq!(monitors[1].id.native_id, "HDMI-A-1");
+        assert!(!monitors[1].is_primary);
+        assert!(monitors[1].workspace_id.is_none());
     }
 
     #[tokio::test]
-    async fn unminimize_is_noop_for_already_visible_window() {
-        // 回归：`scratchpad show` 是 toggle——对已还原（可见）的窗口重发会把
-        // 它再次藏进 scratchpad，故已可见时必须完全不发命令。
-        let (path, commands) = spawn_fake_sway(TREE_WITH_SCRATCHPAD).await;
-        let ipc = SwayIpc::with_socket_path(path.clone());
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            unminimize_via_ipc(&ipc, "20"),
+    async fn query_windows_flattens_ipc_tree() {
+        let fake = spawn_fake_sway(FakeSwayReplies::default()).await;
+        let (comp, _server) = compositor_with(fake.ipc());
+
+        let windows = comp.query_windows().await.expect("tree");
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0].app_id, "foot");
+        assert_eq!(windows[1].app_id, "XEye");
+        assert_eq!(windows[2].app_id, "calc");
+    }
+
+    #[tokio::test]
+    async fn window_operations_dispatch_con_id_selectors() {
+        let fake = spawn_fake_sway(FakeSwayReplies::default()).await;
+        let (comp, _server) = compositor_with(fake.ipc());
+        let id = WindowId {
+            native_id: "10".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+
+        comp.focus_window(&id).await.expect("focus");
+        comp.move_window(&id, 5, 6).await.expect("move");
+        comp.resize_window(&id, 400, 300).await.expect("resize");
+        comp.minimize_window(&id).await.expect("minimize");
+        comp.maximize_window(&id).await.expect("maximize");
+        comp.close_window(&id).await.expect("close");
+        comp.set_window_geometry(
+            &id,
+            Rect {
+                x: 7,
+                y: 8,
+                width: 640,
+                height: 480,
+            },
         )
         .await
-        .expect("no hang")
-        .expect("already visible restore returns Ok");
-        // 命令是同步 roundtrip，若发过必然已记录在案。
-        assert!(
-            commands.lock().is_empty(),
-            "must not re-toggle an already visible scratchpad window"
+        .expect("set geometry");
+
+        assert_eq!(
+            fake.run_commands(),
+            vec![
+                "[con_id=\"10\"] focus".to_string(),
+                "[con_id=\"10\"] move position 5 6".to_string(),
+                "[con_id=\"10\"] resize set 400 300".to_string(),
+                "[con_id=\"10\"] move to scratchpad".to_string(),
+                "[con_id=\"10\"] fullscreen enable".to_string(),
+                "[con_id=\"10\"] kill".to_string(),
+                "[con_id=\"10\"] floating enable, resize set 640 480, move position 7 8"
+                    .to_string(),
+            ]
         );
-        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn workspace_commands_escape_quotes_and_backslashes() {
+        let fake = spawn_fake_sway(FakeSwayReplies::default()).await;
+        let (comp, _server) = compositor_with(fake.ipc());
+        let ws = WorkspaceId {
+            native_id: "a\"b\\c".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+        let wid = WindowId {
+            native_id: "10".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+
+        comp.activate_workspace(&ws).await.expect("activate");
+        comp.move_window_to_workspace(&wid, &ws)
+            .await
+            .expect("move to workspace");
+
+        assert_eq!(
+            fake.run_commands(),
+            vec![
+                "workspace \"a\\\"b\\\\c\"".to_string(),
+                "[con_id=\"10\"] move container to workspace \"a\\\"b\\\\c\"".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_window_info_returns_cached_tree_entry_or_not_found() {
+        let fake = spawn_fake_sway(FakeSwayReplies::default()).await;
+        let (comp, _server) = compositor_with(fake.ipc());
+
+        let found = comp
+            .get_window_info(&WindowId {
+                native_id: "11".into(),
+                de_type: DesktopEnvironment::Sway,
+            })
+            .await
+            .expect("window 11");
+        assert_eq!(found.app_id, "XEye");
+        assert_eq!(found.frame_geometry.width, 960);
+
+        let err = comp
+            .get_window_info(&WindowId {
+                native_id: "999".into(),
+                de_type: DesktopEnvironment::Sway,
+            })
+            .await
+            .expect_err("absent window");
+        assert!(matches!(err, AgentShellError::WindowNotFound(id) if id == "999"));
+    }
+
+    #[tokio::test]
+    async fn active_window_requires_focused_state_and_lists_via_ipc() {
+        let fake = spawn_fake_sway(FakeSwayReplies {
+            tree: ACTIVE_TREE,
+            ..Default::default()
+        })
+        .await;
+        let (comp, _server) = compositor_with(fake.ipc());
+
+        let active = comp
+            .get_active_window()
+            .await
+            .expect("active window query")
+            .expect("focused window");
+        assert_eq!(active.id.native_id, "10");
+        assert_eq!(active.title, "term");
+
+        let listed = comp.list_windows().await.expect("list windows");
+        assert_eq!(listed.len(), 1);
+        let spaces = comp.list_workspaces().await.expect("list workspaces");
+        assert!(spaces.is_empty());
+        let monitors = comp.list_monitors().await.expect("list monitors");
+        assert!(monitors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unminimize_through_compositor_only_targets_hidden_scratchpad_window() {
+        let fake = spawn_fake_sway(FakeSwayReplies {
+            tree: TREE_WITH_SCRATCHPAD,
+            ..Default::default()
+        })
+        .await;
+        let (comp, _server) = compositor_with(fake.ipc());
+        let hidden = WindowId {
+            native_id: "30".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+        let visible = WindowId {
+            native_id: "20".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+
+        comp.unminimize_window(&hidden).await.expect("restore");
+        comp.unminimize_window(&visible).await.expect("noop");
+        assert_eq!(
+            fake.run_commands(),
+            vec!["[con_id=\"30\"] scratchpad show".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_fills_cache_and_maps_live_frames() {
+        let fake = spawn_fake_sway(FakeSwayReplies {
+            subscribe_events: vec![
+                (
+                    crate::ipc::EVENT_WINDOW,
+                    r#"{"change":"new","container":{"id":10,"app_id":"foot","name":"term","rect":{"x":0,"y":0,"width":800,"height":600}}}"#,
+                ),
+                (
+                    crate::ipc::EVENT_WORKSPACE,
+                    r#"{"change":"empty"}"#,
+                ),
+            ],
+            ..Default::default()
+        })
+        .await;
+        let (comp, _server) = compositor_with(fake.ipc());
+
+        let stream = comp.subscribe().await.expect("subscribe");
+        let cached = comp.list_windows().await.expect("cached windows");
+        assert_eq!(cached.len(), 3, "initial GET_TREE snapshot fills the cache");
+
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("open event in time")
+            .expect("open event");
+        assert!(matches!(
+            opened,
+            agent_shell_core::event::DesktopEvent::WindowOpened { .. }
+        ));
+        let emptied = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("workspace event in time")
+            .expect("workspace event");
+        assert!(matches!(
+            emptied,
+            agent_shell_core::event::DesktopEvent::WorkspaceListChanged { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejected_ack_maps_to_backend_unavailable() {
+        let fake = spawn_fake_sway(FakeSwayReplies {
+            subscribe_ack: r#"{"success":false}"#,
+            ..Default::default()
+        })
+        .await;
+        let (comp, _server) = compositor_with(fake.ipc());
+        let err = match comp.subscribe().await {
+            Ok(_) => panic!("rejected subscribe must not succeed"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("rejected")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_lines_report_protocol_bound_ipc_rtt_and_state_snapshot() {
+        let fake = FakeSway {
+            path: std::env::temp_dir().join("unused-sway-doctor.sock"),
+            requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        };
+        let (comp, _server) = compositor_with(fake.ipc());
+        let lines = comp.doctor_lines();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0].starts_with("⚠ Wayland 协议") && lines[0].contains("0/7 globals bound"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("✓ Sway IPC") && lines[1].contains("1.9"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[1].contains("0.42ms"), "{}", lines[1]);
+        assert!(lines[2].contains("3 窗口 / 2 工作区"), "{}", lines[2]);
+        assert_eq!(comp.version(), "1.9");
+        assert_eq!(comp.base().bound_count(), 0);
+        assert!(comp.is_available());
+        assert_eq!(comp.name(), "sway-compositor");
+        assert_eq!(comp.component_type(), ComponentType::Compositor);
+        assert_eq!(comp.display_server().global_count(), 0);
+        let caps = comp.capabilities();
+        assert!(caps.window_management);
+        assert!(caps.workspace_management);
+        assert!(!caps.native_input, "no wlr bindings in the bare server");
+        assert!(!caps.native_capture);
+        assert!(!caps.effects_control);
+        let debug = format!("{comp:?}");
+        assert!(
+            debug.contains("SwayCompositor") && debug.contains("1.9"),
+            "{debug}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_reports_degraded_without_wlr_protocols() {
+        let fake = spawn_fake_sway(FakeSwayReplies::default()).await;
+        let (comp, _server) = compositor_with(fake.ipc());
+        match comp.health().await {
+            ComponentHealth::Degraded(reason) => {
+                assert!(reason.contains("no wlr protocols"), "{reason}");
+                assert!(reason.contains("Sway IPC"), "{reason}");
+            }
+            other => panic!("unexpected health: {other:?}"),
+        }
     }
 }

@@ -765,6 +765,478 @@ fn a11y_query_params(role: Option<&str>, name: Option<&str>, all: bool) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{FakeDaemon, Reply};
+    use agent_shell_rpc::RpcErrorCode;
+
+    // 生产侧 CallError 只需要 Display；测试用 `expect` 展开失败时补一个 Debug。
+    impl std::fmt::Debug for CallError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{self}")
+        }
+    }
+
+    async fn socket_client(daemon: &FakeDaemon) -> DaemonClient {
+        DaemonClient::connect_with_retries(0, Some(daemon.path()))
+            .await
+            .expect("connect fake unix-socket daemon")
+    }
+
+    fn request_for(daemon: &FakeDaemon, method_name: &str) -> Value {
+        daemon
+            .requests()
+            .into_iter()
+            .find(|request| request["method"] == method_name)
+            .unwrap_or_else(|| panic!("no request for {method_name}"))
+    }
+
+    /// 单次往返必须写出完整 JSON-RPC 行（jsonrpc/id/method/params）并解析 result。
+    #[tokio::test]
+    async fn call_rpc_roundtrips_over_unix_socket_with_request_framing() {
+        let daemon = FakeDaemon::start(|_method, _request| Reply::result(json!({"windows": []})));
+        let mut client = socket_client(&daemon).await;
+
+        let value = client
+            .call_rpc(method::WINDOWS_LIST, json!({"filter": "kate"}))
+            .await
+            .expect("successful roundtrip");
+        assert_eq!(value, json!({"windows": []}));
+
+        let request = daemon.last_request();
+        assert_eq!(request["jsonrpc"], "2.0");
+        assert_eq!(request["id"], 1);
+        assert_eq!(request["method"], "windows.list");
+        assert_eq!(request["params"], json!({"filter": "kate"}));
+    }
+
+    /// 无参调用不得写出 `params` 键（Null 参数在客户端即归一为无参请求）。
+    #[tokio::test]
+    async fn call0_omits_params_field_over_socket() {
+        let daemon = FakeDaemon::start(|_method, _request| Reply::result(json!("pong")));
+        let mut client = socket_client(&daemon).await;
+
+        assert_eq!(
+            client.call0(method::DAEMON_PING).await.expect("ping"),
+            json!("pong")
+        );
+        let request = daemon.last_request();
+        assert_eq!(request["method"], "daemon.ping");
+        assert!(
+            request.get("params").is_none(),
+            "params-free request must omit the key: {request}"
+        );
+    }
+
+    /// 事件通知（无 id）不归属本请求，必须跳过直到匹配 id 的响应。
+    #[tokio::test]
+    async fn call_rpc_skips_notifications_until_matching_id() {
+        let daemon = FakeDaemon::start(|_method, request| {
+            let id = request["id"].clone();
+            Reply::lines(vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "events.notify",
+                    "params": {"category": "window", "event": "WindowOpened"}
+                })
+                .to_string(),
+                json!({"jsonrpc": "2.0", "id": id, "result": {"value": 7}}).to_string(),
+            ])
+        });
+        let mut client = socket_client(&daemon).await;
+
+        let value = client
+            .call_rpc(method::EVENTS_REPLAY, json!({}))
+            .await
+            .expect("response after notification");
+        assert_eq!(value, json!({"value": 7}));
+    }
+
+    /// daemon 的错误响应必须映射为结构化 `CallError::Rpc`，保留 code 与原文。
+    #[tokio::test]
+    async fn call_rpc_maps_error_response_to_structured_error() {
+        let daemon = FakeDaemon::start(|_method, _request| {
+            Reply::error(RpcErrorCode::NotFound as i32, "window gone")
+        });
+        let mut client = socket_client(&daemon).await;
+
+        let err = client
+            .call_rpc(method::WINDOW_INFO, json!({"target": "0x1"}))
+            .await
+            .expect_err("error response must fail the call");
+        match &err {
+            CallError::Rpc { code, message } => {
+                assert_eq!(*code, RpcErrorCode::NotFound as i32);
+                assert_eq!(message, "window gone");
+            }
+            other => panic!("expected structured rpc error, got {other}"),
+        }
+        assert_eq!(err.to_string(), "rpc error 1003: window gone");
+    }
+
+    /// 响应 id 与本请求不符是协议错误（不可重试）。
+    #[tokio::test]
+    async fn call_rpc_rejects_response_id_mismatch() {
+        let daemon = FakeDaemon::start(|_method, _request| {
+            Reply::lines(vec![
+                json!({"jsonrpc": "2.0", "id": 99, "result": {}}).to_string()
+            ])
+        });
+        let mut client = socket_client(&daemon).await;
+
+        let err = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect_err("mismatched id must fail");
+        assert!(
+            err.to_string()
+                .contains("response id mismatch: got 99 want 1"),
+            "{err}"
+        );
+        assert!(!is_transport_error(&err.to_string()));
+    }
+
+    /// 非 JSON 行与「既无 result 又无 error」的响应都必须给出协议级错误。
+    #[tokio::test]
+    async fn call_rpc_reports_malformed_and_unparsable_lines() {
+        let garbled = FakeDaemon::start(|_method, _request| Reply::lines(vec!["not json".into()]));
+        let mut client = socket_client(&garbled).await;
+        let err = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect_err("garbled line must fail");
+        assert!(err.to_string().contains("bad message"), "{err}");
+
+        let empty = FakeDaemon::start(|_method, request| {
+            let id = request["id"].clone();
+            Reply::lines(vec![json!({"jsonrpc": "2.0", "id": id}).to_string()])
+        });
+        let mut client = socket_client(&empty).await;
+        let err = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect_err("result-less response must fail");
+        assert!(
+            err.to_string()
+                .contains("malformed response: neither result nor error"),
+            "{err}"
+        );
+    }
+
+    /// 对端在行未闭合时退出：归入传输层错误，`--retry` 可重建连接。
+    #[tokio::test]
+    async fn call_rpc_reports_truncated_line_at_eof() {
+        let daemon = FakeDaemon::start(|_method, _request| {
+            Reply::raw("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":")
+        });
+        let mut client = socket_client(&daemon).await;
+
+        let err = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect_err("truncated response must fail");
+        let message = err.to_string();
+        assert!(message.contains("truncated response"), "{message}");
+        assert!(is_transport_error(&message));
+    }
+
+    /// 端点形态的提前退出错误须指认该端点（daemon 由用户启动，CLI 无 stderr）。
+    #[tokio::test]
+    async fn closed_connection_names_the_socket_endpoint() {
+        let daemon = FakeDaemon::start(|_method, _request| Reply::Close);
+        let mut client = socket_client(&daemon).await;
+
+        let err = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect_err("closed connection must fail");
+        let message = err.to_string();
+        assert!(message.contains(CLOSED_EARLY), "{message}");
+        assert!(
+            message.contains(&format!(
+                "hint: daemon on {} exited",
+                daemon.path().display()
+            )),
+            "closed-early hint must name the endpoint: {message}"
+        );
+    }
+
+    /// 单次调用预算按 `set_call_timeout` 生效，错误信息带方法名与实际秒数。
+    #[tokio::test]
+    async fn call_rpc_timeout_respects_the_configured_budget() {
+        let daemon = FakeDaemon::start(|_method, _request| Reply::Silent);
+        let mut client = socket_client(&daemon).await;
+        client.set_call_timeout(Duration::from_millis(1_100));
+
+        let started = std::time::Instant::now();
+        let err = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect_err("silent daemon must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "configured budget must bound the call: {:?}",
+            started.elapsed()
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("doctor") && message.contains("timed out after 1s"),
+            "{message}"
+        );
+    }
+
+    /// 传输层提前关闭按重试次数重建连接；第二次连接拿到正常响应。
+    #[tokio::test]
+    async fn call_rpc_retries_across_a_reconnected_socket() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&attempts);
+        let daemon = FakeDaemon::start(move |_method, _request| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Reply::Close
+            } else {
+                Reply::result(json!({"ok": true}))
+            }
+        });
+        let mut client = DaemonClient::connect_with_retries(1, Some(daemon.path()))
+            .await
+            .expect("connect fake daemon");
+
+        let value = client
+            .call_rpc(method::DOCTOR, Value::Null)
+            .await
+            .expect("second attempt after reconnect");
+        assert_eq!(value, json!({"ok": true}));
+        assert_eq!(daemon.requests().len(), 2, "first attempt plus retry");
+    }
+
+    /// 高层封装：请求参数形状与响应解析逐项验证。
+    #[tokio::test]
+    async fn high_level_operations_send_and_parse_expected_payloads() {
+        let daemon = FakeDaemon::start(|method_name, _request| match method_name {
+            method::DOCTOR => Reply::result(json!({"lines": ["✓ ok"], "healthy": true})),
+            method::INFO => Reply::result(json!({
+                "detection": "KDE (wayland)",
+                "backend": "kwin-compositor",
+                "capabilities": [["window_management", "enabled"], ["native_capture", "lazy"]]
+            })),
+            method::EXTENSION_STATUS => Reply::result(json!({
+                "id": "agent-shell-bridge@tsic.top",
+                "installed": true,
+                "enabled": true,
+                "dir": "/home/u/.local/share/gnome-shell/extensions/agent-shell-bridge@tsic.top",
+                "note": null
+            })),
+            method::WINDOWS_LIST => Reply::result(json!({
+                "windows": [{
+                    "native_id": "0x1",
+                    "title": "Editor",
+                    "app_id": "kate",
+                    "pid": 42,
+                    "x": 0, "y": 0, "width": 800, "height": 600,
+                    "workspace": "1", "stacking_order": 1,
+                    "states": ["Maximized"], "window_type": "Normal", "keep_above": false
+                }],
+                "from_cache": true
+            })),
+            method::WINDOW_INFO => Reply::result(json!({"native_id": "0x1", "title": "Editor"})),
+            method::WINDOW_OP => Reply::result(json!({})),
+            method::WORKSPACES_LIST => Reply::result(json!({
+                "workspaces": [{"id": "1", "name": "Main", "number": 1, "is_active": true}]
+            })),
+            method::WORKSPACE_SWITCH => Reply::result(json!({})),
+            method::INPUT_SEND => Reply::result(json!({"backend": "libei"})),
+            method::SCREENSHOT_CAPTURE => Reply::result(json!({
+                "width": 800, "height": 600, "path": "/tmp/s.ppm"
+            })),
+            method::A11Y_STATUS => Reply::result(json!({
+                "available": true, "detail": "Registry ready"
+            })),
+            method::A11Y_QUERY => Reply::result(json!({"count": 0, "elements": []})),
+            method::A11Y_ACTION => Reply::result(json!({})),
+            other => panic!("unexpected method {other}"),
+        });
+        let mut c = socket_client(&daemon).await;
+
+        let doctor = c.doctor().await.expect("doctor");
+        assert_eq!(doctor.lines, vec!["✓ ok".to_string()]);
+        assert!(doctor.healthy);
+
+        let info = c.info().await.expect("info");
+        assert_eq!(info.detection, "KDE (wayland)");
+        assert_eq!(info.backend.as_deref(), Some("kwin-compositor"));
+        assert_eq!(
+            info.capabilities[1].1,
+            agent_shell_rpc::CapabilityStatus::Lazy
+        );
+
+        let extension = c.extension_status().await.expect("extension status");
+        assert!(extension.installed && extension.enabled);
+        assert_eq!(extension.note, None);
+
+        let (windows, from_cache) = c
+            .windows_list(Some("kate".into()), Some("exact"))
+            .await
+            .expect("windows list");
+        assert!(from_cache);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].native_id, "0x1");
+        assert_eq!(windows[0].states, vec!["Maximized".to_string()]);
+        let list_request = request_for(&daemon, method::WINDOWS_LIST);
+        assert_eq!(list_request["params"]["filter"], "kate");
+        assert_eq!(list_request["params"]["match"], "exact");
+
+        let details = c.window_info("0x1").await.expect("window info");
+        assert_eq!(details["title"], "Editor");
+        assert_eq!(
+            request_for(&daemon, method::WINDOW_INFO)["params"]["target"],
+            "0x1"
+        );
+
+        c.window_op(
+            agent_shell_rpc::WindowOpKind::Resize,
+            "0x1",
+            [0, 0, 1024, 768],
+        )
+        .await
+        .expect("window op");
+        let op_request = request_for(&daemon, method::WINDOW_OP);
+        assert_eq!(op_request["params"]["op"], "resize");
+        assert_eq!(op_request["params"]["target"], "0x1");
+        assert_eq!(op_request["params"]["width"], 1024);
+        assert_eq!(op_request["params"]["height"], 768);
+
+        let workspaces = c.workspaces_list().await.expect("workspaces list");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].name, "Main");
+        assert!(workspaces[0].is_active);
+
+        c.workspace_switch("2").await.expect("workspace switch");
+        assert_eq!(
+            request_for(&daemon, method::WORKSPACE_SWITCH)["params"]["id"],
+            "2"
+        );
+
+        let backend = c
+            .input(agent_shell_rpc::InputKind::TypeText, json!({"text": "hi"}))
+            .await
+            .expect("input");
+        assert_eq!(backend, "libei");
+        let input_request = request_for(&daemon, method::INPUT_SEND);
+        assert_eq!(input_request["params"]["kind"], "type_text");
+        assert_eq!(input_request["params"]["payload"], json!({"text": "hi"}));
+
+        let capture = c
+            .screenshot(Some("0x1".into()), Some([0, 0, 10, 10]), "/tmp/x.ppm", 500)
+            .await
+            .expect("screenshot");
+        assert_eq!(capture.path, "/tmp/s.ppm");
+        assert_eq!((capture.width, capture.height), (800, 600));
+        let capture_request = request_for(&daemon, method::SCREENSHOT_CAPTURE);
+        assert_eq!(capture_request["params"]["window"], "0x1");
+        assert_eq!(capture_request["params"]["area"], json!([0, 0, 10, 10]));
+        assert_eq!(capture_request["params"]["wait_ms"], 500);
+
+        let status = c.a11y_status().await.expect("a11y status");
+        assert!(status.available);
+        assert_eq!(status.detail, "Registry ready");
+
+        let query = c
+            .a11y_query(Some("button".into()), None, true)
+            .await
+            .expect("a11y query");
+        assert_eq!(query.count, 0);
+        let query_request = request_for(&daemon, method::A11Y_QUERY);
+        assert_eq!(query_request["params"]["role"], "button");
+        assert_eq!(query_request["params"]["all"], true);
+        assert!(
+            query_request["params"].get("name").is_none(),
+            "None name must be omitted: {query_request}"
+        );
+
+        c.a11y_action(Some("org.kde.kate"), "/org/a11y/atspi/accessible/1")
+            .await
+            .expect("a11y action");
+        let action_request = request_for(&daemon, method::A11Y_ACTION);
+        assert_eq!(action_request["params"]["bus"], "org.kde.kate");
+        assert_eq!(
+            action_request["params"]["path"],
+            "/org/a11y/atspi/accessible/1"
+        );
+    }
+
+    /// 旧 daemon 不带 backend 字段：输入封装回退 "unknown" 而不报错。
+    #[tokio::test]
+    async fn input_reports_unknown_backend_when_daemon_omits_it() {
+        let daemon = FakeDaemon::start(|_method, _request| Reply::result(json!({})));
+        let mut c = socket_client(&daemon).await;
+
+        let backend = c
+            .input(agent_shell_rpc::InputKind::Key, json!({"combo": "ctrl+c"}))
+            .await
+            .expect("input");
+        assert_eq!(backend, "unknown");
+    }
+
+    /// 订阅：过滤器进入请求参数；响应后的 EOF 是正常流结束。
+    #[tokio::test]
+    async fn subscribe_sends_filter_and_treats_post_response_eof_as_clean() {
+        let daemon = FakeDaemon::start(|_method, _request| {
+            Reply::ResultThenClose(json!({"subscriber_id": "s1"}))
+        });
+        let mut c = socket_client(&daemon).await;
+
+        c.subscribe(Some("window".into()))
+            .await
+            .expect("clean stream end must be Ok");
+        let request = daemon.last_request();
+        assert_eq!(request["method"], "events.subscribe");
+        assert_eq!(request["params"]["filter"], "window");
+    }
+
+    /// 无过滤器时订阅请求不携带 params 键。
+    #[tokio::test]
+    async fn subscribe_without_filter_omits_params() {
+        let daemon = FakeDaemon::start(|_method, _request| {
+            Reply::ResultThenClose(json!({"subscriber_id": "s2"}))
+        });
+        let mut c = socket_client(&daemon).await;
+
+        c.subscribe(None).await.expect("clean stream end");
+        let request = daemon.last_request();
+        assert!(
+            request.get("params").is_none(),
+            "filterless subscribe must omit params: {request}"
+        );
+    }
+
+    /// 订阅响应中的 RPC 错误必须上抛（非零退出），而不是当成流结束。
+    #[tokio::test]
+    async fn subscribe_propagates_rpc_error() {
+        let daemon = FakeDaemon::start(|_method, _request| {
+            Reply::error(RpcErrorCode::Denied as i32, "denied")
+        });
+        let mut c = socket_client(&daemon).await;
+
+        let err = c
+            .subscribe(Some("window".into()))
+            .await
+            .expect_err("rpc error must fail the subscription");
+        assert_eq!(err, "rpc error 1004: denied");
+    }
+
+    /// `CallError` 的展示形态与字符串转换保持稳定。
+    #[test]
+    fn call_error_display_and_from_string_are_stable() {
+        assert_eq!(
+            CallError::Rpc {
+                code: 1002,
+                message: "backend unavailable".into()
+            }
+            .to_string(),
+            "rpc error 1002: backend unavailable"
+        );
+        let other = CallError::from("transport broke".to_string());
+        assert!(matches!(other, CallError::Other(_)));
+        assert_eq!(other.to_string(), "transport broke");
+    }
 
     /// 端点不可达时给的补救命令必须可执行：带 `--lock-path`（默认会话锁可能被
     /// 常驻 daemon 持有，照旧提示 `--socket` 会立刻撞 `daemon already running`）。

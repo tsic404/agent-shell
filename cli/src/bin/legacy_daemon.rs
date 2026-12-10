@@ -72,3 +72,36 @@ fn legacy_info_response(id: serde_json::Value) -> serde_json::Value {
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_info_response;
+    use serde_json::json;
+
+    /// 夹具响应复刻旧线格式：id 原样回显、capabilities 为布尔对、无 error 字段。
+    #[test]
+    fn legacy_info_response_keeps_id_and_boolean_capabilities() {
+        let response = legacy_info_response(json!(7));
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["id"], 7);
+        assert_eq!(
+            response["result"]["detection"],
+            "legacy daemon (pre-21c7267 bool capabilities)"
+        );
+
+        let capabilities = response["result"]["capabilities"]
+            .as_array()
+            .expect("capabilities must be an array");
+        assert_eq!(capabilities.len(), 9);
+        assert_eq!(capabilities[0], json!(["window_management", true]));
+        assert_eq!(capabilities[1], json!(["workspace_management", false]));
+        assert!(
+            capabilities.iter().all(|entry| entry[1].is_boolean()),
+            "legacy wire format must carry booleans: {capabilities:?}"
+        );
+        assert!(
+            response.get("error").is_none(),
+            "info.show must not carry an error: {response}"
+        );
+    }
+}

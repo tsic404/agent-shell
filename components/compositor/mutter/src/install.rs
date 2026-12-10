@@ -656,13 +656,17 @@ mod tests {
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
+        // 先写临时文件再 rename：避免其他线程 fork 时继承写句柄，
+        // 让随后 spawn 命中 ETXTBSY（Text file busy）。
         let path = dir.join(name);
-        std::fs::write(&path, body).expect("write fake command");
-        let mut permissions = std::fs::metadata(&path)
+        let tmp = dir.join(format!(".{name}.tmp"));
+        std::fs::write(&tmp, body).expect("write fake command");
+        let mut permissions = std::fs::metadata(&tmp)
             .expect("fake command metadata")
             .permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).expect("mark fake command executable");
+        std::fs::set_permissions(&tmp, permissions).expect("mark fake command executable");
+        std::fs::rename(&tmp, &path).expect("install fake command");
         path
     }
 
@@ -829,5 +833,229 @@ mod tests {
             "successful empty read must write an empty list: {args}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_reports_parent_create_failure() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-shell-ext-writefail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        // 父路径是一个普通文件：create_dir_all 必须报错而非 panic。
+        std::fs::write(dir.join("blocked"), "x").expect("blocker");
+        let err =
+            write_file(&dir.join("blocked/child.js"), "content").expect_err("parent is a file");
+        assert!(err.contains("create dir"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_into_overwrites_without_leaving_tmp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-shell-ext-overwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        install_into(&dir).expect("first install");
+        // 旧版本内容必须被覆盖（幂等安装）。
+        std::fs::write(dir.join("extension.js"), "stale").expect("stale content");
+        install_into(&dir).expect("overwrite install");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("extension.js")).unwrap(),
+            EXTENSION_JS
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("metadata.json")).unwrap(),
+            EXTENSION_METADATA
+        );
+        assert!(!dir.join("extension.tmp").exists());
+        assert!(!dir.join("metadata.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn other_enable_failure_displays_raw_reason_and_install_note() {
+        let failure = EnableFailure::Other("dconf write failed".into());
+        assert_eq!(failure.to_string(), "dconf write failed");
+        let note = failure.install_note();
+        assert!(note.contains("dconf write failed"), "{note}");
+        assert!(note.contains("agent-shell extension enable"), "{note}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_installed_at_requires_both_files_and_covering_versions() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-shell-ext-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+
+        // 版本白名单必须覆盖当前 shell 主版本（当前不可探测时任意非空即覆盖）。
+        let versions = current_shell_major()
+            .map(|m| vec![m.to_string()])
+            .unwrap_or_else(|| vec!["50".to_string()]);
+        let meta = serde_json::json!({"shell-version": versions}).to_string();
+        std::fs::write(dir.join("metadata.json"), &meta).expect("metadata");
+        assert!(!is_installed_at(&dir), "extension.js missing");
+        std::fs::write(dir.join("extension.js"), "js").expect("extension");
+        assert!(is_installed_at(&dir), "covering shell-version loads");
+
+        std::fs::write(dir.join("metadata.json"), r#"{"shell-version":[]}"#).expect("metadata");
+        assert!(!is_installed_at(&dir), "empty whitelist is rejected");
+        std::fs::write(dir.join("metadata.json"), "not json").expect("metadata");
+        assert!(!is_installed_at(&dir), "unreadable metadata rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn ext_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        write_script(dir, name, body)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_enabled_falls_back_to_gnome_extensions_after_dconf_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-shell-ext-probe-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let dconf = ext_script(&dir, "dconf", "#!/bin/sh\necho 'dconf boom' >&2\nexit 1\n");
+        let gnome_extensions = ext_script(
+            &dir,
+            "gnome-extensions",
+            "#!/bin/sh\nprintf 'State: ACTIVE\\n'\n",
+        );
+        assert_eq!(
+            probe_enabled_with(Some(&dconf), Some(&gnome_extensions)),
+            EnableProbe::Enabled
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_enabled_reports_disabled_from_gnome_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-shell-ext-probe-disabled-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let dconf = ext_script(&dir, "dconf", "#!/bin/sh\nexit 1\n");
+        let gnome_extensions = ext_script(
+            &dir,
+            "gnome-extensions",
+            "#!/bin/sh\nprintf 'State: DISABLED\\n'\n",
+        );
+        assert_eq!(
+            probe_enabled_with(Some(&dconf), Some(&gnome_extensions)),
+            EnableProbe::Disabled
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_enabled_joins_all_failures_when_no_channel_answers() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-shell-ext-probe-failures-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let dconf = ext_script(&dir, "dconf", "#!/bin/sh\nexit 1\n");
+        let gnome_extensions = ext_script(&dir, "gnome-extensions", "#!/bin/sh\nexit 1\n");
+        match probe_enabled_with(Some(&dconf), Some(&gnome_extensions)) {
+            EnableProbe::Unreachable(reason) => {
+                assert!(reason.contains("dconf read"), "{reason}");
+                assert!(reason.contains("gnome-extensions info"), "{reason}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            probe_enabled_with(None, None),
+            EnableProbe::Unreachable("neither dconf nor gnome-extensions is available".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dconf_set_enabled_preserves_other_extensions_and_removes_target() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-shell-ext-dconf-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let dconf = ext_script(
+            &dir,
+            "dconf",
+            "#!/bin/sh\nif [ \"$1\" = read ]; then printf \"['other@x', 'agent-shell-bridge@tsic.top']\\n\"; exit 0; fi\nprintf '%s\\n' \"$*\" >> \"$0.args\"\n",
+        );
+        dconf_set_enabled_with(&dconf, true).expect("enable keeps others");
+        dconf_set_enabled_with(&dconf, true).expect("enable is idempotent");
+        dconf_set_enabled_with(&dconf, false).expect("disable removes target");
+
+        let args = std::fs::read_to_string(dir.join("dconf.args")).expect("write invocations");
+        let lines: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            lines[0],
+            "write /org/gnome/shell/enabled-extensions ['other@x', 'agent-shell-bridge@tsic.top']"
+        );
+        assert_eq!(
+            lines[1],
+            "write /org/gnome/shell/enabled-extensions ['other@x', 'agent-shell-bridge@tsic.top']"
+        );
+        assert_eq!(
+            lines[2],
+            "write /org/gnome/shell/enabled-extensions ['other@x']"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dconf_set_enabled_rejects_unexpected_read_value() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-shell-ext-dconf-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let dconf = ext_script(&dir, "dconf", "#!/bin/sh\nprintf 'not-a-list\\n'\n");
+        let err = dconf_set_enabled_with(&dconf, true).expect_err("unexpected value");
+        assert!(err.contains("unexpected value"), "{err}");
+        assert!(!dir.join("dconf.args").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_run_reports_stderr_detail_and_non_utf8_output() {
+        let dir = std::env::temp_dir().join(format!("agent-shell-ext-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let failing = ext_script(&dir, "fail", "#!/bin/sh\necho 'boom-line' >&2\nexit 3\n");
+        let failure = run_bounded(&failing, &[], Duration::from_secs(2))
+            .expect_err("exit 3")
+            .to_string();
+        assert!(
+            failure.contains("exited") && failure.contains("3"),
+            "{failure}"
+        );
+        assert!(failure.contains("boom-line"), "{failure}");
+
+        let binary = ext_script(&dir, "bin", "#!/bin/sh\nprintf '\\377\\376\\n'\n");
+        let failure = run_bounded(&binary, &[], Duration::from_secs(2))
+            .expect_err("non-utf8")
+            .to_string();
+        assert!(failure.contains("non-utf8 output"), "{failure}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn which_looks_up_path_entries() {
+        // `sh` 在 PATH 上必然存在；无此名称则如实返回 None。
+        assert!(which("sh").is_some());
+        assert!(which("agent-shell-definitely-not-a-real-binary").is_none());
     }
 }

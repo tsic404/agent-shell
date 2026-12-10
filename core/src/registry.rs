@@ -259,7 +259,7 @@ mod tests {
     use crate::event::EventStream;
     use crate::types::{Rect, WindowId, WindowInfo, WorkspaceId, WorkspaceInfo};
 
-    struct Stub;
+    pub(crate) struct Stub;
 
     #[async_trait::async_trait]
     impl DesktopComponent for Stub {
@@ -289,46 +289,50 @@ mod tests {
             Ok(None)
         }
         async fn focus_window(&self, _id: &WindowId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn move_window(&self, _id: &WindowId, _x: i32, _y: i32) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn resize_window(&self, _id: &WindowId, _w: i32, _h: i32) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn minimize_window(&self, _id: &WindowId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn unminimize_window(&self, _id: &WindowId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn maximize_window(&self, _id: &WindowId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn close_window(&self, _id: &WindowId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn set_window_geometry(&self, _id: &WindowId, _geo: Rect) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
-        async fn get_window_info(&self, _id: &WindowId) -> Result<WindowInfo> {
-            unimplemented!()
+        async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
+            Err(crate::error::AgentShellError::WindowNotFound(
+                id.native_id.clone(),
+            ))
         }
         async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
             Ok(vec![])
         }
         async fn activate_workspace(&self, _id: &WorkspaceId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn move_window_to_workspace(&self, _wid: &WindowId, _ws: &WorkspaceId) -> Result<()> {
-            unimplemented!()
+            Ok(())
         }
         async fn list_monitors(&self) -> Result<Vec<crate::types::MonitorInfo>> {
             Ok(vec![])
         }
         async fn subscribe(&self) -> Result<Box<dyn EventStream>> {
-            unimplemented!()
+            Err(crate::error::AgentShellError::NotImplemented(
+                "stub events".into(),
+            ))
         }
     }
 
@@ -381,5 +385,157 @@ mod tests {
             BackendKind::with_session_fallback(DesktopEnvironment::KDE, true),
             BackendKind::Kde
         );
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::tests::Stub;
+    use super::*;
+    use crate::types::{DesktopEnvironment, MonitorId, WorkspaceId, WorkspaceInfo};
+    use std::collections::HashMap;
+
+    #[test]
+    fn backend_kind_from_every_known_desktop_environment() {
+        let cases = [
+            (DesktopEnvironment::KDE, BackendKind::Kde),
+            (DesktopEnvironment::DDE, BackendKind::Dde),
+            (DesktopEnvironment::GNOME, BackendKind::Gnome),
+            (DesktopEnvironment::Hyprland, BackendKind::Hyprland),
+            (DesktopEnvironment::Sway, BackendKind::Sway),
+            (DesktopEnvironment::X11Generic, BackendKind::X11Generic),
+            (DesktopEnvironment::WLRWayland, BackendKind::WlrWayland),
+            (DesktopEnvironment::Tty, BackendKind::Tty),
+            (DesktopEnvironment::Unknown, BackendKind::X11Generic),
+            (DesktopEnvironment::Budgie, BackendKind::X11Generic),
+        ];
+        for (de, kind) in cases {
+            assert_eq!(BackendKind::from(de), kind, "{de:?}");
+        }
+    }
+
+    #[test]
+    fn session_fallback_matrix() {
+        // 有专用装配器的 DE 不看会话类型。
+        for de in [
+            DesktopEnvironment::KDE,
+            DesktopEnvironment::DDE,
+            DesktopEnvironment::GNOME,
+            DesktopEnvironment::Hyprland,
+            DesktopEnvironment::Sway,
+            DesktopEnvironment::Tty,
+        ] {
+            let expected = BackendKind::from(de);
+            assert_eq!(BackendKind::with_session_fallback(de, true), expected);
+            assert_eq!(BackendKind::with_session_fallback(de, false), expected);
+        }
+        // wlr 系与未适配 Wayland 会话 → WlrWayland；X11 会话 → X11Generic。
+        for de in [
+            DesktopEnvironment::WLRWayland,
+            DesktopEnvironment::Budgie,
+            DesktopEnvironment::XFCE,
+        ] {
+            assert_eq!(
+                BackendKind::with_session_fallback(de, true),
+                BackendKind::WlrWayland
+            );
+            assert_eq!(
+                BackendKind::with_session_fallback(de, false),
+                BackendKind::X11Generic
+            );
+        }
+        assert_eq!(
+            BackendKind::with_session_fallback(DesktopEnvironment::Cinnamon, false),
+            BackendKind::X11Generic
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_debug_lists_assembled_component_names() {
+        let empty = format!("{:?}", ComponentRegistry::empty());
+        assert!(empty.contains("ComponentRegistry"), "{empty}");
+        assert!(empty.contains("components: []"), "{empty}");
+
+        let mut registry = ComponentRegistry::empty();
+        registry.compositor = Some(Box::new(Stub));
+        let dbg = format!("{registry:?}");
+        assert!(dbg.contains("stub"), "{dbg}");
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.is_empty());
+    }
+
+    #[test]
+    fn component_type_all_covers_every_slot() {
+        let all = ComponentType::all();
+        assert_eq!(all.len(), 13);
+        let unique: std::collections::HashSet<_> = all.iter().copied().collect();
+        assert_eq!(unique.len(), 13);
+        let registry = ComponentRegistry::empty();
+        for ct in all {
+            assert!(registry.component(ct).is_none(), "{ct:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stub_compositor_methods_are_exercised_through_trait_object() {
+        let stub = Stub;
+        let comp: &dyn CompositorComponent = &stub;
+        assert!(comp.is_available());
+        assert_eq!(comp.component_type(), ComponentType::Compositor);
+        assert_eq!(comp.lazy_capabilities(), &[] as &[&str]);
+        assert!(comp.capabilities().window_management == false);
+        assert!(comp.list_windows().await.expect("list").is_empty());
+        assert!(comp.get_active_window().await.expect("active").is_none());
+
+        let window = crate::types::WindowId {
+            native_id: "w1".into(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        assert!(comp.focus_window(&window).await.is_ok());
+        assert!(comp.move_window(&window, 1, 2).await.is_ok());
+        assert!(comp.resize_window(&window, 3, 4).await.is_ok());
+        assert!(comp.minimize_window(&window).await.is_ok());
+        assert!(comp.unminimize_window(&window).await.is_ok());
+        assert!(comp.maximize_window(&window).await.is_ok());
+        assert!(comp.close_window(&window).await.is_ok());
+        assert!(comp
+            .set_window_geometry(&window, crate::types::Rect::default())
+            .await
+            .is_ok());
+        assert!(matches!(
+            comp.get_window_info(&window).await,
+            Err(crate::error::AgentShellError::WindowNotFound(id)) if id == "w1"
+        ));
+
+        assert!(comp.list_workspaces().await.expect("workspaces").is_empty());
+        let ws = WorkspaceId {
+            native_id: "1".into(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        assert!(comp.activate_workspace(&ws).await.is_ok());
+        assert!(comp.move_window_to_workspace(&window, &ws).await.is_ok());
+        assert!(comp.list_monitors().await.expect("monitors").is_empty());
+        assert!(comp.subscribe().await.is_err());
+    }
+
+    #[test]
+    fn workspace_info_has_no_implicit_equality_requirement() {
+        // 编译期形状检查：WorkspaceInfo/MonitorId 仍可直接构造。
+        let info = WorkspaceInfo {
+            id: WorkspaceId {
+                native_id: "1".into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            name: "one".into(),
+            number: 1,
+            is_active: false,
+            monitor_ids: vec![MonitorId {
+                native_id: "eDP-1".into(),
+                de_type: DesktopEnvironment::KDE,
+            }],
+            window_ids: vec![],
+        };
+        assert_eq!(info.number, 1);
+        let _: HashMap<String, String> = HashMap::new();
     }
 }

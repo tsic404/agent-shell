@@ -283,4 +283,128 @@ mod tests {
             std::env::set_var("SWAYSOCK", v);
         }
     }
+
+    #[tokio::test]
+    async fn roundtrip_sends_command_and_parses_json_reply() {
+        let fake = crate::tests::spawn_fake_sway(crate::tests::FakeSwayReplies {
+            version: r#"{"major":1,"minor":9,"full_version":"1.9"}"#,
+            ..Default::default()
+        })
+        .await;
+        let ipc = fake.ipc();
+        let reply = ipc
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect("version reply");
+        assert_eq!(reply["full_version"], "1.9");
+        assert_eq!(fake.requests.lock().as_slice(), &[(0, String::new())]);
+    }
+
+    #[tokio::test]
+    async fn roundtrip_rejects_non_json_reply() {
+        let fake = crate::tests::spawn_fake_sway(crate::tests::FakeSwayReplies {
+            version: "not-json",
+            ..Default::default()
+        })
+        .await;
+        let err = fake
+            .ipc()
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect_err("invalid JSON must fail");
+        assert!(
+            matches!(&err, AgentShellError::Other(boxed) if boxed.to_string().contains("invalid JSON reply")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_command_accepts_success_and_rejects_failure_entries() {
+        let ok = crate::tests::spawn_fake_sway(crate::tests::FakeSwayReplies {
+            run: r#"[{"success":true},{"success":true}]"#,
+            ..Default::default()
+        })
+        .await;
+        ok.ipc()
+            .run_command("focus")
+            .await
+            .expect("all entries succeed");
+
+        let failed = crate::tests::spawn_fake_sway(crate::tests::FakeSwayReplies {
+            run: r#"[{"success":false,"error":"no such container"}]"#,
+            ..Default::default()
+        })
+        .await;
+        let err = failed
+            .ipc()
+            .run_command("focus")
+            .await
+            .expect_err("failed entry must report");
+        let text = match &err {
+            AgentShellError::Other(boxed) => boxed.to_string(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(text.contains("`focus` failed"), "{text}");
+        assert!(text.contains("no such container"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn run_command_treats_non_array_reply_as_success() {
+        // 纯 nop 一类命令的回执可能不是数组；没有 success:false 条目即成功。
+        let fake = crate::tests::spawn_fake_sway(crate::tests::FakeSwayReplies {
+            run: "{}",
+            ..Default::default()
+        })
+        .await;
+        fake.ipc()
+            .run_command("nop")
+            .await
+            .expect("non-array reply");
+    }
+
+    #[tokio::test]
+    async fn ping_ms_issues_version_request_and_returns_elapsed() {
+        let fake = crate::tests::spawn_fake_sway(crate::tests::FakeSwayReplies::default()).await;
+        let ms = fake.ipc().ping_ms().await.expect("ping");
+        assert!(ms >= 0.0, "elapsed must be non-negative: {ms}");
+        assert_eq!(fake.requests.lock().as_slice(), &[(0, String::new())]);
+    }
+
+    #[tokio::test]
+    async fn connect_failure_maps_to_backend_unavailable_with_path() {
+        let path = std::env::temp_dir().join("agent-shell-sway-missing-socket.sock");
+        let _ = std::fs::remove_file(&path);
+        let err = SwayIpc::with_socket_path(path.clone())
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect_err("missing socket");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("sway ipc connect") && m.contains(&path.display().to_string())),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_utf8_payload_is_reported_as_protocol_error() {
+        let (mut client, mut server) = UnixStream::pair().expect("socketpair");
+        let mut frame = Vec::new();
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&2u32.to_le_bytes());
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&[0xff, 0xfe]);
+        server.write_all(&frame).await.expect("write frame");
+        drop(server);
+        let err = read_message(&mut client).await.expect_err("non-utf8");
+        assert!(err.to_string().contains("non-utf8 payload"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn truncated_header_is_reported_as_read_error() {
+        let (mut client, mut server) = UnixStream::pair().expect("socketpair");
+        server.write_all(b"i3-").await.expect("partial header");
+        drop(server);
+        let err = read_message(&mut client).await.expect_err("short header");
+        assert!(err.to_string().contains("read header"), "{err}");
+    }
 }

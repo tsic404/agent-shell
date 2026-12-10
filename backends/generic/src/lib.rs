@@ -212,3 +212,35 @@ async fn assemble_input(de: DesktopEnvironment) -> Option<Box<dyn InputComponent
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn x11_assembly_fixes_no_de_slots_to_none() {
+        let registry = X11Backend::new().assemble().await.expect("assembly");
+        // §3.3 X11Generic 行：无 DE 层外观/启动器。
+        assert!(registry.appearance.is_none());
+        assert!(registry.launcher.is_none());
+        assert!(registry.display_layout.is_none());
+        let clipboard = registry.clipboard.as_ref().expect("clipboard");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert!(clipboard.is_available(), "X11 session is known");
+    }
+
+    #[tokio::test]
+    async fn wlr_wayland_assembly_uses_wayland_clipboard() {
+        let registry = WlrWaylandBackend::new().assemble().await.expect("assembly");
+        assert!(registry.display_layout.is_none());
+        let clipboard = registry.clipboard.as_ref().expect("clipboard");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert!(clipboard.is_available(), "Wayland session is known");
+    }
+
+    #[test]
+    fn constructors_are_stateless() {
+        let _ = X11Backend::default();
+        let _ = WlrWaylandBackend::default();
+    }
+}

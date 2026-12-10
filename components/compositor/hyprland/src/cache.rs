@@ -201,4 +201,55 @@ mod tests {
         assert_eq!(cache.len(), 1, "快照替换清掉失效条目");
         assert_eq!(cache.get(&window_id(ADDR)).unwrap().pid, 42);
     }
+
+    #[test]
+    fn debug_and_snapshot_expose_current_entries() {
+        let cache = WindowCache::default();
+        assert!(format!("{cache:?}").contains("len: 0"));
+        cache.upsert_minimal("aa01", 1, "a", "A", 1);
+        let debug = format!("{cache:?}");
+        assert!(
+            debug.contains("WindowCache") && debug.contains("len: 1"),
+            "{debug}"
+        );
+        let snapshot = cache.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].title, "A");
+    }
+
+    #[test]
+    fn focused_is_none_for_empty_cache() {
+        assert!(WindowCache::default().focused().is_none());
+    }
+
+    #[test]
+    fn upsert_with_empty_title_preserves_existing_title() {
+        let cache = WindowCache::default();
+        cache.upsert_minimal(ADDR, 1, "foot", "original", 1);
+        cache.upsert_minimal(ADDR, 3, "new-class", "", 1);
+        let w = cache.get(&window_id(ADDR)).expect("present");
+        assert_eq!(
+            w.title, "original",
+            "empty title must not erase the known title"
+        );
+        assert_eq!(w.app_id, "new-class");
+        // 工作区更新只影响新插入条目，既有条目保留原工作区（事件只补最小信息）。
+        assert_eq!(w.workspace_id.unwrap().native_id, "1");
+    }
+
+    #[test]
+    fn fullscreen_on_absent_window_is_noop() {
+        let cache = WindowCache::default();
+        cache.set_fullscreen("missing", true);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn remove_absent_address_keeps_other_entries() {
+        let cache = WindowCache::default();
+        cache.upsert_minimal("keep", 1, "a", "A", 1);
+        cache.remove("gone");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&window_id("keep")).is_some());
+    }
 }

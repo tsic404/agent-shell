@@ -127,4 +127,180 @@ mod tests {
         assert!(parse_shell_version("alpha").is_none());
         assert!(parse_shell_version("").is_none());
     }
+
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for version tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            Self { addr, child }
+        }
+
+        async fn connect(&self) -> Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: 存活子进程 PID；SIGTERM 让 dbus-daemon 自行清理 socket。
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let _ = self.child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => bytes.push(buf[0]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("address UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// mock `org.gnome.Shell.ShellVersion` 只读属性。
+    struct FakeShellVersion {
+        version: String,
+    }
+
+    #[zbus::interface(name = "org.gnome.Shell")]
+    impl FakeShellVersion {
+        #[zbus(property)]
+        fn shell_version(&self) -> String {
+            self.version.clone()
+        }
+    }
+
+    /// ShellVersion 属性类型不是字符串（malformed shell）。
+    struct FakeNumericVersion;
+
+    #[zbus::interface(name = "org.gnome.Shell")]
+    impl FakeNumericVersion {
+        #[zbus(property)]
+        fn shell_version(&self) -> u32 {
+            51
+        }
+    }
+
+    async fn service_with<T>(bus: &TestBus, iface: T) -> Connection
+    where
+        T: zbus::object_server::Interface + Send + Sync + 'static,
+    {
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(SHELL_PATH, iface)
+            .await
+            .expect("register org.gnome.Shell object");
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(SHELL_SERVICE.to_string()).expect("bus name");
+        conn.request_name(name).await.expect("claim service");
+        conn
+    }
+
+    #[tokio::test]
+    async fn detect_version_reads_shell_version_property() {
+        let bus = TestBus::start().await;
+        let service = service_with(
+            &bus,
+            FakeShellVersion {
+                version: "45.2".into(),
+            },
+        )
+        .await;
+        let client = bus.connect().await;
+        let version = detect_version(&client).await.expect("version");
+        assert_eq!(version.full, "45.2");
+        assert!(!version.is_47_plus());
+        std::mem::forget(service);
+    }
+
+    #[tokio::test]
+    async fn detect_version_classifies_47_plus() {
+        let bus = TestBus::start().await;
+        let service = service_with(
+            &bus,
+            FakeShellVersion {
+                version: "51.1".into(),
+            },
+        )
+        .await;
+        let client = bus.connect().await;
+        let version = detect_version(&client).await.expect("version");
+        assert!(version.is_47_plus());
+        assert_eq!(version.preferred_path(), GnomeMajor::V47Plus);
+        std::mem::forget(service);
+    }
+
+    #[tokio::test]
+    async fn detect_version_rejects_non_string_and_unrecognized_values() {
+        let bus = TestBus::start().await;
+        let service = service_with(&bus, FakeNumericVersion).await;
+        let client = bus.connect().await;
+        let err = detect_version(&client)
+            .await
+            .expect_err("non-string property");
+        assert!(
+            matches!(&err, MutterError::Version(m) if m.contains("not a string")),
+            "{err:?}"
+        );
+        std::mem::forget(service);
+
+        let bus2 = TestBus::start().await;
+        let service2 = service_with(
+            &bus2,
+            FakeShellVersion {
+                version: "garbage".into(),
+            },
+        )
+        .await;
+        let client2 = bus2.connect().await;
+        let err = detect_version(&client2)
+            .await
+            .expect_err("unrecognized version");
+        assert!(
+            matches!(&err, MutterError::Version(m) if m.contains("unrecognized ShellVersion")),
+            "{err:?}"
+        );
+        std::mem::forget(service2);
+    }
+
+    #[tokio::test]
+    async fn detect_version_reports_unreachable_service() {
+        // 环境变量兜底会改变结果；宿主导入 GNOME_SHELL_VERSION 时跳过本断言。
+        if std::env::var_os("GNOME_SHELL_VERSION").is_some() {
+            return;
+        }
+        let bus = TestBus::start().await;
+        let client = bus.connect().await;
+        let err = detect_version(&client).await.expect_err("no shell service");
+        assert!(
+            matches!(&err, MutterError::Version(m) if m.contains("ShellVersion read failed")),
+            "{err:?}"
+        );
+    }
 }

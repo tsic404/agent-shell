@@ -1668,4 +1668,247 @@ mod tests {
         clock.touch();
         assert!(clock.idle_for() < Duration::from_millis(20));
     }
+
+    // ── 监听端点 / 连接循环 / 订阅转发 ──
+
+    /// 临时 socket 上跑真实监听循环：连接 → ping → 客户端断开 → 空闲退出。
+    #[tokio::test]
+    async fn serve_socket_accepts_connection_then_exits_on_idle() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell.sock");
+        let bound = bind_socket(&path).expect("bind endpoint");
+        let serving = tokio::spawn(serve_socket(bound, daemon, Duration::from_millis(300)));
+
+        let mut client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("connect endpoint");
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"daemon.ping\"}\n")
+            .await
+            .expect("write ping");
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            BufReader::new(&mut client).read_line(&mut line),
+        )
+        .await
+        .expect("ping answered")
+        .expect("read ping");
+        let resp = Response::from_line(&line).expect("ping response");
+        assert_eq!(resp.id, 11);
+        assert_eq!(
+            resp.result.expect("ping result")["service"],
+            "agent-shell-daemon"
+        );
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("idle exit within budget")
+            .expect("serve task");
+        assert!(
+            !path.exists(),
+            "bound socket path must be reclaimed on exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_stream_exits_on_idle_timeout() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, _client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let started = Instant::now();
+        serve_stream(
+            &daemon,
+            &gate,
+            reader,
+            Arc::new(Mutex::new(writer)),
+            Some(Duration::from_millis(50)),
+            None,
+            false,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle timeout must end the connection promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_stream_reports_parse_error_and_keeps_reading() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, mut client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let out = Arc::new(Mutex::new(writer));
+        let serving = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, reader, out, None, None, false).await }
+        });
+
+        client
+            .write_all(b"not-a-request\n")
+            .await
+            .expect("write bad line");
+        let mut line = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("parse error response");
+        let resp = Response::from_line(&line).expect("parse error json");
+        assert_eq!(resp.id, 0);
+        assert_eq!(
+            resp.error.expect("parse error").code,
+            RpcErrorCode::ParseError as i32
+        );
+
+        // 同一连接继续服务：坏行不结束连接。
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"daemon.ping\"}\n")
+            .await
+            .expect("write ping");
+        let mut line = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("ping after parse error");
+        assert_eq!(Response::from_line(&line).expect("ping json").id, 12);
+        drop(client);
+        serving.await.expect("serve task");
+    }
+
+    /// 读端立即报错的连接：读错误分支必须结束连接而不是挂住。
+    struct FailingReader;
+
+    impl tokio::io::AsyncRead for FailingReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("simulated read failure")))
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_stream_surfaces_read_errors() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (_sink, sink_writer) = tokio::io::duplex(64);
+        let started = Instant::now();
+        serve_stream(
+            &daemon,
+            &gate,
+            FailingReader,
+            Arc::new(Mutex::new(sink_writer)),
+            None,
+            None,
+            false,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "read error must end the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_stream_transient_eof_path_completes() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, client) = tokio::io::duplex(64);
+        drop(client);
+        let (reader, writer) = tokio::io::split(server);
+        serve_stream(
+            &daemon,
+            &gate,
+            reader,
+            Arc::new(Mutex::new(writer)),
+            None,
+            None,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn serve_stream_forwards_events_to_subscriber() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(server);
+        let out = Arc::new(Mutex::new(writer));
+        let clock = Arc::new(ActivityClock::new());
+        let serving = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            let clock = Arc::clone(&clock);
+            async move { serve_stream(&daemon, &gate, reader, out, None, Some(clock), false).await }
+        });
+
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"events.subscribe\"}\n")
+            .await
+            .expect("write subscribe");
+        let mut line = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("subscribe response");
+        let resp = Response::from_line(&line).expect("subscribe json");
+        assert!(
+            resp.result.is_some(),
+            "subscribe must succeed: {:?}",
+            resp.error
+        );
+        assert_eq!(daemon.lock().await.subscriber_count(), 1);
+
+        let event = event::DesktopEvent::WindowClosed {
+            id: agent_shell_core::types::WindowId {
+                native_id: "w-9".into(),
+                de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+            },
+            source: event::EventSource::KWinWayland,
+            occurred_at: Instant::now(),
+        };
+        daemon.lock().await.hub.publish(event).await;
+
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            BufReader::new(&mut client).read_line(&mut line),
+        )
+        .await
+        .expect("notification delivered")
+        .expect("read notification");
+        let notification: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+        assert_eq!(
+            notification["method"],
+            agent_shell_rpc::method::EVENTS_NOTIFY
+        );
+        assert!(
+            notification["params"].to_string().contains("w-9"),
+            "notification must carry the event: {notification}"
+        );
+        assert!(
+            clock.idle_for() < Duration::from_secs(1),
+            "event write refreshes the activity clock"
+        );
+
+        drop(client);
+        serving.await.expect("serve task");
+        assert_eq!(
+            daemon.lock().await.subscriber_count(),
+            0,
+            "connection exit unsubscribes"
+        );
+    }
 }

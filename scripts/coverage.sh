@@ -6,12 +6,17 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 
+# 单测并行度固定为 1：X11/EWMH 用例通过 root 的 SubstructureRedirect 观察
+# ClientMessage，同一 X server 上的并发用例会互相消费对方的请求事件。
+export RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
+
 min=${COVERAGE_MIN:-80}
 out=${COVERAGE_DIR:-target/coverage}
 mkdir -p "$out"
 
 if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
-  echo "缺少 cargo-llvm-cov：cargo install cargo-llvm-cov --locked --version 0.9.4" >&2
+  tool_version=$(sed -n '1p' scripts/coverage-tool-version.txt 2>/dev/null || true)
+  echo "缺少 cargo-llvm-cov：cargo install cargo-llvm-cov --locked --version ${tool_version:-latest}" >&2
   exit 2
 fi
 

@@ -3762,4 +3762,510 @@ mod tests {
             "persistent read error must surface after budget exhausted"
         );
     }
+
+    // ---- Scripting 通道：私有 bus + mock org.kde.KWin /Scripting ----
+
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Default)]
+    struct ScriptingMock {
+        responses: std::sync::Arc<std::sync::Mutex<VecDeque<Value>>>,
+        staged: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ScriptingMock {
+        fn push(&self, value: Value) {
+            self.responses.lock().expect("responses").push_back(value);
+        }
+
+        fn next(&self) -> Value {
+            self.responses
+                .lock()
+                .expect("responses")
+                .pop_front()
+                .unwrap_or(Value::Null)
+        }
+    }
+
+    struct ScriptingIface {
+        mock: ScriptingMock,
+    }
+
+    #[zbus::interface(name = "org.kde.kwin.Scripting")]
+    impl ScriptingIface {
+        #[zbus(name = "loadScript")]
+        async fn load_script(&self, file_path: String, _plugin_name: String) -> i32 {
+            self.mock.staged.lock().expect("staged").push(file_path);
+            1
+        }
+
+        #[zbus(name = "unloadScript")]
+        async fn unload_script(&self, _plugin_name: String) -> bool {
+            true
+        }
+
+        #[zbus(name = "isScriptLoaded")]
+        async fn is_script_loaded(&self, _plugin_name: String) -> bool {
+            true
+        }
+    }
+
+    struct ScriptIface {
+        mock: ScriptingMock,
+    }
+
+    #[zbus::interface(name = "org.kde.kwin.Script")]
+    impl ScriptIface {
+        #[zbus(name = "run")]
+        async fn run(&self, #[zbus(connection)] conn: &zbus::Connection) {
+            // KWin 从磁盘读脚本：mock 读同一暂存文件取本次请求 id，再把预置
+            // 结果经真实响应服务回传（客户端按 id 路由）。
+            let Some(req) = self
+                .mock
+                .staged
+                .lock()
+                .expect("staged")
+                .last()
+                .cloned()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .and_then(|js| extract_req_id(&js))
+            else {
+                return;
+            };
+            let payload = json!({ "req": req, "result": self.mock.next() }).to_string();
+            let _ = conn
+                .call_method(
+                    Some("com.agent_shell.Response"),
+                    "/com/agent_shell/response",
+                    Some("com.agent_shell.Response"),
+                    "sendResult",
+                    &(payload,),
+                )
+                .await;
+        }
+
+        #[zbus(name = "stop")]
+        async fn stop(&self) {}
+    }
+
+    /// 从暂存脚本文本取 `req: "<uuid>"`（sendResult 的请求 id）。
+    fn extract_req_id(js: &str) -> Option<String> {
+        let needle = "req: \"";
+        let start = js.find(needle)? + needle.len();
+        let rest = &js[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    /// 在私有 bus 上注册 mock `/Scripting`，构造一个只走 Scripting 通道的
+    /// 合成器（无 Wayland 协议、无 X11；KWin 5 口径避免 v6 回读路径）。
+    async fn scripting_compositor(
+        bus: &TestBus,
+        mock: ScriptingMock,
+    ) -> (KWinCompositor, zbus::Connection) {
+        let client = bus.connect().await;
+        let bridge = KWinBridge::with_connection(client)
+            .await
+            .expect("KWinBridge on private bus");
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at("/Scripting", ScriptingIface { mock: mock.clone() })
+            .await
+            .expect("register /Scripting");
+        server
+            .object_server()
+            .at("/1", ScriptIface { mock: mock.clone() })
+            .await
+            .expect("register v5 script instance");
+        server
+            .object_server()
+            .at("/Scripting/Script1", ScriptIface { mock: mock.clone() })
+            .await
+            .expect("register v6 script instance");
+        let name =
+            zbus::names::WellKnownName::try_from("org.kde.KWin".to_owned()).expect("bus name");
+        server.request_name(name).await.expect("claim org.kde.KWin");
+        let mut compositor = KWinCompositor::for_test(bridge, Some(true)).await;
+        compositor.version = KWinVersion {
+            full: "5.27.0".into(),
+            major: crate::version::KWinMajor::V5,
+        };
+        (compositor, server)
+    }
+
+    fn scripting_window_id(native: &str) -> WindowId {
+        WindowId {
+            native_id: native.to_string(),
+            de_type: DesktopEnvironment::KDE,
+        }
+    }
+
+    fn scripting_window_json(id: &str, minimized: bool) -> Value {
+        json!({
+            "id": id,
+            "title": "Firefox",
+            "appId": "firefox",
+            "pid": 4242,
+            "geometry": {"x": 1, "y": 2, "width": 300, "height": 200},
+            "frameGeometry": {"x": 10, "y": 20, "width": 800, "height": 600},
+            "minimized": minimized,
+            "maximized": false,
+            "fullscreen": false,
+            "desktop": 2,
+            "desktopFile": "firefox.desktop",
+            "windowType": "normal",
+            "keepAbove": true
+        })
+    }
+
+    fn monitor_json() -> Value {
+        json!([{
+            "id": "DP-1",
+            "name": "DP-1",
+            "geometry": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "scale": 1.0,
+            "isPrimary": true
+        }])
+    }
+
+    #[tokio::test]
+    async fn scripting_list_windows_maps_window_fields() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+        mock.push(json!([
+            scripting_window_json("uuid-1", false),
+            json!({"title": "no id — must be skipped"})
+        ]));
+
+        let windows = compositor.list_windows().await.expect("windows");
+        assert_eq!(windows.len(), 1, "entries without an id are skipped");
+        let w = &windows[0];
+        assert_eq!(w.id.native_id, "uuid-1");
+        assert_eq!(w.id.de_type, DesktopEnvironment::KDE);
+        assert_eq!(w.title, "Firefox");
+        assert_eq!(w.app_id, "firefox");
+        assert_eq!(w.pid, 4242);
+        assert_eq!(
+            w.frame_geometry,
+            Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(w.states, vec![WindowState::Normal]);
+        assert_eq!(
+            w.workspace_id.as_ref().map(|ws| ws.native_id.as_str()),
+            Some("2")
+        );
+        assert_eq!(w.stacking_order, 0);
+        assert_eq!(w.desktop_file.as_deref(), Some("firefox.desktop"));
+        assert!(w.keep_above);
+    }
+
+    #[tokio::test]
+    async fn scripting_active_window_and_missing_info() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+        mock.push(scripting_window_json("uuid-active", false));
+        let active = compositor
+            .get_active_window()
+            .await
+            .expect("active query")
+            .expect("some window");
+        assert_eq!(active.id.native_id, "uuid-active");
+
+        // 无窗口时 get_window_info 报 WindowNotFound。
+        mock.push(json!([]));
+        let err = compositor
+            .get_window_info(&scripting_window_id("uuid-missing"))
+            .await
+            .map(|_| ())
+            .expect_err("missing window");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn scripting_focus_reports_script_op_failure() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+        mock.push(json!({"success": true}));
+        compositor
+            .focus_window(&scripting_window_id("uuid-1"))
+            .await
+            .expect("focus");
+
+        mock.push(json!({"success": false, "error": "no such window"}));
+        let err = compositor
+            .focus_window(&scripting_window_id("uuid-1"))
+            .await
+            .map(|_| ())
+            .expect_err("op failure must surface");
+        assert!(
+            err.to_string().contains("no such window"),
+            "script error text must reach the caller: {err}"
+        );
+    }
+
+    fn scripting_window_json_at(id: &str, x: i32, y: i32) -> Value {
+        json!([{
+            "id": id,
+            "title": "Firefox",
+            "appId": "firefox",
+            "pid": 4242,
+            "geometry": {"x": x, "y": y, "width": 800, "height": 600},
+            "frameGeometry": {"x": x, "y": y, "width": 800, "height": 600},
+            "minimized": false,
+            "maximized": false,
+            "fullscreen": false,
+            "desktop": 0
+        }])
+    }
+
+    #[tokio::test]
+    async fn scripting_move_validates_landing_against_monitor_layout() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (mut compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+        // v6 才做落点回读：基准几何 / move 结果 / 落地几何 / 显示器布局。
+        compositor.version = KWinVersion {
+            full: "6.0.0".into(),
+            major: crate::version::KWinMajor::V6,
+        };
+
+        mock.push(scripting_window_json_at("uuid-1", 10, 20));
+        mock.push(json!({"success": true}));
+        mock.push(scripting_window_json_at("uuid-1", 100, 200));
+        mock.push(monitor_json());
+        compositor
+            .move_window(&scripting_window_id("uuid-1"), 100, 200)
+            .await
+            .expect("on-screen move");
+
+        // 落地在屏外：必须报 off-screen 而不是静默成功。
+        mock.push(scripting_window_json_at("uuid-1", 10, 20));
+        mock.push(json!({"success": true}));
+        mock.push(scripting_window_json_at("uuid-1", 99_999_999, 99_999_999));
+        mock.push(monitor_json());
+        let err = compositor
+            .move_window(&scripting_window_id("uuid-1"), 99_999_999, 99_999_999)
+            .await
+            .map(|_| ())
+            .expect_err("off-screen landing must fail");
+        assert!(
+            err.to_string().contains("off-screen"),
+            "diagnostic must name off-screen: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scripting_resize_maximize_close_and_set_geometry() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+        let id = scripting_window_id("uuid-1");
+
+        mock.push(json!({"success": true}));
+        compositor
+            .resize_window(&id, 640, 480)
+            .await
+            .expect("resize");
+
+        mock.push(json!({"success": true}));
+        compositor.maximize_window(&id).await.expect("maximize");
+
+        mock.push(json!({"success": true}));
+        compositor.close_window(&id).await.expect("close");
+
+        mock.push(json!({"success": true}));
+        compositor
+            .set_window_geometry(
+                &id,
+                Rect {
+                    x: 5,
+                    y: 6,
+                    width: 700,
+                    height: 500,
+                },
+            )
+            .await
+            .expect("set geometry");
+    }
+
+    #[tokio::test]
+    async fn scripting_minimize_reads_back_state() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+        let id = scripting_window_id("uuid-1");
+
+        // 操作成功 + 回读显示已最小化。
+        mock.push(json!({"success": true}));
+        mock.push(json!([scripting_window_json("uuid-1", true)]));
+        compositor.minimize_window(&id).await.expect("minimize");
+
+        // 操作成功但回读仍还原 → no-op 必须报错（不能吞成成功）。
+        mock.push(json!({"success": true}));
+        for _ in 0..=KWinCompositor::READBACK_RETRIES {
+            mock.push(json!([scripting_window_json("uuid-1", false)]));
+        }
+        let err = compositor
+            .minimize_window(&id)
+            .await
+            .map(|_| ())
+            .expect_err("unconfirmed minimize must fail");
+        assert!(
+            matches!(err, AgentShellError::DBus(_)),
+            "expected compositor no-op error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scripting_workspaces_and_monitors_map_fields() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock.clone()).await;
+
+        mock.push(json!([
+            {"id": "0", "name": "Desktop 1", "number": 1, "isActive": true},
+            {"id": "1", "name": "Desktop 2", "number": 2, "isActive": false}
+        ]));
+        let workspaces = compositor.list_workspaces().await.expect("workspaces");
+        assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0].id.native_id, "0");
+        assert_eq!(workspaces[0].name, "Desktop 1");
+        assert_eq!(workspaces[0].number, 1);
+        assert!(workspaces[0].is_active);
+        assert!(!workspaces[1].is_active);
+
+        mock.push(json!({"success": true}));
+        compositor
+            .activate_workspace(&workspaces[1].id)
+            .await
+            .expect("activate workspace");
+
+        mock.push(json!({"success": true}));
+        compositor
+            .move_window_to_workspace(&scripting_window_id("uuid-1"), &workspaces[0].id)
+            .await
+            .expect("move to workspace");
+
+        mock.push(monitor_json());
+        let monitors = compositor.list_monitors().await.expect("monitors");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].id.native_id, "DP-1");
+        assert_eq!(monitors[0].name, "DP-1");
+        assert_eq!(
+            monitors[0].geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert!(monitors[0].is_primary);
+    }
+
+    /// 每一步都有上限：D-Bus 激活/挂死的服务会让测试永不返回，门禁不能因此挂住。
+    async fn step<T>(name: &'static str, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), fut)
+            .await
+            .unwrap_or_else(|_| panic!("step `{name}` timed out"))
+    }
+
+    #[tokio::test]
+    async fn scripting_probe_and_plugin_lifecycle() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let name =
+            zbus::names::WellKnownName::try_from("org.kde.KWin".to_owned()).expect("bus name");
+        step("claim", conn.request_name(name))
+            .await
+            .expect("claim org.kde.KWin");
+
+        // /Scripting 存在但不广告 Scripting 接口：判确证缺失。
+        struct Dummy;
+        #[zbus::interface(name = "com.example.Dummy")]
+        impl Dummy {
+            fn ping(&self) {}
+        }
+        step(
+            "register dummy",
+            conn.object_server().at("/Scripting", Dummy),
+        )
+        .await
+        .expect("register dummy");
+        let err = step(
+            "interface not advertised",
+            crate::dbus_bridge::probe_scripting(&conn),
+        )
+        .await
+        .expect_err("interface not advertised");
+        assert!(
+            matches!(err, KWinError::ScriptingUnavailable(_)),
+            "expected ScriptingUnavailable, got {err:?}"
+        );
+
+        // 正常桥接：探测通过，插件装载状态与卸载可经总线查询。
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (_compositor, _server) = scripting_compositor(&bus, mock).await;
+        let client = bus.connect().await;
+        step("probe ok", crate::dbus_bridge::probe_scripting(&client))
+            .await
+            .expect("probe with Scripting advertised");
+        let (path, staged) = step(
+            "load script",
+            crate::dbus_bridge::load_script_via(
+                &client,
+                "work();",
+                false,
+                "agent-shell-event-monitor",
+            ),
+        )
+        .await
+        .expect("load script");
+        assert_eq!(path, "/1", "KWin 5 script object path");
+        assert!(
+            step(
+                "isScriptLoaded",
+                crate::dbus_bridge::event_monitor_loaded(&client, "agent-shell-event-monitor")
+            )
+            .await
+            .expect("isScriptLoaded"),
+            "mock reports the fixed plugin name as loaded"
+        );
+        assert!(
+            step(
+                "unloadScript",
+                crate::dbus_bridge::unload_event_monitor(&client, "agent-shell-event-monitor")
+            )
+            .await
+            .expect("unloadScript"),
+            "unload reports an instance was removed"
+        );
+        drop(staged);
+    }
+
+    #[tokio::test]
+    async fn scripting_health_and_doctor_report_channel() {
+        let bus = TestBus::start().await;
+        let mock = ScriptingMock::default();
+        let (compositor, _server) = scripting_compositor(&bus, mock).await;
+        let lines = compositor.doctor_lines();
+        assert!(
+            lines.iter().any(|l| l.to_lowercase().contains("scripting")),
+            "doctor must report the scripting channel: {lines:?}"
+        );
+        assert!(
+            matches!(compositor.health().await, ComponentHealth::Degraded(_)),
+            "no wayland protocol channel means degraded"
+        );
+    }
 }

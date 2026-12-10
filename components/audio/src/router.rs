@@ -242,6 +242,12 @@ mod tests {
                 available,
             }
         }
+
+        /// 记录一次方法调用（用于断言路由落点）。
+        fn note_call(&self) {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     #[async_trait]
@@ -270,8 +276,7 @@ mod tests {
     #[async_trait]
     impl AudioServerComponent for FakeServer {
         async fn get_volume(&self) -> Result<AudioState> {
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_call();
             Ok(AudioState {
                 volume: 0.5,
                 muted: false,
@@ -284,28 +289,38 @@ mod tests {
         }
 
         async fn set_mute(&self, _: bool) -> Result<()> {
+            self.note_call();
             Ok(())
         }
 
         async fn list_audio_devices(&self) -> Result<Vec<AudioDevice>> {
-            Ok(vec![])
+            self.note_call();
+            Ok(vec![AudioDevice {
+                name: format!("{}-device", self.tag),
+                description: self.tag.to_string(),
+                volume: 0.5,
+                muted: false,
+                is_default: true,
+                device_type: agent_shell_core::services::AudioDeviceType::Sink,
+            }])
         }
 
         async fn set_default_sink(&self, _: &str) -> Result<()> {
+            self.note_call();
             Ok(())
         }
     }
 
     struct FakeDeWrapper {
         exists: AtomicBool,
-        server: FakeServer,
+        server: std::sync::Arc<FakeServer>,
     }
 
     impl FakeDeWrapper {
         fn new(exists: bool) -> Self {
             Self {
                 exists: AtomicBool::new(exists),
-                server: FakeServer::new("dde-audio", true),
+                server: std::sync::Arc::new(FakeServer::new("dde-audio", true)),
             }
         }
     }
@@ -321,7 +336,7 @@ mod tests {
         }
 
         fn inner(&self) -> &dyn AudioServerComponent {
-            &self.server
+            self.server.as_ref()
         }
     }
 
@@ -382,5 +397,166 @@ mod tests {
             None,
         );
         assert_eq!(router.health().await, ComponentHealth::Unavailable);
+    }
+
+    #[test]
+    fn channel_strings_and_debug_expose_router_identity() {
+        assert_eq!(
+            AudioChannel::DeWrapper("org.deepin.dde.Audio1").as_str(),
+            "de-wrapper"
+        );
+        assert_eq!(AudioChannel::PipeWireCli.as_str(), "pipewire-cli");
+        assert_eq!(AudioChannel::PulseAudioCli.as_str(), "pulseaudio-cli");
+
+        let with_wrapper = DePriorityRouter::new(
+            BackendKind::Dde,
+            fallback(),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(FakeDeWrapper::new(true))),
+        );
+        assert_eq!(
+            format!("{with_wrapper:?}"),
+            "DePriorityRouter { de: Dde, has_de_wrapper: true }"
+        );
+        let without_wrapper = DePriorityRouter::new(
+            BackendKind::Gnome,
+            fallback(),
+            AudioChannel::PipeWireCli,
+            None,
+        );
+        assert_eq!(
+            format!("{without_wrapper:?}"),
+            "DePriorityRouter { de: Gnome, has_de_wrapper: false }"
+        );
+    }
+
+    #[test]
+    fn backend_and_last_channel_follow_construction() {
+        let pulse = DePriorityRouter::new(
+            BackendKind::Kde,
+            fallback(),
+            AudioChannel::PulseAudioCli,
+            None,
+        );
+        assert_eq!(pulse.backend(), BackendKind::Kde);
+        assert_eq!(pulse.last_channel(), AudioChannel::PulseAudioCli);
+
+        let pipewire = DePriorityRouter::new(
+            BackendKind::Tty,
+            fallback(),
+            AudioChannel::PipeWireCli,
+            None,
+        );
+        assert_eq!(pipewire.backend(), BackendKind::Tty);
+        assert_eq!(pipewire.last_channel(), AudioChannel::PipeWireCli);
+    }
+
+    #[test]
+    fn de_channel_without_wrapper_reports_unknown_de() {
+        // 通道码 2 表示最近一次命中 DE 封装；无封装时只能如实报 unknown-de。
+        let router = DePriorityRouter {
+            de: BackendKind::Dde,
+            fallback: fallback(),
+            de_wrapper: None,
+            last_channel: std::sync::atomic::AtomicU8::new(2),
+        };
+        assert_eq!(router.last_channel(), AudioChannel::DeWrapper("unknown-de"));
+    }
+
+    #[tokio::test]
+    async fn desktop_component_metadata_and_availability() {
+        let router = DePriorityRouter::new(
+            BackendKind::Kde,
+            fallback(),
+            AudioChannel::PipeWireCli,
+            None,
+        );
+        assert_eq!(router.name(), "DePriorityRouter");
+        assert_eq!(router.component_type(), ComponentType::AudioServer);
+        assert!(router.is_available());
+
+        // 公共实现不可用但 DE 封装在位 → 仍可用。
+        let with_de = DePriorityRouter::new(
+            BackendKind::Dde,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(FakeDeWrapper::new(true))),
+        );
+        assert!(with_de.is_available());
+
+        // 两者都没有 → 不可用。
+        let neither = DePriorityRouter::new(
+            BackendKind::Tty,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PipeWireCli,
+            None,
+        );
+        assert!(!neither.is_available());
+    }
+
+    #[tokio::test]
+    async fn health_prefers_service_wrapper_over_unavailable_fallback() {
+        let router = DePriorityRouter::new(
+            BackendKind::Dde,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(FakeDeWrapper::new(true))),
+        );
+        assert_eq!(router.health().await, ComponentHealth::Healthy);
+
+        // 封装存在但服务不在位：健康度继承公共实现。
+        let router = DePriorityRouter::new(
+            BackendKind::Dde,
+            Box::new(FakeServer::new("down", false)),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(FakeDeWrapper::new(false))),
+        );
+        assert_eq!(router.health().await, ComponentHealth::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn mutations_route_through_de_wrapper_and_record_channel() {
+        let wrapper = FakeDeWrapper::new(true);
+        let de_server = std::sync::Arc::clone(&wrapper.server);
+        let router = DePriorityRouter::new(
+            BackendKind::Dde,
+            fallback(),
+            AudioChannel::PipeWireCli,
+            Some(Box::new(wrapper)),
+        );
+
+        router.set_mute(true).await.unwrap();
+        router.set_default_sink("alsa_output.test").await.unwrap();
+        let devices = router.list_audio_devices().await.unwrap();
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "dde-audio-device");
+        assert_eq!(
+            de_server.calls.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "set_mute / set_default_sink / list_audio_devices all reached the wrapper"
+        );
+        assert_eq!(
+            router.last_channel(),
+            AudioChannel::DeWrapper("org.deepin.dde.Audio1")
+        );
+    }
+
+    #[tokio::test]
+    async fn mutations_fall_back_when_de_service_absent() {
+        let router = DePriorityRouter::new(
+            BackendKind::Dde,
+            fallback(),
+            AudioChannel::PulseAudioCli,
+            Some(Box::new(FakeDeWrapper::new(false))),
+        );
+
+        router.set_mute(true).await.unwrap();
+        router.set_default_sink("alsa_output.test").await.unwrap();
+        let devices = router.list_audio_devices().await.unwrap();
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "PipeWireAudioServer-device");
+        assert_eq!(router.last_channel(), AudioChannel::PulseAudioCli);
     }
 }

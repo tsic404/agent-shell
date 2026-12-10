@@ -49,4 +49,17 @@ mod tests {
             .file_type()
             .is_socket());
     }
+
+    #[test]
+    fn describe_file_type_names_fifo_as_non_regular() {
+        use std::ffi::CString;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pipe");
+        let c = CString::new(fifo.to_string_lossy().as_bytes()).expect("cstring");
+        // SAFETY: `c` 是有效 NUL 结尾路径；mkfifo 只创建文件系统对象。
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        let meta = std::fs::symlink_metadata(&fifo).expect("fifo metadata");
+        assert_eq!(describe_file_type(&meta.file_type()), "non-regular file");
+    }
 }

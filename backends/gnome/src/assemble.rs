@@ -167,3 +167,49 @@ fn assemble_clipboard(session: SessionType) -> Option<Box<dyn ClipboardComponent
     };
     Some(Box::new(WlClipboard::with_session(kind)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_slot_follows_the_session_kind() {
+        for (session, expected) in [
+            (SessionType::Wayland, SessionKind::Wayland),
+            (SessionType::X11, SessionKind::X11),
+        ] {
+            let clipboard = assemble_clipboard(session).expect("clipboard is always present");
+            assert_eq!(clipboard.name(), "wl-x-clipboard");
+            assert_eq!(clipboard.is_available(), expected != SessionKind::Unknown);
+        }
+    }
+
+    #[tokio::test]
+    async fn assembly_keeps_deterministic_slots() {
+        let backend = GnomeBackend::new(SessionType::X11);
+        let registry = backend.assemble().await.expect("assembly");
+        // 剪贴板/外观/启动器由装配矩阵无条件填充；显示布局固定 None。
+        assert!(registry.clipboard.is_some());
+        assert_eq!(
+            registry.clipboard.as_ref().expect("clipboard").name(),
+            "wl-x-clipboard"
+        );
+        assert!(registry.appearance.is_some());
+        assert!(registry.launcher.is_some());
+        assert!(registry.display_layout.is_none());
+    }
+
+    #[tokio::test]
+    async fn wayland_assembly_keeps_deterministic_slots() {
+        let backend = GnomeBackend::new(SessionType::Wayland);
+        let registry = backend.assemble().await.expect("assembly");
+        assert!(registry.clipboard.is_some());
+        assert_eq!(
+            registry.clipboard.as_ref().expect("clipboard").name(),
+            "wl-x-clipboard"
+        );
+        assert!(registry.appearance.is_some());
+        assert!(registry.launcher.is_some());
+        assert!(registry.display_layout.is_none());
+    }
+}

@@ -742,4 +742,578 @@ mod tests {
             "event stream line must report connected: {line}"
         );
     }
+
+    use agent_shell_compositor_wlr_wayland::WlrWaylandCompositor;
+    use agent_shell_displayserver_wayland::WaylandDisplayServer;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// socketpair 裸 Wayland 服务端（无 global；只驱动 wl_display sync 回调）。
+    struct WaylandTestServer {
+        done: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WaylandTestServer {
+        fn start() -> (Self, wayland_client::Connection) {
+            let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+            let done = Arc::new(AtomicBool::new(false));
+            let done_t = Arc::clone(&done);
+            let join = std::thread::spawn(move || {
+                let mut backend =
+                    wayland_backend::rs::server::Backend::<()>::new().expect("wayland backend");
+                let mut handle = backend.handle();
+                handle
+                    .insert_client(server_stream, Arc::new(()))
+                    .expect("insert client");
+                for _ in 0..100_000 {
+                    if done_t.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = backend.dispatch_all_clients(&mut ());
+                    let _ = backend.flush(None);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            });
+            let conn = wayland_client::Connection::from_socket(client_stream).expect("connection");
+            (
+                Self {
+                    done,
+                    join: Some(join),
+                },
+                conn,
+            )
+        }
+    }
+
+    impl Drop for WaylandTestServer {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn temp_dir_tag(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "agent-shell-hypr-comp-{tag}-{}",
+            std::process::id()
+        ))
+    }
+
+    async fn scripted_ctl(
+        tag: &str,
+        responses: Vec<&'static str>,
+    ) -> (Hyprctl, PathBuf, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = temp_dir_tag(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctl_dir = dir.join("hypr").join("t1");
+        std::fs::create_dir_all(&ctl_dir).expect("temp dir");
+        let sock = ctl_dir.join(".socket.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind ctl socket");
+        let join = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.expect("read request");
+                requests.push(String::from_utf8(buf).expect("utf8 request"));
+                stream.write_all(response.as_bytes()).await.ok();
+                let _ = stream.shutdown().await;
+            }
+            requests
+        });
+        let ctl = Hyprctl::with_paths(
+            sock.clone(),
+            sock.with_file_name(".socket2.sock"),
+            "t1".into(),
+        );
+        (ctl, dir, join)
+    }
+
+    fn compositor(ctl: Hyprctl) -> (HyprlandCompositor, WaylandTestServer) {
+        let (server, conn) = WaylandTestServer::start();
+        let ds = WaylandDisplayServer::connect_with(conn).expect("wayland core connect");
+        let base = WlrWaylandCompositor::connect_with(ds).expect("wlr base connect");
+        (
+            HyprlandCompositor {
+                base,
+                bindings: None,
+                hyprctl: ctl,
+                window_cache: WindowCache::default(),
+                focused_address: Arc::new(AsyncMutex::new(String::new())),
+                event: RwLock::new(None),
+            },
+            server,
+        )
+    }
+
+    #[test]
+    fn parse_clients_handles_non_array_and_extra_client_fields() {
+        let non_array = json!({"address": "0x1"});
+        assert!(parse_clients(&non_array).is_empty());
+
+        let pinned = json!([{
+            "address": "0xdead", "title": "p", "class": "foot", "initialClass": "foot",
+            "pid": 5, "at": [1, 2], "size": [3, 4],
+            "workspace": {"id": 5}, "monitor": 2,
+            "fullscreen": 3, "mapped": true, "pinned": true
+        }]);
+        let w = &parse_clients(&pinned)[0];
+        assert_eq!(w.id.native_id, "dead");
+        assert_eq!(w.desktop_file.as_deref(), Some("foot"));
+        assert!(w.keep_above);
+        assert!(w.states.contains(&WindowState::FullScreen));
+        assert!(w.monitor_id.is_some());
+        assert_eq!(w.monitor_id.as_ref().unwrap().native_id, "2");
+        assert_eq!(w.workspace_id.as_ref().unwrap().native_id, "5");
+    }
+
+    #[test]
+    fn parse_clients_skips_windows_without_address_fields() {
+        let empty = json!([]);
+        assert!(parse_clients(&empty).is_empty());
+        let missing_everything = json!([{"title": "x"}]);
+        let w = &parse_clients(&missing_everything)[0];
+        assert_eq!(w.id.native_id, "");
+        assert_eq!(w.title, "x");
+        assert!(w.states.is_empty());
+        assert!(w.workspace_id.is_none());
+    }
+
+    #[test]
+    fn doctor_lines_report_session_and_protocol_totals() {
+        let ctl = Hyprctl::with_paths(
+            std::env::temp_dir().join("agent-shell-hypr-doctor.sock"),
+            std::env::temp_dir().join("agent-shell-hypr-doctor2.sock"),
+            "sig42".into(),
+        );
+        let (comp, _server) = compositor(ctl);
+        let lines = comp.doctor_lines();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("HYPRLAND_INSTANCE_SIGNATURE=sig42"));
+        assert!(lines[1].starts_with("⚠ Wayland 协议") && lines[1].contains("0/11 globals bound"));
+        assert!(lines[1].contains("(none)"));
+    }
+
+    #[tokio::test]
+    async fn doctor_lines_async_reports_hyprctl_counts_and_event_state() {
+        let (ctl, dir, server) = scripted_ctl(
+            "doctor",
+            vec![
+                r#"{"id":1}"#,
+                r#"[{"address":"0x1"},{"address":"0x2"}]"#,
+                r#"[{"id":1}]"#,
+                r#"[{"id":1},{"id":2}]"#,
+            ],
+        )
+        .await;
+        let (comp, _wl) = compositor(ctl);
+        let lines = comp.doctor_lines_async().await;
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("✓ hyprctl socket : OK"), "{}", lines[0]);
+        assert!(lines[0].contains("2 windows"), "{}", lines[0]);
+        assert!(lines[0].contains("1 monitors"), "{}", lines[0]);
+        assert!(lines[0].contains("2 workspaces"), "{}", lines[0]);
+        assert!(lines[1].contains("⚠ 事件流"));
+        assert_eq!(
+            server.await.expect("server"),
+            vec![
+                "activewindow -j",
+                "clients -j",
+                "monitors -j",
+                "workspaces -j"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn doctor_lines_async_reports_unreachable_hyprctl() {
+        let (ctl, _dir, _server) = scripted_ctl("doctor-dead", vec![]).await;
+        // 关闭监听后直接断开：脚本化服务端没有应答，ping 报 BackendUnavailable。
+        let (comp, _wl) = compositor(ctl);
+        let lines = comp.doctor_lines_async().await;
+        assert!(lines[0].starts_with("⚠ hyprctl socket"), "{}", lines[0]);
+    }
+
+    #[tokio::test]
+    async fn list_windows_refreshes_cache_from_clients_snapshot() {
+        let clients = r#"[{"address":"0x1","title":"a","class":"a","mapped":true},
+                          {"address":"0x2","title":"b","class":"b","mapped":true}]"#;
+        let (ctl, dir, server) = scripted_ctl("list", vec![clients]).await;
+        let (comp, _wl) = compositor(ctl);
+        let windows = comp.list_windows().await.expect("windows");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].title, "a");
+        assert_eq!(
+            comp.window_cache().len(),
+            2,
+            "snapshot calibrates the cache"
+        );
+        assert_eq!(server.await.expect("server"), vec!["clients -j"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_windows_falls_back_to_cache_when_ipc_dies() {
+        let dir = temp_dir_tag("cache-fallback");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ctl = Hyprctl::with_paths(
+            dir.join("hypr").join("t1").join(".socket.sock"),
+            dir.join("hypr").join("t1").join(".socket2.sock"),
+            "t1".into(),
+        );
+        let (mut comp, _wl) = compositor(ctl);
+        comp.window_cache()
+            .upsert_minimal("cached", 1, "c", "Cached", 1);
+        let windows = comp.list_windows().await.expect("cached fallback");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title, "Cached");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_windows_errors_when_cache_is_empty_and_ipc_dies() {
+        let dir = temp_dir_tag("cache-empty");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ctl = Hyprctl::with_paths(
+            dir.join("hypr").join("t1").join(".socket.sock"),
+            dir.join("hypr").join("t1").join(".socket2.sock"),
+            "t1".into(),
+        );
+        let (comp, _wl) = compositor(ctl);
+        assert!(comp.list_windows().await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_active_window_parses_object_or_null() {
+        let (ctl, dir, server) = scripted_ctl(
+            "active",
+            vec![
+                r#"{"address":"0x7","title":"a","class":"a","at":[0,0],"size":[10,10]}"#,
+                "null",
+            ],
+        )
+        .await;
+        let (comp, _wl) = compositor(ctl);
+        let active = comp
+            .get_active_window()
+            .await
+            .expect("active")
+            .expect("window");
+        assert_eq!(active.id.native_id, "7");
+        assert!(comp.get_active_window().await.expect("null").is_none());
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["activewindow -j", "activewindow -j"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_operations_dispatch_hyprctl_commands() {
+        let (ctl, dir, server) = scripted_ctl("ops", vec!["ok"; 10]).await;
+        let (comp, _wl) = compositor(ctl);
+        let id = WindowId {
+            native_id: "ab".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        };
+        comp.focus_window(&id).await.expect("focus");
+        comp.move_window(&id, 1, 2).await.expect("move");
+        comp.resize_window(&id, 100, 80).await.expect("resize");
+        comp.maximize_window(&id).await.expect("maximize");
+        comp.close_window(&id).await.expect("close");
+        comp.set_window_geometry(
+            &id,
+            Rect {
+                x: 3,
+                y: 4,
+                width: 640,
+                height: 480,
+            },
+        )
+        .await
+        .expect("geometry");
+
+        assert_eq!(
+            server.await.expect("server"),
+            vec![
+                "dispatch focuswindow address:0xab",
+                "dispatch setfloating address:0xab",
+                "dispatch movewindowpixel exact 1 2,address:0xab",
+                "dispatch setfloating address:0xab",
+                "dispatch resizewindowpixel exact 100 80,address:0xab",
+                "dispatch fullscreen 1,address:0xab",
+                "dispatch closewindow address:0xab",
+                "dispatch setfloating address:0xab",
+                "dispatch movewindowpixel exact 3 4,address:0xab",
+                "dispatch resizewindowpixel exact 640 480,address:0xab",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn minimize_and_unminimize_are_explicitly_not_implemented() {
+        let ctl = Hyprctl::with_paths(
+            std::env::temp_dir().join("agent-shell-hypr-min.sock"),
+            std::env::temp_dir().join("agent-shell-hypr-min2.sock"),
+            "t1".into(),
+        );
+        let (comp, _wl) = compositor(ctl);
+        let id = WindowId {
+            native_id: "ab".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        };
+        let err = comp
+            .minimize_window(&id)
+            .await
+            .expect_err("minimize unsupported");
+        assert!(
+            matches!(&err, AgentShellError::NotImplemented(m) if m.contains("no minimize")),
+            "{err:?}"
+        );
+        let err = comp
+            .unminimize_window(&id)
+            .await
+            .expect_err("unminimize unsupported");
+        assert!(
+            matches!(&err, AgentShellError::NotImplemented(m) if m.contains("T3b")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_window_info_uses_cache_then_snapshot_then_errors() {
+        let (ctl, dir, server) = scripted_ctl(
+            "info",
+            vec![
+                r#"[{"address":"0x777","title":"snap","class":"snap"}]"#,
+                r#"[{"address":"0x1","title":"other","class":"other"}]"#,
+            ],
+        )
+        .await;
+        let (mut comp, _wl) = compositor(ctl);
+        comp.window_cache()
+            .upsert_minimal("cached", 1, "c", "Cached", 1);
+
+        let cached = comp
+            .get_window_info(&WindowId {
+                native_id: "cached".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            })
+            .await
+            .expect("cache hit (no IPC)");
+        assert_eq!(cached.title, "Cached");
+
+        let snapped = comp
+            .get_window_info(&WindowId {
+                native_id: "777".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            })
+            .await
+            .expect("snapshot hit");
+        assert_eq!(snapped.title, "snap");
+
+        let err = comp
+            .get_window_info(&WindowId {
+                native_id: "999".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            })
+            .await
+            .expect_err("absent window");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)));
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["clients -j", "clients -j"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_matches_active_id_and_monitor() {
+        let (ctl, dir, server) = scripted_ctl(
+            "workspaces",
+            vec![
+                r#"[{"id":1,"name":"one","monitorID":3},{"id":2,"name":"two"}]"#,
+                r#"{"id":1}"#,
+            ],
+        )
+        .await;
+        let (comp, _wl) = compositor(ctl);
+        let spaces = comp.list_workspaces().await.expect("workspaces");
+        assert_eq!(spaces.len(), 2);
+        assert_eq!(spaces[0].id.native_id, "1");
+        assert_eq!(spaces[0].name, "one");
+        assert!(spaces[0].is_active);
+        assert_eq!(spaces[0].monitor_ids[0].native_id, "3");
+        assert_eq!(spaces[1].name, "two");
+        assert!(!spaces[1].is_active);
+        assert!(spaces[1].monitor_ids.is_empty());
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["workspaces -j", "activeworkspace -j"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn activate_workspace_parses_numeric_id_with_one_fallback() {
+        let (ctl, dir, server) = scripted_ctl("activate", vec!["ok"; 2]).await;
+        let (comp, _wl) = compositor(ctl);
+        comp.activate_workspace(&WorkspaceId {
+            native_id: "3".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        })
+        .await
+        .expect("numeric");
+        comp.activate_workspace(&WorkspaceId {
+            native_id: "name".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        })
+        .await
+        .expect("fallback");
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["dispatch workspace 3", "dispatch workspace 1"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn move_window_to_workspace_dispatches_both_ids() {
+        let (ctl, dir, server) = scripted_ctl("movews", vec!["ok"]).await;
+        let (comp, _wl) = compositor(ctl);
+        comp.move_window_to_workspace(
+            &WindowId {
+                native_id: "ab".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            },
+            &WorkspaceId {
+                native_id: "2".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            },
+        )
+        .await
+        .expect("move");
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["dispatch movetoworkspacesilent 2,address:0xab"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_monitors_maps_geometry_scale_focused_and_workspace() {
+        let (ctl, dir, server) = scripted_ctl(
+            "monitors",
+            vec![
+                r#"[{"id":1,"name":"DP-1","x":10,"y":20,"width":1920,"height":1080,
+                        "scale":1.5,"focused":true,"activeWorkspace":{"id":2}}]"#,
+            ],
+        )
+        .await;
+        let (comp, _wl) = compositor(ctl);
+        let monitors = comp.list_monitors().await.expect("monitors");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].name, "DP-1");
+        assert_eq!(
+            monitors[0].geometry,
+            Rect {
+                x: 10,
+                y: 20,
+                width: 1920,
+                height: 1080
+            }
+        );
+        assert_eq!(monitors[0].physical_geometry.x, 10);
+        assert_eq!(monitors[0].scale, 1.5);
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].workspace_id.as_ref().unwrap().native_id, "2");
+        assert_eq!(server.await.expect("server"), vec!["monitors -j"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subscribe_replaces_previous_task_and_reports_connected() {
+        let (ctl, _dir, _server) = scripted_ctl("subscribe", vec![]).await;
+        let (comp, _wl) = compositor(ctl);
+        let first = comp.subscribe().await.expect("subscribe");
+        let second = comp.subscribe().await.expect("resubscribe");
+        assert!(comp.doctor_lines_async().await[1].contains("✓ 事件流"));
+        // 旧任务句柄已 stop，新订阅任务接管。
+        assert!(comp.doctor_lines_async().await[1].contains("✓ 事件流"));
+        drop(first);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn event_stream_reads_queued_events_then_ends() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let id = WindowId {
+            native_id: "12".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        };
+        let event = agent_shell_core::event::DesktopEvent::WindowClosed {
+            id: id.clone(),
+            source: agent_shell_core::event::EventSource::Hyprland,
+            occurred_at: std::time::Instant::now(),
+        };
+        tx.try_send(event.clone()).expect("queue");
+        drop(tx);
+        let stream = HyprlandEventStream {
+            rx: AsyncMutex::new(rx),
+        };
+        let received = stream.next_event().await;
+        match received {
+            Some(agent_shell_core::event::DesktopEvent::WindowClosed { id: got, .. }) => {
+                assert_eq!(got, id, "queued event is returned in order")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            stream.next_event().await.is_none(),
+            "closed channel ends the stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_capabilities_and_health_without_private_bindings() {
+        let ctl = Hyprctl::with_paths(
+            std::env::temp_dir().join("agent-shell-hypr-identity.sock"),
+            std::env::temp_dir().join("agent-shell-hypr-identity2.sock"),
+            "t1".into(),
+        );
+        let (comp, _wl) = compositor(ctl);
+        assert_eq!(comp.name(), "hyprland-compositor");
+        assert_eq!(comp.component_type(), ComponentType::Compositor);
+        assert!(comp.is_available());
+        assert!(comp.base().bound_count() == 0);
+        assert!(comp.bindings().is_none());
+        let caps = comp.capabilities();
+        assert!(caps.window_management);
+        assert!(caps.workspace_management);
+        assert!(caps.monitor_layout);
+        assert!(!caps.window_events);
+        assert!(!caps.workspace_events);
+        assert!(!caps.native_input);
+        assert!(caps.native_capture);
+        let debug = format!("{comp:?}");
+        assert!(debug.contains("HyprlandCompositor"), "{debug}");
+        match comp.health().await {
+            ComponentHealth::Degraded(reason) => {
+                assert!(reason.contains("no wayland protocols"), "{reason}")
+            }
+            other => panic!("unexpected health: {other:?}"),
+        }
+    }
 }

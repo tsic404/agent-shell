@@ -91,4 +91,10 @@ mod tests {
         let s = ImeSession::new();
         assert!(s.list_engines().contains(&"libpinyin".to_string()));
     }
+
+    #[test]
+    fn default_session_starts_without_engine() {
+        let s = ImeSession::default();
+        assert!(s.current_engine().is_none());
+    }
 }

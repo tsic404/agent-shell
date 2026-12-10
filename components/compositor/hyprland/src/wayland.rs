@@ -202,4 +202,50 @@ mod tests {
         // flush_queue 对测试态（无队列）必须是无害 no-op。
         assert!(b.flush_queue().is_ok());
     }
+
+    #[test]
+    fn protocol_version_ranges_are_valid_ranges_at_interface_top() {
+        use wayland_client::Proxy as _;
+        for (lo, hi) in [
+            protocol_versions::TOPLEVEL_EXPORT,
+            protocol_versions::FOCUS_GRAB,
+            protocol_versions::GLOBAL_SHORTCUTS,
+            protocol_versions::TOPLEVEL_MAPPING,
+        ] {
+            assert!(lo >= 1 && hi >= lo, "invalid range {lo}..={hi}");
+        }
+        // 上界必须精确等于接口规范最高版本（bind 在取 min 前断言越界 panic）。
+        assert_eq!(
+            protocol_versions::TOPLEVEL_EXPORT.1,
+            HyprlandToplevelExportManagerV1::interface().version
+        );
+        assert_eq!(
+            protocol_versions::FOCUS_GRAB.1,
+            HyprlandFocusGrabManagerV1::interface().version
+        );
+        assert_eq!(
+            protocol_versions::GLOBAL_SHORTCUTS.1,
+            HyprlandGlobalShortcutsManagerV1::interface().version
+        );
+        assert_eq!(
+            protocol_versions::TOPLEVEL_MAPPING.1,
+            HyprlandToplevelMappingManagerV1::interface().version
+        );
+    }
+
+    #[test]
+    fn inert_state_is_debug_printable_and_bindings_report_all_unbound() {
+        let state_debug = format!("{:?}", HyprlandState);
+        assert!(state_debug.contains("HyprlandState"), "{state_debug}");
+
+        let bindings = HyprlandBindings::default();
+        assert_eq!(bindings.bound_count(), 0);
+        assert!(bindings.toplevel_export.is_none());
+        assert!(bindings.focus_grab.is_none());
+        assert!(bindings.global_shortcuts.is_none());
+        assert!(bindings.toplevel_mapping.is_none());
+        assert!(bindings.bind_failures.is_empty());
+        let debug = format!("{bindings:?}");
+        assert!(debug.contains("HyprlandBindings"), "{debug}");
+    }
 }

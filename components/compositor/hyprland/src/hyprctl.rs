@@ -67,7 +67,11 @@ impl Hyprctl {
 
     /// 测试注入路径构造（socket 探测单测用）。
     #[cfg(test)]
-    fn with_paths(socket_path: PathBuf, event_socket_path: PathBuf, his: String) -> Self {
+    pub(crate) fn with_paths(
+        socket_path: PathBuf,
+        event_socket_path: PathBuf,
+        his: String,
+    ) -> Self {
         Self {
             socket_path,
             event_socket_path,
@@ -348,5 +352,290 @@ mod tests {
         );
         let r = ctl.request("clients -j").await;
         assert!(r.is_err());
+    }
+
+    /// 脚本化 UDS 服务端：每次 accept 读完整请求（客户端 shutdown 写端后
+    /// EOF），回写预设应答。返回客户端、请求记录任务与临时目录。
+    async fn scripted_server(
+        tag: &str,
+        responses: Vec<&'static str>,
+    ) -> (Hyprctl, tokio::task::JoinHandle<Vec<String>>, PathBuf) {
+        let (dir, his) = temp_his(tag);
+        let sock = dir.join("hypr").join(&his).join(".socket.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind scripted socket");
+        let join = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.expect("read request");
+                requests.push(String::from_utf8(buf).expect("utf8 request"));
+                stream.write_all(response.as_bytes()).await.ok();
+                let _ = stream.shutdown().await;
+            }
+            requests
+        });
+        let ctl = Hyprctl::with_paths(sock.clone(), sock.with_file_name(".socket2.sock"), his);
+        (ctl, join, dir)
+    }
+
+    #[tokio::test]
+    async fn json_commands_send_dash_j_and_parse_replies() {
+        let (ctl, server, dir) = scripted_server(
+            "json",
+            vec![
+                r#"[{"address":"0x1"}]"#,
+                r#"[{"name":"DP-1"}]"#,
+                r#"[{"id":1}]"#,
+                r#"{"tag":"v0.40"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(ctl.clients().await.expect("clients")[0]["address"], "0x1");
+        assert_eq!(ctl.monitors().await.expect("monitors")[0]["name"], "DP-1");
+        assert_eq!(ctl.workspaces().await.expect("workspaces")[0]["id"], 1);
+        assert_eq!(ctl.version().await.expect("version")["tag"], "v0.40");
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["clients -j", "monitors -j", "workspaces -j", "version -j"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_keyword_require_ok_reply() {
+        let (ctl, server, dir) = scripted_server("ok", vec!["ok\n", "ok"]).await;
+        ctl.dispatch("workspace 2").await.expect("dispatch ok");
+        ctl.set_keyword("misc:focus_follows_mouse 1")
+            .await
+            .expect("keyword ok");
+        assert_eq!(
+            server.await.expect("server"),
+            vec![
+                "dispatch workspace 2",
+                "/keyword misc:focus_follows_mouse 1"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rejected_dispatch_retries_then_reports_shell_text() {
+        let (ctl, server, dir) = scripted_server("reject", vec!["invalid dispatcher"]).await;
+        let err = ctl.dispatch("nope").await.expect_err("rejected dispatch");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("rejected") && m.contains("invalid dispatcher")),
+            "{err:?}"
+        );
+        let requests = server.await.expect("server");
+        assert_eq!(requests, vec!["dispatch nope"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn window_commands_encode_addresses_and_coordinates() {
+        let (ctl, server, dir) = scripted_server("window", vec!["ok"; 7]).await;
+        ctl.focus_window("abc123").await.expect("focus");
+        ctl.move_window("abc123", 10, 20).await.expect("move");
+        ctl.resize_window("abc123", 800, 600).await.expect("resize");
+        ctl.close_window("abc123").await.expect("close");
+        ctl.activate_workspace(3).await.expect("workspace");
+        assert_eq!(
+            server.await.expect("server"),
+            vec![
+                "dispatch focuswindow address:0xabc123",
+                "dispatch setfloating address:0xabc123",
+                "dispatch movewindowpixel exact 10 20,address:0xabc123",
+                "dispatch setfloating address:0xabc123",
+                "dispatch resizewindowpixel exact 800 600,address:0xabc123",
+                "dispatch closewindow address:0xabc123",
+                "dispatch workspace 3",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ping_uses_activewindow_and_bad_json_is_backend_unavailable() {
+        let (ctl, server, dir) = scripted_server("ping", vec!["{\"id\":1}"]).await;
+        let ms = ctl.ping_ms().await.expect("ping");
+        assert!(ms >= 0.0, "{ms}");
+        assert_eq!(server.await.expect("server"), vec!["activewindow -j"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (ctl, server, dir) = scripted_server("badjson", vec!["not-json"]).await;
+        let err = ctl.request("clients -j").await.expect_err("bad JSON");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("bad json")),
+            "{err:?}"
+        );
+        assert_eq!(server.await.expect("server"), vec!["clients -j"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn connect_failures_exhaust_retries_as_backend_unavailable() {
+        let (dir, his) = temp_his("connect-fail");
+        let ctl = Hyprctl::with_paths(
+            dir.join("hypr").join(&his).join(".socket.sock"),
+            dir.join("hypr").join(&his).join(".socket2.sock"),
+            his,
+        );
+        let err = ctl.request("clients -j").await.expect_err("no listener");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("connect")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvScope {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvScope {
+        async fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let guard = ENV_LOCK.lock().await;
+            let saved = vars
+                .iter()
+                .map(|(key, _)| (*key, std::env::var_os(key)))
+                .collect();
+            for (key, value) in vars {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self {
+                _guard: guard,
+                saved,
+            }
+        }
+    }
+
+    impl Drop for EnvScope {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// `new()` 把会话环境映射成 `$XDG_RUNTIME_DIR/hypr/<HIS>/.socket(.2).sock`。
+    #[tokio::test]
+    async fn new_builds_socket_paths_from_session_env() {
+        let (dir, his) = temp_his("new-env");
+        let runtime = dir.to_str().expect("temp dir is UTF-8");
+        let _env = EnvScope::new(&[
+            ("HYPRLAND_INSTANCE_SIGNATURE", Some(his.as_str())),
+            ("XDG_RUNTIME_DIR", Some(runtime)),
+        ])
+        .await;
+
+        let ctl = Hyprctl::new().expect("new() in a Hyprland session env");
+        assert_eq!(
+            ctl.socket_path(),
+            dir.join("hypr").join(&his).join(".socket.sock").as_path()
+        );
+        assert_eq!(
+            ctl.event_socket_path(),
+            dir.join("hypr").join(&his).join(".socket2.sock").as_path()
+        );
+        assert_eq!(ctl.instance_signature(), his);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 有 HIS 但缺 `XDG_RUNTIME_DIR`：明确报 BackendUnavailable，不猜路径。
+    #[tokio::test]
+    async fn new_without_runtime_dir_is_backend_unavailable() {
+        let _env = EnvScope::new(&[
+            ("HYPRLAND_INSTANCE_SIGNATURE", Some("t1")),
+            ("XDG_RUNTIME_DIR", None),
+        ])
+        .await;
+
+        let err = Hyprctl::new().expect_err("XDG_RUNTIME_DIR is absent");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("XDG_RUNTIME_DIR")),
+            "{err:?}"
+        );
+    }
+
+    /// 非 UTF-8 应答：读取失败必须归一到 `hyprctl read:`，并按 REQUEST_RETRIES
+    /// 重连重试到上限（首次 + 2 次 = 3 次连接）。
+    #[tokio::test]
+    async fn invalid_utf8_reply_is_read_error_after_retries() {
+        let (dir, his) = temp_his("bad-utf8");
+        let sock = dir.join("hypr").join(&his).join(".socket.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
+        let server = tokio::spawn(async move {
+            let mut commands = Vec::new();
+            for _ in 0..=REQUEST_RETRIES {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.expect("read command");
+                commands.push(String::from_utf8_lossy(&buf).into_owned());
+                stream.write_all(b"\xff\xfe").await.expect("bad utf8 reply");
+                let _ = stream.shutdown().await;
+            }
+            commands
+        });
+
+        let ctl = Hyprctl::with_paths(sock.clone(), sock.with_file_name(".socket2.sock"), his);
+        let err = ctl.request("clients -j").await.expect_err("invalid UTF-8");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.starts_with("hyprctl read:") && m.contains("UTF-8")),
+            "{err:?}"
+        );
+        assert_eq!(
+            server.await.expect("server"),
+            vec!["clients -j"; REQUEST_RETRIES + 1],
+            "each failed attempt must reconnect and resend the command"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 对端在写之前关闭：写失败必须归一到 `hyprctl write:`（不 panic、不误判
+    /// 为成功），并按 REQUEST_RETRIES 重试到上限。
+    #[tokio::test]
+    async fn closed_peer_is_write_error_after_retries() {
+        let (dir, his) = temp_his("write-fail");
+        let sock = dir.join("hypr").join(&his).join(".socket.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind");
+        let server = tokio::spawn(async move {
+            let mut accepts = 0usize;
+            for _ in 0..=REQUEST_RETRIES {
+                let (stream, _) = listener.accept().await.expect("accept");
+                // 不读就关：对端消失，后续写必然 EPIPE（载荷大于 socket 缓冲）。
+                drop(stream);
+                accepts += 1;
+            }
+            accepts
+        });
+
+        let ctl = Hyprctl::with_paths(sock.clone(), sock.with_file_name(".socket2.sock"), his);
+        // 4 MiB 远超 AF_UNIX 发送缓冲：写必然阻塞到对端关闭后报错。
+        let payload = "x".repeat(4 * 1024 * 1024);
+        let err = ctl.request(&payload).await.expect_err("peer closed");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.starts_with("hyprctl write:")),
+            "{err:?}"
+        );
+        assert_eq!(
+            server.await.expect("server"),
+            REQUEST_RETRIES + 1,
+            "each failed attempt must reconnect"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

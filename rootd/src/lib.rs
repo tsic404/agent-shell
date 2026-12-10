@@ -2557,4 +2557,361 @@ mod tests {
         assert!(!is_whitelisted("Reboot"));
         assert!(!is_whitelisted("Shutdown"));
     }
+
+    // ── 包管理器命令构造（纯函数，全部前端） ──
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn apt_package_commands() {
+        let pkgs = vec!["vim".to_string(), "curl".to_string()];
+        let apt = PackageManager::Apt;
+        assert_eq!(
+            apt.install_cmd(&pkgs),
+            strings(&["apt-get", "install", "-y", "vim", "curl"])
+        );
+        assert_eq!(
+            apt.remove_cmd(&pkgs),
+            strings(&["apt-get", "remove", "-y", "vim", "curl"])
+        );
+        assert_eq!(apt.update_cmd(&[]), strings(&["apt-get", "upgrade", "-y"]));
+        assert_eq!(
+            apt.update_cmd(&pkgs),
+            strings(&["apt-get", "install", "-y", "--only-upgrade", "vim", "curl"])
+        );
+        assert_eq!(apt.refresh_cmd(), strings(&["apt-get", "update"]));
+    }
+
+    #[test]
+    fn dnf_package_commands() {
+        let pkgs = vec!["vim".to_string()];
+        let dnf = PackageManager::Dnf;
+        assert_eq!(
+            dnf.install_cmd(&pkgs),
+            strings(&["dnf", "install", "-y", "vim"])
+        );
+        assert_eq!(
+            dnf.remove_cmd(&pkgs),
+            strings(&["dnf", "remove", "-y", "vim"])
+        );
+        assert_eq!(dnf.update_cmd(&[]), strings(&["dnf", "upgrade", "-y"]));
+        assert_eq!(
+            dnf.update_cmd(&pkgs),
+            strings(&["dnf", "upgrade", "-y", "vim"])
+        );
+        assert_eq!(dnf.refresh_cmd(), strings(&["dnf", "makecache"]));
+    }
+
+    #[test]
+    fn pacman_package_commands() {
+        let pkgs = vec!["vim".to_string()];
+        let pacman = PackageManager::Pacman;
+        assert_eq!(
+            pacman.install_cmd(&pkgs),
+            strings(&["pacman", "-S", "--noconfirm", "vim"])
+        );
+        assert_eq!(
+            pacman.remove_cmd(&pkgs),
+            strings(&["pacman", "-R", "--noconfirm", "vim"])
+        );
+        assert_eq!(
+            pacman.update_cmd(&[]),
+            strings(&["pacman", "-Syu", "--noconfirm"])
+        );
+        assert_eq!(
+            pacman.update_cmd(&pkgs),
+            strings(&["pacman", "-S", "--noconfirm", "--needed", "vim"])
+        );
+        assert_eq!(pacman.refresh_cmd(), strings(&["pacman", "-Sy"]));
+    }
+
+    #[test]
+    fn flatpak_package_commands() {
+        let pkgs = vec!["org.gimp.GIMP".to_string()];
+        let flatpak = PackageManager::Flatpak;
+        assert_eq!(
+            flatpak.install_cmd(&pkgs),
+            strings(&["flatpak", "install", "-y", "--system", "org.gimp.GIMP"])
+        );
+        assert_eq!(
+            flatpak.remove_cmd(&pkgs),
+            strings(&["flatpak", "uninstall", "-y", "--system", "org.gimp.GIMP"])
+        );
+        assert_eq!(
+            flatpak.update_cmd(&[]),
+            strings(&["flatpak", "update", "-y", "--system"])
+        );
+        assert_eq!(
+            flatpak.update_cmd(&pkgs),
+            strings(&["flatpak", "update", "-y", "--system", "org.gimp.GIMP"])
+        );
+        assert_eq!(
+            flatpak.refresh_cmd(),
+            strings(&["flatpak", "update", "--appstream"])
+        );
+    }
+
+    #[test]
+    fn detect_package_manager_reports_an_installed_frontend() {
+        let detected = detect_package_manager();
+        let binaries = [
+            (PackageManager::Apt, "/usr/bin/apt-get"),
+            (PackageManager::Dnf, "/usr/bin/dnf"),
+            (PackageManager::Pacman, "/usr/bin/pacman"),
+            (PackageManager::Flatpak, "/usr/bin/flatpak"),
+        ];
+        match detected {
+            Some(pm) => {
+                let path = binaries
+                    .iter()
+                    .find(|(candidate, _)| *candidate == pm)
+                    .map(|(_, path)| *path)
+                    .expect("all PackageManager variants covered");
+                assert!(
+                    Path::new(path).exists(),
+                    "detected {pm:?} but {path} is absent"
+                );
+            }
+            None => {
+                for (pm, path) in binaries {
+                    assert!(
+                        !Path::new(path).exists(),
+                        "{pm:?} frontend present at {path} but not detected"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn package_install_queues_job_for_detected_frontend() {
+        let guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        set_job_runner(&guard, fake_success_runner);
+        let result = package_op("PackageInstall", &[json!(["demo-package"])]);
+        match detect_package_manager() {
+            Some(pm) => {
+                let v = result.expect("package install must queue a job");
+                assert_eq!(v["pm"], format!("{pm:?}"));
+                let id = v["job_id"].as_str().expect("job id");
+                let state = wait_job_done(id);
+                assert!(state.success, "injected runner reports success");
+                assert_eq!(state.method, "PackageInstall");
+            }
+            None => assert_eq!(result.unwrap_err(), "no package manager available"),
+        }
+        clear_job_runner(&guard);
+    }
+
+    #[test]
+    fn package_remove_and_update_select_matching_commands() {
+        let guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        set_job_runner(&guard, fake_success_runner);
+        let Some(_) = detect_package_manager() else {
+            clear_job_runner(&guard);
+            return;
+        };
+        for method in ["PackageRemove", "PackageUpdate"] {
+            let v = package_op(method, &[json!(["demo-package"])])
+                .unwrap_or_else(|e| panic!("{method}: {e}"));
+            let id = v["job_id"].as_str().expect("job id");
+            let state = wait_job_done(id);
+            assert!(state.success, "{method} must complete via injected runner");
+            assert_eq!(state.method, method);
+        }
+        clear_job_runner(&guard);
+    }
+
+    #[test]
+    fn package_op_rejects_unknown_method_and_invalid_names() {
+        let err = package_op("PackageUpgrade", &[json!(["vim"])]).unwrap_err();
+        assert!(
+            err.contains("unknown package method") || err == "no package manager available",
+            "{err}"
+        );
+        let err = package_op("PackageInstall", &[json!(["bad name!"])]).unwrap_err();
+        assert!(err.contains("illegal character in package name"), "{err}");
+    }
+
+    #[test]
+    fn package_refresh_queues_job_for_detected_frontend() {
+        let guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        set_job_runner(&guard, fake_success_runner);
+        let result = package_refresh();
+        match detect_package_manager() {
+            Some(pm) => {
+                let v = result.expect("refresh must queue a job");
+                assert_eq!(v["pm"], format!("{pm:?}"));
+                let id = v["job_id"].as_str().expect("job id");
+                assert_eq!(wait_job_done(id).method, "PackageRefresh");
+            }
+            None => assert_eq!(result.unwrap_err(), "no package manager available"),
+        }
+        clear_job_runner(&guard);
+    }
+
+    #[test]
+    fn default_job_runner_reports_spawn_failure() {
+        let (success, code, stderr) =
+            default_job_runner("agent-shell-definitely-not-a-real-binary", &[]);
+        assert!(!success);
+        assert_eq!(code, None);
+        assert!(stderr.starts_with("spawn failed:"), "{stderr}");
+    }
+
+    #[test]
+    fn spawn_package_job_without_program_marks_job_failed() {
+        let _guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        let id = job_create("PackageInstall");
+        spawn_package_job(id.clone(), "PackageInstall".to_string(), Vec::new());
+        let state = wait_job_done(&id);
+        assert!(state.done);
+        assert!(!state.success);
+        assert_eq!(state.method, "PackageInstall");
+    }
+
+    #[test]
+    fn service_control_rejects_unknown_method_after_unit_validation() {
+        let err = service_control("ServiceBogus", &[json!("nginx.service")]).unwrap_err();
+        assert!(err.contains("unknown service method"), "{err}");
+    }
+
+    #[test]
+    fn sysctl_set_rejects_illegal_values_before_execution() {
+        let slot = CommandSlot::new();
+        for value in [json!("bad value"), json!("semi;colon"), json!("\u{0}")] {
+            let err = sysctl_set(&[json!("kernel.hostname"), value], &slot).unwrap_err();
+            assert!(err.contains("illegal character in sysctl value"), "{err}");
+        }
+    }
+
+    #[test]
+    fn sysctl_set_serializes_scalar_values_before_spawn() {
+        // 已取消的命令槽让 run_command 在 spawn 前返回：覆盖值类型分支而不真的执行 sysctl。
+        let slot = CommandSlot::new();
+        slot.cancel();
+        for value in [json!("newhost"), json!(42), json!(true)] {
+            let err = sysctl_set(&[json!("kernel.hostname"), value], &slot).unwrap_err();
+            assert!(err.contains("cancelled before spawn"), "{err}");
+        }
+    }
+
+    #[test]
+    fn sysctl_key_validation_rejects_uppercase() {
+        let err = validate_sysctl_key("Kernel.Hostname").unwrap_err();
+        assert!(err.contains("illegal character in sysctl key"), "{err}");
+    }
+
+    #[test]
+    fn journal_args_cover_until_dmesg_and_grep() {
+        let filter = parse_filter(
+            r#"{"unit":"nginx.service","priority":"err","since":"-1h","until":"now","boot":true,"dmesg":true,"grep":"timeout","limit":5}"#,
+        );
+        let args = build_journal_args(&filter);
+        assert_eq!(
+            args,
+            strings(&[
+                "--unit=nginx.service",
+                "--priority=err",
+                "--since=-1h",
+                "--until=now",
+                "--boot",
+                "--dmesg",
+                "--grep",
+                "timeout",
+                "--lines=5",
+            ])
+        );
+    }
+
+    #[test]
+    fn journal_query_rejects_non_object_filter() {
+        let err = journal_query(&[json!("[]")], &CommandSlot::new()).unwrap_err();
+        assert_eq!(err, "journal filter must be a JSON object");
+    }
+
+    #[test]
+    fn mount_path_validation_rules() {
+        assert_eq!(
+            validate_mount_path("", "device").unwrap_err(),
+            "device path must not be empty"
+        );
+        assert_eq!(
+            validate_mount_path(&"/".repeat(4097), "target").unwrap_err(),
+            "target path too long"
+        );
+        assert!(validate_mount_path("/tmp/\0evil", "target")
+            .unwrap_err()
+            .contains("null byte"));
+        assert!(validate_mount_path("relative/path", "device")
+            .unwrap_err()
+            .contains("must be absolute"));
+        assert!(validate_mount_path("/mnt/../etc", "target")
+            .unwrap_err()
+            .contains("traversal"));
+        assert!(validate_mount_path("/dev/sda1", "device").is_ok());
+    }
+
+    #[test]
+    fn mount_fstype_and_option_validation_rules() {
+        assert_eq!(validate_fstype("").unwrap_err(), "fstype must not be empty");
+        assert_eq!(
+            validate_fstype(&"x".repeat(65)).unwrap_err(),
+            "fstype too long"
+        );
+        assert!(validate_fstype("ext4;rm")
+            .unwrap_err()
+            .contains("illegal character in fstype"));
+        assert!(validate_fstype("ext4").is_ok());
+
+        assert_eq!(
+            validate_mount_option(&"a".repeat(257)).unwrap_err(),
+            "mount option too long"
+        );
+        assert!(validate_mount_option("ro;exec")
+            .unwrap_err()
+            .contains("illegal character in mount option"));
+        assert!(validate_mount_option("defaults,noatime").is_err());
+        assert!(validate_mount_option("ro").is_ok());
+    }
+
+    #[test]
+    fn process_kill_success_on_live_child_and_failure_on_missing_pid() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let ok = process_kill(&[json!(child.id()), json!(15)]).expect("kill live child");
+        assert_eq!(ok["accepted"], true);
+        let status = child.wait().expect("reap child");
+        assert!(!status.success(), "SIGTERM must terminate the child");
+
+        let err = process_kill(&[json!(i32::MAX), json!(9)]).unwrap_err();
+        assert!(err.contains("failed:"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn child_pidfd_fails_for_reaped_process() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        child.wait().expect("reap true");
+        assert!(child_pidfd(&mut child).is_err());
+    }
+
+    #[test]
+    fn set_token_rejects_oversized_value() {
+        let err = set_token(&[json!("x".repeat(4097))]).unwrap_err();
+        assert_eq!(err, "token too long");
+    }
+
+    #[test]
+    fn polkit_action_for_unknown_method_is_none() {
+        assert_eq!(polkit_action_for("NotARealMethod"), None);
+    }
 }

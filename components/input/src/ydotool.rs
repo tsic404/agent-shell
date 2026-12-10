@@ -230,6 +230,7 @@ impl InputService for YdotoolInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_shell_core::component::ComponentHealth;
     use agent_shell_core::types::{Key, KeyName, ModifierMask};
 
     #[test]
@@ -333,5 +334,123 @@ mod tests {
         let y = YdotoolInput { bin: None };
         let err = y.type_text("hi", 10).await.unwrap_err();
         assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+    }
+
+    /// 假 ydotool：把参数逐行追加到日志；`message` 非空时按失败退出并打印它。
+    fn fake_ydotool(
+        dir: &std::path::Path,
+        log: &std::path::Path,
+        message: Option<&str>,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("ydotool");
+        let mut script = format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display());
+        if let Some(message) = message {
+            script.push_str(&format!("echo \"{message}\"\nexit 1\n"));
+        } else {
+            script.push_str("exit 0\n");
+        }
+        std::fs::write(&path, script).expect("write fake ydotool");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake ydotool");
+        path
+    }
+
+    #[tokio::test]
+    async fn forwards_key_text_pointer_and_scroll_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.log");
+        let y = YdotoolInput {
+            bin: Some(fake_ydotool(dir.path(), &log, None)),
+        };
+        y.send_key(&KeyCombo {
+            keys: vec![Key::Named(KeyName::Return)],
+            modifiers: ModifierMask {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        })
+        .await
+        .expect("send_key");
+        y.type_text("hi", 10).await.expect("type_text");
+        y.mouse_move(5, 6).await.expect("mouse_move");
+        y.mouse_click(MouseButton::Left).await.expect("click");
+        y.mouse_scroll(2, -1).await.expect("scroll");
+        let calls = std::fs::read_to_string(&log).expect("call log");
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            calls,
+            [
+                "key 29:1 28:1 28:0 29:0",
+                "type -d 10 hi",
+                "mousemove -a -x 5 -y 6",
+                "click 0xc0",
+                "click 0xc3",
+                "click 0xc6",
+                "click 0xc6",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_output_is_reported_after_all_retries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.log");
+        let y = YdotoolInput {
+            bin: Some(fake_ydotool(dir.path(), &log, Some("ydotoold not running"))),
+        };
+        let err = y
+            .mouse_click(MouseButton::Right)
+            .await
+            .expect_err("script fails");
+        match err {
+            AgentShellError::Input(m) => {
+                assert!(m.contains("failed after 3 attempts"), "got: {m}");
+                assert!(m.contains("ydotoold not running"), "got: {m}");
+            }
+            other => panic!("expected Input error, got {other:?}"),
+        }
+        let calls = std::fs::read_to_string(&log).expect("call log");
+        assert_eq!(
+            calls.lines().count(),
+            INPUT_RETRIES as usize,
+            "every attempt must be forwarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_reports_probe_result() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.log");
+        let healthy = YdotoolInput {
+            bin: Some(fake_ydotool(dir.path(), &log, None)),
+        };
+        let fail_dir = dir.path().join("fail");
+        std::fs::create_dir(&fail_dir).expect("fail dir");
+        let failing = YdotoolInput {
+            bin: Some(fake_ydotool(&fail_dir, &log, Some("ydotoold not running"))),
+        };
+        if std::path::Path::new("/dev/uinput").exists() {
+            assert_eq!(healthy.health().await, ComponentHealth::Healthy);
+            assert!(
+                matches!(failing.health().await, ComponentHealth::Degraded(m)
+                    if m.contains("ydotoold not running")),
+                "failed --help probe must surface its output"
+            );
+        } else {
+            assert!(
+                matches!(healthy.health().await, ComponentHealth::Degraded(m)
+                    if m.contains("missing")),
+                "no /dev/uinput means ydotool cannot be a candidate"
+            );
+        }
+    }
+
+    #[test]
+    fn click_mask_covers_every_button() {
+        assert_eq!(YdotoolInput::click_mask(MouseButton::Middle), "0xc1");
+        assert_eq!(YdotoolInput::click_mask(MouseButton::Forward), "0xc8");
     }
 }

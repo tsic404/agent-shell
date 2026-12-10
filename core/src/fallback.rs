@@ -248,20 +248,21 @@ mod tests {
     /// `cargo test` 并行运行时仅首个到达的线程成功注册；其余测试的断言
     /// 退化为读取共享缓冲（内容为全部日志行），不会 panic。
     fn tracing_subscriber_guard() {
-        use std::sync::OnceLock;
+        use std::sync::Once;
         use tracing::subscriber::set_global_default;
         use tracing_subscriber::fmt;
 
-        static SUBSCRIBER: OnceLock<()> = OnceLock::new();
-        if SUBSCRIBER.set(()).is_err() {
-            return;
-        }
-        let _ = set_global_default(
-            fmt()
-                .with_max_level(tracing::Level::DEBUG)
-                .with_writer(|| LogWriter)
-                .finish(),
-        );
+        // `Once`（而非 `OnceLock`）保证并发调用者等到 subscriber 真正安装完成，
+        // 否则先到者刚置位、后到者立即返回，日志断言可能读到空缓冲。
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = set_global_default(
+                fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(|| LogWriter)
+                    .finish(),
+            );
+        });
     }
 
     static LOG_CAPTURE: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -286,5 +287,45 @@ mod tests {
 
     fn log_buf() -> &'static Mutex<Vec<String>> {
         &LOG_CAPTURE
+    }
+
+    #[tokio::test]
+    async fn default_chain_is_empty_and_reports_backend_unavailable() {
+        let err = FallbackChain::<()>::default().execute().await.unwrap_err();
+        assert!(matches!(&err, AgentShellError::BackendUnavailable(m) if m == "empty chain"));
+    }
+
+    #[tokio::test]
+    async fn later_step_body_runs_when_primary_fails() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let second = Arc::clone(&counter);
+        let chain: FallbackChain<&'static str> = FallbackChain::new()
+            .step("primary", || async {
+                Err(AgentShellError::BackendUnavailable("down".into()))
+            })
+            .step("secondary", move || {
+                let counter = Arc::clone(&second);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Err(AgentShellError::Input("still down".into()))
+                }
+            });
+
+        let err = run_chain(&chain).await.unwrap_err();
+        assert!(matches!(&err, AgentShellError::Input(m) if m == "still down"));
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn subscriber_guard_is_idempotent_and_log_writer_flushes() {
+        tracing_subscriber_guard();
+        // 第二次调用命中 Once 已完成分支直接返回，不 panic。
+        tracing_subscriber_guard();
+
+        use std::io::Write;
+        let mut writer = LogWriter;
+        writer.write_all(b"flush-probe").expect("write");
+        writer.flush().expect("flush");
+        assert!(captured_logs().contains("flush-probe"));
     }
 }

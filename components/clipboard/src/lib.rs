@@ -249,4 +249,245 @@ mod tests {
             SessionKind::X11
         );
     }
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(String, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))
+            .collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let out = f();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn session_detection_prefers_wayland_then_x11() {
+        with_env(
+            &[
+                ("WAYLAND_DISPLAY", Some("wayland-0")),
+                ("DISPLAY", Some(":0")),
+            ],
+            || assert_eq!(detect_session(), SessionKind::Wayland),
+        );
+        with_env(
+            &[
+                ("WAYLAND_DISPLAY", None),
+                ("WAYLAND_SOCKET", None),
+                ("DISPLAY", Some(":0")),
+            ],
+            || assert_eq!(detect_session(), SessionKind::X11),
+        );
+        with_env(
+            &[
+                ("WAYLAND_DISPLAY", None),
+                ("WAYLAND_SOCKET", None),
+                ("DISPLAY", None),
+            ],
+            || assert_eq!(detect_session(), SessionKind::Unknown),
+        );
+        // WAYLAND_SOCKET（无 WAYLAND_DISPLAY）同样判定为 Wayland。
+        with_env(
+            &[
+                ("WAYLAND_DISPLAY", None),
+                ("WAYLAND_SOCKET", Some("3")),
+                ("DISPLAY", Some(":0")),
+            ],
+            || assert_eq!(detect_session(), SessionKind::Wayland),
+        );
+    }
+
+    #[test]
+    fn default_constructor_matches_detected_session() {
+        with_env(
+            &[
+                ("WAYLAND_DISPLAY", None),
+                ("WAYLAND_SOCKET", None),
+                ("DISPLAY", Some(":9")),
+            ],
+            || assert_eq!(WlClipboard::new().session, detect_session()),
+        );
+    }
+
+    #[tokio::test]
+    async fn run_rejects_unknown_session_without_spawning() {
+        let err = WlClipboard::with_session(SessionKind::Unknown)
+            .run(
+                ("sh", vec!["-c", "exit 0"]),
+                ("sh", vec!["-c", "exit 0"]),
+                None,
+            )
+            .await
+            .expect_err("unknown session has no clipboard tool");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("WAYLAND_DISPLAY or DISPLAY"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_path_returns_stdout_of_selected_backend() {
+        let out = WlClipboard::with_session(SessionKind::Wayland)
+            .run(
+                ("sh", vec!["-c", "printf 'hello clipboard'"]),
+                ("sh", vec!["-c", "printf wrong"]),
+                None,
+            )
+            .await
+            .expect("read succeeds");
+        assert_eq!(out, "hello clipboard");
+    }
+
+    #[tokio::test]
+    async fn write_path_feeds_stdin_and_returns_empty_string() {
+        let out = WlClipboard::with_session(SessionKind::X11)
+            .run(
+                ("sh", vec!["-c", "exit 0"]),
+                ("sh", vec!["-c", "cat >/dev/null"]),
+                Some("payload"),
+            )
+            .await
+            .expect("write succeeds");
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn read_path_surfaces_stderr_on_non_zero_exit() {
+        let err = WlClipboard::with_session(SessionKind::Wayland)
+            .run(
+                ("sh", vec!["-c", "echo boom >&2; exit 3"]),
+                ("sh", vec!["-c", "exit 0"]),
+                None,
+            )
+            .await
+            .expect_err("non-zero exit must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("boom"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_path_reports_exit_status() {
+        let err = WlClipboard::with_session(SessionKind::Wayland)
+            .run(
+                ("sh", vec!["-c", "exit 3"]),
+                ("sh", vec!["-c", "exit 0"]),
+                Some("payload"),
+            )
+            .await
+            .expect_err("non-zero exit must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("exited with"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn missing_binary_is_backend_unavailable() {
+        let err = WlClipboard::with_session(SessionKind::Wayland)
+            .run(
+                ("/nonexistent/agent-shell-clipboard-tool", vec![]),
+                ("sh", vec!["-c", "exit 0"]),
+                None,
+            )
+            .await
+            .expect_err("missing binary must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("/nonexistent/agent-shell-clipboard-tool"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_tool_classifies_exit_status_and_missing_binary() {
+        assert_eq!(
+            probe_tool("sh", &["-c", "exit 0"]).await,
+            ComponentHealth::Healthy
+        );
+        assert_eq!(
+            probe_tool("sh", &["-c", "exit 2"]).await,
+            ComponentHealth::Degraded("sh exited non-zero".into())
+        );
+        let missing = probe_tool("/nonexistent/agent-shell-probe-tool", &[]).await;
+        let ComponentHealth::Degraded(message) = missing else {
+            panic!("missing tool must degrade, got {missing:?}");
+        };
+        assert!(
+            message.contains("/nonexistent/agent-shell-probe-tool"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn components_report_identity_availability_and_session_health() {
+        let wayland = WlClipboard::with_session(SessionKind::Wayland);
+        assert_eq!(wayland.name(), "wl-x-clipboard");
+        assert_eq!(wayland.component_type(), ComponentType::Clipboard);
+        assert!(wayland.is_available());
+
+        let unknown = WlClipboard::with_session(SessionKind::Unknown);
+        assert!(!unknown.is_available());
+
+        let x = XClipboard::new();
+        assert_eq!(x.name(), "x-clipboard");
+        assert_eq!(x.component_type(), ComponentType::Clipboard);
+        assert!(x.is_available());
+        assert_eq!(x.session, SessionKind::X11);
+    }
+
+    #[tokio::test]
+    async fn unknown_session_health_explains_missing_environment() {
+        let health = WlClipboard::with_session(SessionKind::Unknown)
+            .health()
+            .await;
+        let ComponentHealth::Degraded(message) = health else {
+            panic!("unknown session must degrade, got {health:?}");
+        };
+        assert!(message.contains("no graphical session"), "{message}");
+        assert!(
+            message.contains("WAYLAND_DISPLAY/DISPLAY unset"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn x_clipboard_delegates_read_and_write_to_inner_session() {
+        let x = XClipboard(WlClipboard::with_session(SessionKind::Unknown));
+        let err = x.clipboard_read().await.expect_err("no session tool");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        let err = x.clipboard_write("x").await.expect_err("no session tool");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+    }
 }

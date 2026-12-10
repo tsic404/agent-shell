@@ -21,3 +21,8 @@ build/**
 
 # 生成代码：treeland 私有协议由 wayland-scanner 生成，归属上游协议定义。
 **/protocol_gen.rs
+
+# 测试专用：新增单测夹具（私有 bus / 环境作用域 / 进程内假 daemon），只由
+# `#[cfg(test)]` 模块装载。
+cli/src/test_support.rs
+components/a11y/src/testsupport.rs

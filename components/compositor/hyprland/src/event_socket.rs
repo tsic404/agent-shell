@@ -291,4 +291,170 @@ mod tests {
             .is_none());
         assert!(parse_line("garbage-line", &cache, &focus).await.is_none());
     }
+
+    #[test]
+    fn handle_stop_is_idempotent_and_drop_stops() {
+        let handle = EventTaskHandle {
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert!(!handle.is_stopped());
+        handle.stop();
+        handle.stop();
+        assert!(handle.is_stopped());
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn fullscreen_without_focus_is_skipped_and_off_toggle_removes_state() {
+        let (cache, focus) = fixture().await;
+        assert!(
+            parse_line("fullscreen>>1", &cache, &focus).await.is_none(),
+            "empty focus address cannot bind a fullscreen broadcast"
+        );
+
+        cache.upsert_minimal("aa01", 1, "a", "A", 1);
+        cache.set_fullscreen("aa01", true);
+        *focus.lock().await = "aa01".to_string();
+        let off = parse_line("fullscreen>>0", &cache, &focus)
+            .await
+            .expect("fullscreen off");
+        match off {
+            DesktopEvent::FullscreenChanged {
+                enabled, window_id, ..
+            } => {
+                assert!(!enabled);
+                assert_eq!(window_id.unwrap().native_id, "aa01");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!cache
+            .get(&window_id("aa01"))
+            .unwrap()
+            .states
+            .contains(&agent_shell_core::types::WindowState::FullScreen));
+    }
+
+    #[tokio::test]
+    async fn openwindow_defaults_and_uncached_focus_placeholder() {
+        let (cache, focus) = fixture().await;
+        let opened = parse_line("openwindow>>ff02,,,", &cache, &focus)
+            .await
+            .expect("open with defaults");
+        match opened {
+            DesktopEvent::WindowOpened { info, .. } => {
+                assert_eq!(info.id.native_id, "ff02");
+                assert_eq!(info.title, "");
+                assert_eq!(info.app_id, "");
+                assert_eq!(info.workspace_id.unwrap().native_id, "0");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 快照尚未校准的窗口：焦点事件以最小信息构造，不报错也不编造几何。
+        let focused = parse_line("activewindowv2>>deadbeef", &cache, &focus)
+            .await
+            .expect("focus");
+        match focused {
+            DesktopEvent::WindowFocused { info, .. } => {
+                assert_eq!(info.id.native_id, "deadbeef");
+                assert!(info.title.is_empty());
+                assert!(info.states.is_empty());
+                assert_eq!(info.geometry, Rect::default());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn close_of_absent_window_still_emits_closed() {
+        let (cache, focus) = fixture().await;
+        let closed = parse_line("closewindow>>unknown", &cache, &focus)
+            .await
+            .expect("close event");
+        match closed {
+            DesktopEvent::WindowClosed { id, .. } => assert_eq!(id.native_id, "unknown"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_event_without_name_keeps_empty_name() {
+        let (cache, focus) = fixture().await;
+        let changed = parse_line("workspacev2>>7", &cache, &focus)
+            .await
+            .expect("workspace event");
+        match changed {
+            DesktopEvent::WorkspaceChanged { info, .. } => {
+                assert_eq!(info.id.native_id, "7");
+                assert_eq!(info.name, "");
+                assert_eq!(info.number, 0);
+                assert!(info.is_active);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn openwindow_with_empty_address_still_emits_minimal_entry() {
+        let (cache, focus) = fixture().await;
+        let opened = parse_line("openwindow>>", &cache, &focus)
+            .await
+            .expect("open event");
+        match opened {
+            DesktopEvent::WindowOpened { info, .. } => {
+                assert_eq!(info.id.native_id, "");
+                assert_eq!(info.workspace_id.unwrap().native_id, "0");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn event_task_delivers_lines_and_stops_after_flag() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("agent-shell-hypr-event-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("event socket dir");
+        let path = dir.join(".socket2.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind event socket");
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            stream
+                .write_all(b"openwindow>>abc123,2,foot,term\n")
+                .await
+                .expect("write");
+            stream.flush().await.expect("flush");
+            go_rx.await.expect("stop signal");
+            // 未知事件不入通道，但触发一次帧循环让任务看到 stop 旗标后退出。
+            stream.write_all(b"unknown>>x\n").await.expect("write");
+            stream.flush().await.expect("flush");
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let (mut rx, handle) = spawn_event_task(
+            path.clone(),
+            WindowCache::default(),
+            Arc::new(Mutex::new(String::new())),
+        );
+
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("event in time")
+            .expect("event");
+        assert!(matches!(opened, DesktopEvent::WindowOpened { .. }));
+        assert!(rx.try_recv().is_err(), "only one line was queued");
+
+        handle.stop();
+        go_tx.send(()).expect("signal stop");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("stream ends in time");
+        assert!(ended.is_none(), "stop flag must end the event task");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

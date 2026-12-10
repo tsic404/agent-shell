@@ -285,4 +285,193 @@ mod tests {
             Some("portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing")
         );
     }
+
+    struct HandleBackend {
+        name: &'static str,
+        available: bool,
+        health: ComponentHealth,
+    }
+
+    #[async_trait]
+    impl InputService for HandleBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn is_available(&self) -> bool {
+            self.available
+        }
+        async fn health(&self) -> ComponentHealth {
+            self.health.clone()
+        }
+        async fn send_key(&self, _combo: &agent_shell_core::types::KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: agent_shell_core::types::MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn backend(
+        name: &'static str,
+        available: bool,
+        health: ComponentHealth,
+    ) -> Box<dyn InputService> {
+        Box::new(HandleBackend {
+            name,
+            available,
+            health,
+        })
+    }
+
+    #[tokio::test]
+    async fn handle_reports_active_backend_and_component_contract() {
+        let handle = InputComponentHandle::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![backend("fake", true, ComponentHealth::Healthy)],
+        )
+        .await
+        .expect("candidate chain assembles");
+        assert_eq!(handle.backend_name(), Some("fake"));
+        assert_eq!(handle.recovering_backend_name(), None);
+        assert_eq!(handle.desktop_environment(), DesktopEnvironment::GNOME);
+        assert_eq!(handle.dispatcher().active_backend_name(), Some("fake"));
+        assert!(handle.is_available());
+        assert_eq!(handle.name(), "input-dispatcher");
+        assert_eq!(handle.component_type(), ComponentType::Input);
+        assert_eq!(handle.health().await, ComponentHealth::Healthy);
+        assert_eq!(handle.active_backend().await.expect("active"), "fake");
+    }
+
+    #[tokio::test]
+    async fn handle_health_prefixes_degraded_and_stale_backends() {
+        let degraded = InputComponentHandle::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![backend(
+                "fake",
+                true,
+                ComponentHealth::Degraded("warm".into()),
+            )],
+        )
+        .await
+        .expect("candidate chain assembles");
+        assert_eq!(
+            degraded.health().await,
+            ComponentHealth::Degraded("fake: warm".into())
+        );
+
+        let stale = InputComponentHandle::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![backend("fake", true, ComponentHealth::Unavailable)],
+        )
+        .await
+        .expect("candidate chain assembles");
+        assert_eq!(
+            stale.health().await,
+            ComponentHealth::Degraded("fake: selected but unavailable (stale probe?)".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_health_mentions_recovering_preferred_candidate() {
+        let dispatcher = InputDispatcher::from_candidates(vec![
+            backend("libei", true, ComponentHealth::Healthy),
+            backend("uinput", true, ComponentHealth::Healthy),
+        ])
+        .await;
+        dispatcher.test_mark_recovering(1);
+        let handle = InputComponentHandle {
+            dispatcher,
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert_eq!(handle.recovering_backend_name(), Some("uinput"));
+        assert_eq!(
+            handle.health().await,
+            ComponentHealth::Degraded("uinput 待授权确认，当前经 libei 注入".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_without_active_backend_reports_unavailable() {
+        let dispatcher = InputDispatcher::from_candidates(vec![backend(
+            "down",
+            false,
+            ComponentHealth::Healthy,
+        )])
+        .await;
+        let handle = InputComponentHandle {
+            dispatcher,
+            de_type: DesktopEnvironment::Tty,
+        };
+        assert!(!handle.is_available());
+        assert_eq!(handle.backend_name(), None);
+        assert_eq!(handle.health().await, ComponentHealth::Unavailable);
+        let err = handle
+            .active_backend()
+            .await
+            .expect_err("no active backend");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no active backend")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn from_candidates_empty_chain_fails_assembly() {
+        let err = InputComponentHandle::from_candidates(DesktopEnvironment::GNOME, Vec::new())
+            .await
+            .err()
+            .expect("empty chain cannot assemble");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no usable input backend")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_with_native_uses_native_candidate() {
+        let handle = detect_with_native(
+            DesktopEnvironment::Tty,
+            Some(backend("native", true, ComponentHealth::Healthy)),
+        )
+        .await
+        .expect("native candidate assembles the handle");
+        assert_eq!(handle.backend_name(), Some("native"));
+        assert_eq!(handle.desktop_environment(), DesktopEnvironment::Tty);
+    }
+
+    #[tokio::test]
+    async fn detect_with_native_and_desktop_prefers_native_candidate() {
+        let handle = InputComponentHandle::detect_with_native_and_desktop(
+            DesktopEnvironment::GNOME,
+            Some(backend("native", true, ComponentHealth::Healthy)),
+            None,
+        )
+        .await
+        .expect("native candidate keeps the chain usable");
+        assert_eq!(handle.backend_name(), Some("native"));
+    }
+
+    #[tokio::test]
+    async fn detect_with_reason_and_native_keeps_native_chain_without_probe_reason() {
+        let (result, reason) = detect_with_reason_and_native(
+            DesktopEnvironment::Tty,
+            Some(backend("native", true, ComponentHealth::Healthy)),
+            None,
+        )
+        .await;
+        let handle = result.expect("native candidate assembles the handle");
+        assert_eq!(handle.backend_name(), Some("native"));
+        assert_eq!(reason, None, "TTY probe has no diagnosable root cause");
+    }
 }

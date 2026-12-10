@@ -347,4 +347,528 @@ mod tests {
             "a refused primary action must not be reported as a missing action interface: {err}"
         );
     }
+
+    use crate::testsupport::{EnvScope, TestBus};
+    use crate::tree::AtspiRole;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const BUS: &str = "org.test.AtSpi";
+
+    struct MockAction {
+        n_actions: i32,
+        accepts: bool,
+        last_index: Arc<AtomicI32>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Action")]
+    impl MockAction {
+        #[zbus(property, name = "NActions")]
+        fn n_actions(&self) -> i32 {
+            self.n_actions
+        }
+
+        fn do_action(&self, index: i32) -> bool {
+            self.last_index.store(index, Ordering::SeqCst);
+            self.accepts
+        }
+    }
+
+    struct MockComponent {
+        rect: (i32, i32, i32, i32),
+        grabs_focus: bool,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl MockComponent {
+        fn get_extents(&self, _coord_type: u32) -> (i32, i32, i32, i32) {
+            self.rect
+        }
+
+        fn grab_focus(&self) -> bool {
+            self.grabs_focus
+        }
+    }
+
+    struct MockText {
+        count: i32,
+        content: String,
+        seen: Arc<Mutex<(i32, i32)>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.Text")]
+    impl MockText {
+        #[zbus(property, name = "CharacterCount")]
+        fn character_count(&self) -> i32 {
+            self.count
+        }
+
+        fn get_text(&self, start: i32, end: i32) -> String {
+            *self.seen.lock().unwrap() = (start, end);
+            self.content.clone()
+        }
+    }
+
+    struct MockEditableText {
+        accepts: bool,
+        written: Arc<Mutex<Option<String>>>,
+    }
+
+    #[zbus::interface(name = "org.a11y.atspi.EditableText")]
+    impl MockEditableText {
+        fn set_text_contents(&self, contents: &str) -> bool {
+            *self.written.lock().unwrap() = Some(contents.to_string());
+            self.accepts
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPointer {
+        moves: Mutex<Vec<(i32, i32)>>,
+        clicks: Mutex<Vec<MouseButton>>,
+    }
+
+    #[async_trait]
+    impl PointerInput for RecordingPointer {
+        async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
+            self.moves.lock().unwrap().push((x, y));
+            Ok(())
+        }
+
+        async fn mouse_click(&self, button: MouseButton) -> Result<()> {
+            self.clicks.lock().unwrap().push(button);
+            Ok(())
+        }
+    }
+
+    fn element_on(bus: &str, path: &str, states: AtspiState) -> ElementNode {
+        ElementNode {
+            bus_name: bus.into(),
+            path: path.into(),
+            name: "Control".into(),
+            role: AtspiRole {
+                code: 43,
+                name: "push button".into(),
+            },
+            states,
+        }
+    }
+
+    async fn claim(conn: &zbus::Connection, name: &str) {
+        conn.request_name(zbus::names::WellKnownName::try_from(name).unwrap())
+            .await
+            .expect("claim bus name");
+    }
+
+    /// 起一条私有总线并把它同时作为 session 与 a11y bus 注入。
+    async fn bus_and_env() -> (TestBus, EnvScope) {
+        let bus = TestBus::start();
+        let runtime = bus.runtime_dir();
+        let env = EnvScope::new(&[
+            ("DBUS_SESSION_BUS_ADDRESS", Some(bus.address())),
+            ("AT_SPI_BUS_ADDRESS", Some(bus.address())),
+            ("XDG_RUNTIME_DIR", runtime.to_str()),
+        ])
+        .await;
+        (bus, env)
+    }
+
+    #[tokio::test]
+    async fn click_prefers_primary_action_over_pointer() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        let index = Arc::new(AtomicI32::new(-1));
+        server
+            .object_server()
+            .at(
+                "/btn",
+                MockAction {
+                    n_actions: 2,
+                    accepts: true,
+                    last_index: Arc::clone(&index),
+                },
+            )
+            .await
+            .expect("register action");
+        claim(&server, BUS).await;
+
+        let actions = ElementActions::new(AtspiBridge::deferred());
+        let pointer = RecordingPointer::default();
+        actions
+            .click(&element_on(BUS, "/btn", AtspiState(0)), &pointer)
+            .await
+            .expect("action click");
+        assert_eq!(index.load(Ordering::SeqCst), 0, "primary action index");
+        assert!(pointer.moves.lock().unwrap().is_empty());
+        assert!(pointer.clicks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn click_falls_back_to_center_when_action_refuses() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        let index = Arc::new(AtomicI32::new(-1));
+        server
+            .object_server()
+            .at(
+                "/btn",
+                MockAction {
+                    n_actions: 1,
+                    accepts: false,
+                    last_index: Arc::clone(&index),
+                },
+            )
+            .await
+            .expect("register action");
+        server
+            .object_server()
+            .at(
+                "/btn",
+                MockComponent {
+                    rect: (100, 50, 40, 20),
+                    grabs_focus: false,
+                },
+            )
+            .await
+            .expect("register component");
+        claim(&server, BUS).await;
+
+        let actions = ElementActions::new(AtspiBridge::deferred());
+        let pointer = RecordingPointer::default();
+        actions
+            .click(&element_on(BUS, "/btn", AtspiState(0)), &pointer)
+            .await
+            .expect("coordinate fallback");
+        assert_eq!(index.load(Ordering::SeqCst), 0);
+        assert_eq!(*pointer.moves.lock().unwrap(), vec![(120, 60)]);
+        assert_eq!(*pointer.clicks.lock().unwrap(), vec![MouseButton::Left]);
+    }
+
+    #[tokio::test]
+    async fn click_falls_back_when_element_has_no_action_interface() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                "/plain",
+                MockComponent {
+                    rect: (10, 20, 8, 6),
+                    grabs_focus: false,
+                },
+            )
+            .await
+            .expect("register component");
+        claim(&server, BUS).await;
+
+        let pointer = RecordingPointer::default();
+        ElementActions::new(AtspiBridge::deferred())
+            .click(&element_on(BUS, "/plain", AtspiState(0)), &pointer)
+            .await
+            .expect("coordinate fallback");
+        assert_eq!(*pointer.moves.lock().unwrap(), vec![(14, 23)]);
+        assert_eq!(*pointer.clicks.lock().unwrap(), vec![MouseButton::Left]);
+    }
+
+    #[tokio::test]
+    async fn click_rejects_empty_geometry_and_names_the_fallback_cause() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                "/ghost",
+                MockComponent {
+                    rect: (0, 0, 0, 0),
+                    grabs_focus: false,
+                },
+            )
+            .await
+            .expect("register component");
+        let index = Arc::new(AtomicI32::new(-1));
+        server
+            .object_server()
+            .at(
+                "/refuse",
+                MockAction {
+                    n_actions: 1,
+                    accepts: false,
+                    last_index: Arc::clone(&index),
+                },
+            )
+            .await
+            .expect("register action");
+        server
+            .object_server()
+            .at(
+                "/refuse",
+                MockComponent {
+                    rect: (0, 0, 0, 0),
+                    grabs_focus: false,
+                },
+            )
+            .await
+            .expect("register component");
+        claim(&server, BUS).await;
+        let actions = ElementActions::new(AtspiBridge::deferred());
+        let pointer = RecordingPointer::default();
+
+        let err = actions
+            .click(&element_on(BUS, "/ghost", AtspiState(0)), &pointer)
+            .await
+            .expect_err("no usable geometry");
+        assert!(matches!(err, AgentShellError::NotSupported(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("/ghost"), "{message}");
+        assert!(message.contains("no usable geometry"), "{message}");
+        assert!(message.contains("no AT-SPI action interface"), "{message}");
+
+        let err = actions
+            .click(&element_on(BUS, "/refuse", AtspiState(0)), &pointer)
+            .await
+            .expect_err("refused action with no geometry");
+        let message = err.to_string();
+        assert!(
+            message.contains("primary AT-SPI action returned false"),
+            "{message}"
+        );
+        assert!(!message.contains("no AT-SPI action interface"), "{message}");
+        assert!(pointer.moves.lock().unwrap().is_empty());
+        assert!(pointer.clicks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn interface_probes_and_editable_state_are_reported() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                "/action",
+                MockAction {
+                    n_actions: 1,
+                    accepts: true,
+                    last_index: Arc::new(AtomicI32::new(-1)),
+                },
+            )
+            .await
+            .expect("register action");
+        server
+            .object_server()
+            .at(
+                "/text",
+                MockText {
+                    count: 5,
+                    content: "hello".into(),
+                    seen: Arc::new(Mutex::new((0, 0))),
+                },
+            )
+            .await
+            .expect("register text");
+        server
+            .object_server()
+            .at(
+                "/editable",
+                MockEditableText {
+                    accepts: true,
+                    written: Arc::new(Mutex::new(None)),
+                },
+            )
+            .await
+            .expect("register editable text");
+        claim(&server, BUS).await;
+        let actions = ElementActions::new(AtspiBridge::deferred());
+
+        assert!(
+            actions
+                .has_action_interface(&element_on(BUS, "/action", AtspiState(0)))
+                .await
+        );
+        assert!(
+            !actions
+                .has_action_interface(&element_on(BUS, "/text", AtspiState(0)))
+                .await
+        );
+        assert!(
+            actions
+                .has_text_interface(&element_on(BUS, "/text", AtspiState(0)))
+                .await
+        );
+        assert!(
+            !actions
+                .has_text_interface(&element_on(BUS, "/action", AtspiState(0)))
+                .await
+        );
+        assert!(
+            !actions
+                .is_editable(&element_on(BUS, "/editable", AtspiState(0)))
+                .await,
+            "EDITABLE state is required"
+        );
+        assert!(
+            actions
+                .is_editable(&element_on(BUS, "/editable", AtspiState::EDITABLE))
+                .await
+        );
+        assert!(
+            !actions
+                .is_editable(&element_on(BUS, "/action", AtspiState::EDITABLE))
+                .await,
+            "interface is required"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_prefers_grab_focus_then_falls_back_to_action() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                "/direct",
+                MockComponent {
+                    rect: (0, 0, 1, 1),
+                    grabs_focus: true,
+                },
+            )
+            .await
+            .expect("register component");
+        let index = Arc::new(AtomicI32::new(-1));
+        server
+            .object_server()
+            .at(
+                "/fallback",
+                MockComponent {
+                    rect: (0, 0, 1, 1),
+                    grabs_focus: false,
+                },
+            )
+            .await
+            .expect("register component");
+        server
+            .object_server()
+            .at(
+                "/fallback",
+                MockAction {
+                    n_actions: 1,
+                    accepts: true,
+                    last_index: Arc::clone(&index),
+                },
+            )
+            .await
+            .expect("register action");
+        server
+            .object_server()
+            .at(
+                "/unsupported",
+                MockComponent {
+                    rect: (0, 0, 1, 1),
+                    grabs_focus: false,
+                },
+            )
+            .await
+            .expect("register component");
+        claim(&server, BUS).await;
+        let actions = ElementActions::new(AtspiBridge::deferred());
+
+        actions
+            .focus(&element_on(BUS, "/direct", AtspiState(0)))
+            .await
+            .expect("grab focus");
+        actions
+            .focus(&element_on(BUS, "/fallback", AtspiState(0)))
+            .await
+            .expect("action fallback");
+        assert_eq!(index.load(Ordering::SeqCst), 0);
+
+        let err = actions
+            .focus(&element_on(BUS, "/unsupported", AtspiState(0)))
+            .await
+            .expect_err("no focus route");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("GrabFocus unsupported"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_text_reads_character_count_as_full_range() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        let seen = Arc::new(Mutex::new((0, 0)));
+        server
+            .object_server()
+            .at(
+                "/text",
+                MockText {
+                    count: 5,
+                    content: "hello".into(),
+                    seen: Arc::clone(&seen),
+                },
+            )
+            .await
+            .expect("register text");
+        claim(&server, BUS).await;
+        let text = ElementActions::new(AtspiBridge::deferred())
+            .get_text(&element_on(BUS, "/text", AtspiState(0)))
+            .await
+            .expect("get text");
+        assert_eq!(text, "hello");
+        assert_eq!(*seen.lock().unwrap(), (0, 5));
+    }
+
+    #[tokio::test]
+    async fn set_text_requires_editable_state_and_reports_refusal() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        let written = Arc::new(Mutex::new(None));
+        server
+            .object_server()
+            .at(
+                "/editable",
+                MockEditableText {
+                    accepts: true,
+                    written: Arc::clone(&written),
+                },
+            )
+            .await
+            .expect("register editable text");
+        server
+            .object_server()
+            .at(
+                "/refuse",
+                MockEditableText {
+                    accepts: false,
+                    written: Arc::new(Mutex::new(None)),
+                },
+            )
+            .await
+            .expect("register editable text");
+        claim(&server, BUS).await;
+        let actions = ElementActions::new(AtspiBridge::deferred());
+
+        let err = actions
+            .set_text(&element_on(BUS, "/editable", AtspiState(0)), "hi")
+            .await
+            .expect_err("state required");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("is not editable"), "{err}");
+
+        actions
+            .set_text(&element_on(BUS, "/editable", AtspiState::EDITABLE), "hi")
+            .await
+            .expect("set text");
+        assert_eq!(written.lock().unwrap().as_deref(), Some("hi"));
+
+        let err = actions
+            .set_text(&element_on(BUS, "/refuse", AtspiState::EDITABLE), "no")
+            .await
+            .expect_err("refused write");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("SetTextContents returned false"),
+            "{err}"
+        );
+    }
 }

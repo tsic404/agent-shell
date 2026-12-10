@@ -472,6 +472,14 @@ fn parse_brightnessctl_machine_output(out: &str) -> Vec<BrightnessState> {
 mod tests {
     use super::*;
 
+    /// 串行化所有会 fork 的用例：避免并行 spawn 期间的 ETXTBSY 竞态。
+    static FORK_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn fork_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        FORK_GUARD.lock().await
+    }
+    use std::sync::Arc;
+
     /// 不存在的 brightnessctl 路径：覆盖依赖缺失分支，无需真实二进制。
     const MISSING_CTL: &str = "/nonexistent/brightnessctl";
 
@@ -508,6 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_brightnessctl_reports_install_hint_and_tried_fallback() {
+        let _guard = fork_guard().await;
         // 依赖缺失且无 sysfs 背光设备（台式机/VM）：报错须带安装命令与已尝试的
         // 兜底路径，而非裸 "brightnessctl not installed"。
         let dir = tempfile::tempdir().expect("tempdir");
@@ -530,6 +539,7 @@ mod tests {
 
     #[tokio::test]
     async fn sysfs_backlight_read_when_brightnessctl_missing() {
+        let _guard = fork_guard().await;
         // brightnessctl 缺失 → sysfs 兜底读生效：`actual_brightness` 优先于
         // `brightness`，多设备按名称排序输出。
         let dir = tempfile::tempdir().expect("tempdir");
@@ -551,6 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn sysfs_backlight_set_writes_scaled_absolute_value() {
+        let _guard = fork_guard().await;
         // brightnessctl 缺失 → set 落 sysfs `brightness`：50% × 250 = 125。
         let dir = tempfile::tempdir().expect("tempdir");
         let dev = write_device(dir.path(), "amdgpu_bl1", 40, 250);
@@ -566,6 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn sysfs_device_without_readable_brightness_reports_execution_failure() {
+        let _guard = fork_guard().await;
         // 设备已发现（max_brightness 可读）但亮度属性读不出：后端存在仅执行
         // 失败 → 保留读取详情报 BackendError（exit 1），不得退化成 exit 2。
         let dir = tempfile::tempdir().expect("tempdir");
@@ -586,6 +598,7 @@ mod tests {
 
     #[tokio::test]
     async fn sysfs_partial_read_keeps_readable_devices() {
+        let _guard = fork_guard().await;
         // 多设备中单个读取失败（热插拔竞态）不拖垮整体：可读设备照常返回。
         let dir = tempfile::tempdir().expect("tempdir");
         write_device(dir.path(), "intel_backlight", 1200, 2400);
@@ -718,6 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn failing_powerdevil_is_reported_as_execution_failure() {
+        let _guard = fork_guard().await;
         // powerdevil 服务在但调用失败，且 brightnessctl/sysfs 均不可用：
         // 必须报 BackendError（exit 1）并带 powerdevil 根因，不得吞成 exit 2。
         let bus = TestBus::start().await;
@@ -747,6 +761,7 @@ mod tests {
 
     #[tokio::test]
     async fn absent_powerdevil_falls_through_to_install_hint() {
+        let _guard = fork_guard().await;
         // 私有 bus 上无人占用 powerdevil 名（台式机 KDE 无亮度接口同形态）：
         // 该层属「不可用」静默下沉，最终仍是 BackendUnavailable（exit 2）+
         // 安装指引，不因 KDE 层新增分类而变成 exit 1。
@@ -910,5 +925,309 @@ mod tests {
             "Device 'intel_backlight' of class 'backlight':\n\tCurrent brightness: 1200 (50%)\n"
         )
         .is_empty());
+    }
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(String, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))
+            .collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let out = f();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sysfs_root_override_requires_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().to_string_lossy().to_string();
+        with_env(&[(SYSFS_ROOT_ENV, Some(&absolute))], || {
+            assert_eq!(sysfs_root(), dir.path().to_path_buf());
+        });
+        with_env(&[(SYSFS_ROOT_ENV, Some("relative/backlight"))], || {
+            assert_eq!(sysfs_root(), PathBuf::from(SYSFS_BACKLIGHT_ROOT));
+        });
+        with_env(&[(SYSFS_ROOT_ENV, None)], || {
+            assert_eq!(sysfs_root(), PathBuf::from(SYSFS_BACKLIGHT_ROOT));
+        });
+    }
+
+    #[tokio::test]
+    async fn new_keeps_connection_optional_and_defaults_the_cli() {
+        let _guard = fork_guard().await;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agent-shell-brightness-test-bus",
+        );
+        let offline = BrightnessController::new().await;
+        match saved {
+            Some(value) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value),
+            None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+        }
+        assert!(offline.conn.is_none(), "unreachable session bus degrades");
+        assert_eq!(offline.brightnessctl_bin, PathBuf::from("brightnessctl"));
+    }
+
+    struct MockPowerdevil {
+        current: i32,
+        max: i32,
+        set_target: Arc<std::sync::Mutex<Option<i32>>>,
+    }
+
+    #[zbus::interface(name = "org.kde.Solid.PowerManagement.Actions.BrightnessControl")]
+    impl MockPowerdevil {
+        #[zbus(name = "brightness")]
+        fn brightness(&self) -> i32 {
+            self.current
+        }
+
+        #[zbus(name = "brightnessMax")]
+        fn brightness_max(&self) -> i32 {
+            self.max
+        }
+
+        #[zbus(name = "setBrightness")]
+        fn set_brightness(&self, value: i32) {
+            *self.set_target.lock().unwrap() = Some(value);
+        }
+    }
+
+    struct MockPowerdevilWithoutMax;
+
+    #[zbus::interface(name = "org.kde.Solid.PowerManagement.Actions.BrightnessControl")]
+    impl MockPowerdevilWithoutMax {
+        #[zbus(name = "brightness")]
+        fn brightness(&self) -> i32 {
+            100
+        }
+
+        #[zbus(name = "brightnessMax")]
+        fn brightness_max(&self) -> zbus::fdo::Result<i32> {
+            Err(zbus::fdo::Error::UnknownMethod("no brightnessMax".into()))
+        }
+
+        #[zbus(name = "setBrightness")]
+        fn set_brightness(&self, _value: i32) {}
+    }
+
+    async fn spawn_powerdevil<T>(bus: &TestBus, iface: T) -> zbus::Connection
+    where
+        T: zbus::object_server::Interface + Send + Sync + 'static,
+    {
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                "/org/kde/Solid/PowerManagement/Actions/BrightnessControl",
+                iface,
+            )
+            .await
+            .expect("register mock powerdevil");
+        server
+            .request_name(
+                zbus::names::WellKnownName::try_from("org.kde.Solid.PowerManagement").unwrap(),
+            )
+            .await
+            .expect("claim powerdevil name");
+        server
+    }
+
+    #[tokio::test]
+    async fn powerdevil_success_maps_absolute_values_to_percent() {
+        let _guard = fork_guard().await;
+        let bus = TestBus::start().await;
+        let set_target = Arc::new(std::sync::Mutex::new(None));
+        let _server = spawn_powerdevil(
+            &bus,
+            MockPowerdevil {
+                current: 1_200,
+                max: 2_400,
+                set_target: Arc::clone(&set_target),
+            },
+        )
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ctl = controller_on_bus(bus.connect().await, MISSING_CTL, dir.path());
+
+        let states = ctl.get().await.expect("powerdevil get");
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].monitor, "default");
+        assert_eq!(states[0].brightness, 50);
+        assert_eq!(states[0].max_brightness, 100);
+
+        ctl.set(25).await.expect("powerdevil set");
+        assert_eq!(*set_target.lock().unwrap(), Some(600));
+    }
+
+    #[tokio::test]
+    async fn powerdevil_without_max_property_falls_through_to_sysfs() {
+        let _guard = fork_guard().await;
+        let bus = TestBus::start().await;
+        let _server = spawn_powerdevil(&bus, MockPowerdevilWithoutMax).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dev = write_device(dir.path(), "intel_backlight", 1200, 2400);
+        let ctl = controller_on_bus(bus.connect().await, MISSING_CTL, dir.path());
+
+        let states = ctl.get().await.expect("sysfs fallback");
+        assert_eq!(states[0].brightness, 50);
+
+        ctl.set(50).await.expect("sysfs set");
+        assert_eq!(
+            std::fs::read_to_string(dev.join("brightness")).expect("read back"),
+            "1200"
+        );
+    }
+
+    fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[tokio::test]
+    async fn brightnessctl_output_is_parsed_and_set_uses_percent() {
+        let _guard = fork_guard().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("ctl.log");
+        let bin = write_stub(
+            dir.path(),
+            "brightnessctl",
+            &format!(
+                "printf 'intel_backlight,backlight,1200,50%%,2400\\n'\n\
+                 printf '%s\\n' \"$@\" >> {}\nexit 0",
+                log.display()
+            ),
+        );
+        let sysfs = tempfile::tempdir().expect("tempdir");
+        let ctl = controller(bin.to_str().unwrap(), sysfs.path());
+        let states = ctl.get().await.expect("brightnessctl get");
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].brightness, 50);
+
+        ctl.set(40).await.expect("brightnessctl set");
+        let logged = std::fs::read_to_string(&log).expect("log");
+        assert!(logged.contains("set"), "{logged}");
+        assert!(logged.contains("40%"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn brightnessctl_empty_output_is_backend_unavailable() {
+        let _guard = fork_guard().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_stub(dir.path(), "brightnessctl", "exit 0");
+        let sysfs = tempfile::tempdir().expect("tempdir");
+        let err = controller(bin.to_str().unwrap(), sysfs.path())
+            .get()
+            .await
+            .expect_err("empty output has no devices");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("reported no backlight devices"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn brightnessctl_nonzero_exit_surfaces_stderr() {
+        let _guard = fork_guard().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = write_stub(
+            dir.path(),
+            "brightnessctl",
+            "echo 'No devices available' >&2\nexit 1",
+        );
+        let sysfs = tempfile::tempdir().expect("tempdir");
+        let err = controller(bin.to_str().unwrap(), sysfs.path())
+            .get()
+            .await
+            .expect_err("non-zero exit");
+        assert!(
+            !matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("No devices available"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_executable_brightnessctl_is_a_spawn_error() {
+        let _guard = fork_guard().await;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("brightnessctl");
+        std::fs::write(&bin, "plain").expect("write");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let sysfs = tempfile::tempdir().expect("tempdir");
+        let err = controller(bin.to_str().unwrap(), sysfs.path())
+            .get()
+            .await
+            .expect_err("non-executable spawn fails");
+        assert!(err.to_string().contains("brightnessctl spawn"), "{err}");
+    }
+
+    #[test]
+    fn kde_call_maps_non_method_errors_to_execution_failures() {
+        let failed = kde_call::<i32>(
+            "brightness",
+            Err(zbus::Error::InputOutput(std::sync::Arc::new(
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+            ))),
+        )
+        .unwrap_err();
+        assert!(matches!(failed, AgentShellError::DBus(_)), "{failed:?}");
+        assert!(
+            failed.to_string().contains("powerdevil brightness"),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn sysfs_helpers_report_missing_attributes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(sysfs_devices(&dir.path().join("missing")).is_empty());
+
+        let device = dir.path().join("ghost");
+        std::fs::create_dir(&device).expect("create dir");
+        let err = read_sysfs_state(dir.path(), "ghost").unwrap_err();
+        assert!(err.to_string().contains("max_brightness"), "{err}");
+        let err = write_sysfs_brightness(dir.path(), "ghost", 10).unwrap_err();
+        assert!(err.to_string().contains("max_brightness"), "{err}");
+
+        let zero = dir.path().join("zero");
+        std::fs::create_dir(&zero).expect("create dir");
+        std::fs::write(zero.join("max_brightness"), "0").expect("write max");
+        std::fs::write(zero.join("brightness"), "0").expect("write brightness");
+        assert!(!sysfs_devices(dir.path()).contains(&"zero".to_string()));
+    }
+
+    #[test]
+    fn unclassified_sysfs_write_errors_do_not_guess_a_hint() {
+        let path = Path::new("/sys/class/backlight/x/brightness");
+        let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let message = sysfs_write_error(path, &e).to_string();
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(!message.contains(" — "), "unexpected hint: {message}");
+        assert_eq!(sysfs_write_hint(std::io::ErrorKind::NotFound), None);
     }
 }

@@ -84,4 +84,10 @@ mod tests {
         assert_eq!(button_code(MouseButton::Back), 8);
         assert_eq!(button_code(MouseButton::Forward), 9);
     }
+
+    #[test]
+    fn named_and_char_key_mappings_are_explicitly_unsupported() {
+        assert_eq!(named_keysym(KeyName::Return), None);
+        assert_eq!(char_keycode('a'), None);
+    }
 }

@@ -538,4 +538,240 @@ mod tests {
         assert!(msg.contains("no-xdg-settings"), "got {msg}");
         assert!(msg.contains("mimeapps.list"), "got {msg}");
     }
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(String, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))
+            .collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let out = f();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn config_home_prefers_xdg_then_home_then_empty() {
+        with_env(
+            &[
+                ("XDG_CONFIG_HOME", Some("/tmp/mime-cfg")),
+                ("HOME", Some("/home/tester")),
+            ],
+            || assert_eq!(config_home_from_env(), PathBuf::from("/tmp/mime-cfg")),
+        );
+        with_env(
+            &[("XDG_CONFIG_HOME", None), ("HOME", Some("/home/tester"))],
+            || {
+                assert_eq!(
+                    config_home_from_env(),
+                    PathBuf::from("/home/tester/.config")
+                )
+            },
+        );
+        with_env(&[("XDG_CONFIG_HOME", Some("")), ("HOME", None)], || {
+            assert_eq!(config_home_from_env(), PathBuf::new())
+        });
+    }
+
+    #[tokio::test]
+    async fn new_uses_path_binaries_and_environment_config_home() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = ["XDG_CONFIG_HOME", "HOME"];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/mime-new-cfg");
+        std::env::remove_var("HOME");
+        let svc = XdgMimeService::new().await;
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert_eq!(svc.xdg_mime, PathBuf::from("xdg-mime"));
+        assert_eq!(svc.xdg_settings, PathBuf::from("xdg-settings"));
+        assert_eq!(svc.config_home, PathBuf::from("/tmp/mime-new-cfg"));
+    }
+
+    #[test]
+    fn parse_defaults_skips_lines_without_assignment() {
+        let content = "[Default Applications]\nnot a key-value pair\n\
+                       x-scheme-handler/https=;\ntext/html=html.desktop;\n";
+        assert_eq!(
+            parse_mimeapps_defaults(content, BROWSER_KEYS).as_deref(),
+            Some("html.desktop")
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_mimeapps_list_is_an_execution_error() {
+        let sb = Sandbox::new().await;
+        // 配置文件位置被同名目录占用：回退路径读失败，不是「未安装」。
+        std::fs::create_dir(sb.path().join(MIMEAPPS_FILE)).unwrap();
+        let err = sb
+            .service_without_binaries(sb.path())
+            .default_app("text/html")
+            .await
+            .unwrap_err();
+        assert!(matches!(&err, AgentShellError::Other(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("mimeapps.list"), "{msg}");
+        assert!(msg.contains("read "), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn non_executable_query_binary_is_reported_without_fallback() {
+        let sb = Sandbox::new().await;
+        sb.write_mimeapps(
+            sb.path(),
+            "[Default Applications]\ntext/html=fallback.desktop;\n",
+        );
+        // 文件存在但不可执行：后端在位执行失败，不得静默回退文件解析。
+        let bin = sb.path().join("xdg-mime");
+        std::fs::write(&bin, "not executable").unwrap();
+        let svc = XdgMimeService::for_test(&bin, sb.path().join("missing"), sb.path());
+        let err = svc.default_app("text/html").await.unwrap_err();
+        assert!(matches!(&err, AgentShellError::Other(_)), "got {err:?}");
+        assert!(err.to_string().contains("spawn"), "{err}");
+    }
+
+    /// 极简 subscriber：只为断言回退路径的 debug 事件内容。
+    struct CaptureFallbackEvents {
+        events: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    }
+
+    struct CaptureVisitor<'a> {
+        message: &'a mut String,
+        binary: &'a mut Option<String>,
+    }
+
+    impl tracing::field::Visit for CaptureVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "message" => *self.message = format!("{value:?}"),
+                "binary" => *self.binary = Some(format!("{value:?}")),
+                _ => {}
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CaptureFallbackEvents {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut message = String::new();
+            let mut binary = None;
+            event.record(&mut CaptureVisitor {
+                message: &mut message,
+                binary: &mut binary,
+            });
+            self.events.lock().unwrap().push((message, binary));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn fallback_debug_event_names_the_missing_binary() {
+        let sb = Sandbox::new().await;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        tracing::subscriber::set_global_default(CaptureFallbackEvents {
+            events: std::sync::Arc::clone(&events),
+        })
+        .expect("no other test installs a global subscriber");
+
+        let bin = sb.path().join("no-xdg-mime");
+        sb.write_mimeapps(
+            sb.path(),
+            "[Default Applications]\ntext/html=chromium.desktop;\n",
+        );
+        let res = XdgMimeService::for_test(&bin, sb.path().join("missing"), sb.path())
+            .default_app("text/html")
+            .await
+            .unwrap();
+        assert_eq!(res.desktop_id.as_deref(), Some("chromium.desktop"));
+
+        let binary = bin.display().to_string();
+        let captured = events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, recorded)| recorded.as_deref() == Some(binary.as_str()))
+            .cloned();
+        let (message, _) = captured.expect("fallback debug event names the missing binary");
+        assert!(
+            message.contains("falling back to mimeapps.list"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_binary_with_unconfigured_key_reports_mimeapps_source() {
+        let sb = Sandbox::new().await;
+        // 文件可读但目标键缺失：数据源已回退，只是用户未配置。
+        sb.write_mimeapps(
+            sb.path(),
+            "[Default Applications]\ntext/plain=editor.desktop;\n",
+        );
+        let res = sb
+            .service_without_binaries(sb.path())
+            .default_app("text/html")
+            .await
+            .unwrap();
+        assert_eq!(res.target, "text/html");
+        assert_eq!(res.desktop_id, None);
+        assert_eq!(res.source, "mimeapps.list");
+    }
+
+    #[tokio::test]
+    async fn hung_query_binary_times_out_without_falling_back() {
+        let sb = Sandbox::new().await;
+        // 可用的回退配置证明超时不会静默改走 mimeapps.list。
+        sb.write_mimeapps(
+            sb.path(),
+            "[Default Applications]\ntext/html=fallback.desktop;\n",
+        );
+        let bin = sb.stub("xdg-mime", "sleep 30");
+        let svc = XdgMimeService::for_test(&bin, sb.path().join("missing"), sb.path());
+        let started = std::time::Instant::now();
+        let err = svc.default_app("text/html").await.unwrap_err();
+        let AgentShellError::Timeout(msg) = &err else {
+            panic!("expected Timeout, got {err:?}");
+        };
+        assert!(msg.contains("timed out after"), "{msg}");
+        assert!(msg.contains("query default text/html"), "{msg}");
+        assert!(
+            started.elapsed() >= QUERY_TIMEOUT,
+            "query must be cut off at the deadline, returned after {:?}",
+            started.elapsed()
+        );
+    }
 }

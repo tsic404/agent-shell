@@ -124,3 +124,29 @@ mod tests {
         assert_eq!(CompositorKind::Treeland.label(), "Treeland (Wayland)");
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn x11_label_and_non_wayland_classification() {
+        assert_eq!(CompositorKind::X11.label(), "X11");
+        // 非 Wayland 连接即使接口表里出现 treeland 协议也不判定。
+        assert_eq!(
+            classify(
+                false,
+                &[TREELAND_FOREIGN_TOPLEVEL, ORG_KDE_WINDOW_MANAGEMENT]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn window_management_variant_alone_is_deepin_kwin() {
+        assert_eq!(
+            classify(true, &["wl_output", ORG_KDE_WINDOW_MANAGEMENT]),
+            Some(CompositorKind::DeepinKwin)
+        );
+    }
+}

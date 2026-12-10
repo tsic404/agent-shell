@@ -622,3 +622,660 @@ fn decode_ssid(bytes: &[u8]) -> Option<String> {
 fn root_path() -> ObjectPath<'static> {
     ObjectPath::try_from("/").expect("literal is a valid object path")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    // ── 纯映射函数 ────────────────────────────────────────────────────
+
+    #[test]
+    fn connectivity_mapping_covers_every_nm_value() {
+        assert_eq!(
+            NetworkManagerComponent::map_connectivity(nm_connectivity::FULL, false),
+            Connectivity::Full
+        );
+        for raw in [nm_connectivity::LIMITED, nm_connectivity::PORTAL] {
+            assert_eq!(
+                NetworkManagerComponent::map_connectivity(raw, true),
+                Connectivity::Limited
+            );
+        }
+        // NONE：只有本地 IP 时降为 Local，否则 None。
+        assert_eq!(
+            NetworkManagerComponent::map_connectivity(nm_connectivity::NONE, true),
+            Connectivity::Local
+        );
+        assert_eq!(
+            NetworkManagerComponent::map_connectivity(nm_connectivity::NONE, false),
+            Connectivity::None
+        );
+        // UNKNOWN(0) 与未识别值同一兜底：按有无 IP 判定。
+        assert_eq!(
+            NetworkManagerComponent::map_connectivity(0, true),
+            Connectivity::Local
+        );
+        assert_eq!(
+            NetworkManagerComponent::map_connectivity(99, false),
+            Connectivity::None
+        );
+    }
+
+    #[test]
+    fn ssid_decoding_trims_nul_padding_and_handles_bad_utf8() {
+        assert_eq!(decode_ssid(b"HomeNet"), Some("HomeNet".to_string()));
+        // SSID 是定长字节数组，尾部 NUL 是填充而非内容。
+        assert_eq!(
+            decode_ssid(b"HomeNet\0\0"),
+            Some("HomeNet".to_string()),
+            "trailing NUL padding must be stripped"
+        );
+        // 首个 NUL 之后的内容是垃圾。
+        assert_eq!(decode_ssid(b"Home\0garbage"), Some("Home".to_string()));
+        // 非 UTF-8 用 lossy 解码，不丢整条网络。
+        assert_eq!(
+            decode_ssid(&[0xff, 0xfe]),
+            Some("\u{FFFD}\u{FFFD}".to_string())
+        );
+        assert_eq!(decode_ssid(b""), None);
+        assert_eq!(decode_ssid(b"\0\0"), None);
+        assert_eq!(decode_ssid(b"   "), None);
+    }
+
+    #[test]
+    fn find_wifi_ssid_rejects_non_wifi_shapes() {
+        // 非 Dict 根节点直接 None。
+        assert_eq!(find_wifi_ssid(&Value::from(1u8)), None);
+        // 空 settings（无 802-11-wireless 组）→ None。
+        let empty = zbus::zvariant::Dict::new(&Signature::Str, &Signature::Variant);
+        assert_eq!(find_wifi_ssid(&Value::Dict(empty)), None);
+    }
+
+    #[test]
+    fn root_path_is_dbus_root() {
+        assert_eq!(root_path().as_str(), "/");
+    }
+
+    // ── mock D-Bus ────────────────────────────────────────────────────
+
+    const DEV_PATH: &str = "/org/freedesktop/NetworkManager/Devices/0";
+    const WIRELESS_AP: &str = "/org/freedesktop/NetworkManager/AccessPoint/1";
+    const STRONG_AP: &str = "/org/freedesktop/NetworkManager/AccessPoint/2";
+    const WEAK_AP: &str = "/org/freedesktop/NetworkManager/AccessPoint/3";
+    const HIDDEN_AP: &str = "/org/freedesktop/NetworkManager/AccessPoint/4";
+    const ACTIVE_CONN: &str = "/org/freedesktop/NetworkManager/ActiveConnection/7";
+    const IP4_CONFIG: &str = "/org/freedesktop/NetworkManager/IP4Config/1";
+
+    fn path(p: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(p).expect("valid object path")
+    }
+
+    struct TestBus {
+        addr: String,
+        _child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            use std::process::Stdio;
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for NetworkManager tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(
+                addr.starts_with("unix:"),
+                "dbus-daemon printed unexpected address: {addr:?}"
+            );
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("dbus-daemon address must parse")
+                .build()
+                .await
+                .expect("connect to private session bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SIGTERM：让 dbus-daemon 走正常退出路径清理 /tmp socket。
+            // SAFETY: `_child.id()` 是存活的子进程 PID，发信号无内存安全风险。
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            bytes.push(buf[0]);
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("dbus-daemon address must be UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address line");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    #[derive(Clone)]
+    struct MockNm {
+        version: &'static str,
+        connectivity: u32,
+        wifi_enabled: bool,
+        metered: u32,
+        devices: Vec<OwnedObjectPath>,
+        active: Vec<OwnedObjectPath>,
+        add_result: &'static str,
+        activation_args: Arc<Mutex<Option<(String, String)>>>,
+    }
+
+    impl Default for MockNm {
+        fn default() -> Self {
+            Self {
+                version: "1.46.0",
+                connectivity: nm_connectivity::FULL,
+                wifi_enabled: false,
+                metered: 2,
+                devices: Vec::new(),
+                active: Vec::new(),
+                add_result: ACTIVE_CONN,
+                activation_args: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager")]
+    impl MockNm {
+        #[zbus(property, name = "Version")]
+        fn version(&self) -> String {
+            self.version.to_string()
+        }
+
+        #[zbus(property, name = "Connectivity")]
+        fn connectivity(&self) -> u32 {
+            self.connectivity
+        }
+
+        #[zbus(property, name = "WirelessEnabled")]
+        fn wireless_enabled(&self) -> bool {
+            self.wifi_enabled
+        }
+
+        #[zbus(property, name = "Metered")]
+        fn metered(&self) -> u32 {
+            self.metered
+        }
+
+        #[zbus(property, name = "Devices")]
+        fn devices(&self) -> Vec<OwnedObjectPath> {
+            self.devices.clone()
+        }
+
+        #[zbus(property, name = "ActiveConnections")]
+        fn active_connections(&self) -> Vec<OwnedObjectPath> {
+            self.active.clone()
+        }
+
+        #[zbus(name = "AddAndActivateConnection")]
+        fn add_and_activate_connection(
+            &self,
+            _settings: HashMap<String, HashMap<String, zbus::zvariant::OwnedValue>>,
+            device: ObjectPath<'_>,
+            specific: ObjectPath<'_>,
+        ) -> OwnedObjectPath {
+            *self.activation_args.lock().expect("activation args") =
+                Some((device.to_string(), specific.to_string()));
+            path(self.add_result)
+        }
+    }
+
+    struct MockDevice {
+        device_type: u32,
+        state: Arc<Mutex<u32>>,
+        ip4: OwnedObjectPath,
+        disconnects: Arc<Mutex<u32>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+    impl MockDevice {
+        #[zbus(property, name = "DeviceType")]
+        fn device_type(&self) -> u32 {
+            self.device_type
+        }
+
+        #[zbus(property, name = "State")]
+        fn state(&self) -> u32 {
+            *self.state.lock().expect("device state")
+        }
+
+        #[zbus(property, name = "Ip4Config")]
+        fn ip4_config(&self) -> OwnedObjectPath {
+            self.ip4.clone()
+        }
+
+        #[zbus(name = "Disconnect")]
+        fn disconnect(&self) {
+            *self.disconnects.lock().expect("disconnect counter") += 1;
+        }
+    }
+
+    struct MockWireless {
+        aps: Vec<OwnedObjectPath>,
+        active_ap: OwnedObjectPath,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wireless")]
+    impl MockWireless {
+        #[zbus(property, name = "AccessPoints")]
+        fn access_points(&self) -> Vec<OwnedObjectPath> {
+            self.aps.clone()
+        }
+
+        #[zbus(property, name = "ActiveAccessPoint")]
+        fn active_access_point(&self) -> OwnedObjectPath {
+            self.active_ap.clone()
+        }
+
+        #[zbus(name = "RequestScan")]
+        fn request_scan(&self, _options: HashMap<String, zbus::zvariant::OwnedValue>) {}
+    }
+
+    struct MockAp {
+        ssid: &'static [u8],
+        strength: u8,
+        frequency: u32,
+        secured: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.AccessPoint")]
+    impl MockAp {
+        #[zbus(property, name = "Ssid")]
+        fn ssid(&self) -> Vec<u8> {
+            self.ssid.to_vec()
+        }
+
+        #[zbus(property, name = "Strength")]
+        fn strength(&self) -> u8 {
+            self.strength
+        }
+
+        #[zbus(property, name = "Frequency")]
+        fn frequency(&self) -> u32 {
+            self.frequency
+        }
+
+        #[zbus(property, name = "Flags")]
+        fn flags(&self) -> u32 {
+            0
+        }
+
+        #[zbus(property, name = "WpaFlags")]
+        fn wpa_flags(&self) -> u32 {
+            u32::from(self.secured)
+        }
+
+        #[zbus(property, name = "RsnFlags")]
+        fn rsn_flags(&self) -> u32 {
+            0
+        }
+    }
+
+    struct MockActive {
+        state: u32,
+        devices: Vec<OwnedObjectPath>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+    impl MockActive {
+        #[zbus(property, name = "State")]
+        fn state(&self) -> u32 {
+            self.state
+        }
+
+        #[zbus(property, name = "Devices")]
+        fn devices(&self) -> Vec<OwnedObjectPath> {
+            self.devices.clone()
+        }
+    }
+
+    struct MockIp4 {
+        address: &'static str,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.IP4Config")]
+    impl MockIp4 {
+        #[zbus(property, name = "AddressData")]
+        fn address_data(&self) -> Vec<HashMap<String, zbus::zvariant::OwnedValue>> {
+            let mut entry = HashMap::new();
+            entry.insert(
+                "address".to_string(),
+                zbus::zvariant::OwnedValue::try_from(Value::from(self.address))
+                    .expect("own address"),
+            );
+            entry.insert(
+                "prefix".to_string(),
+                zbus::zvariant::OwnedValue::try_from(Value::from(24u32)).expect("own prefix"),
+            );
+            vec![entry]
+        }
+    }
+
+    async fn claim_nm(server: &zbus::Connection) {
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(NM_SERVICE.to_string()).expect("valid NM name");
+        server
+            .request_name(name)
+            .await
+            .expect("claim org.freedesktop.NetworkManager");
+    }
+
+    async fn register<A>(server: &zbus::Connection, p: &str, iface: A)
+    where
+        A: zbus::object_server::Interface + Send + Sync + 'static,
+    {
+        server
+            .object_server()
+            .at(p, iface)
+            .await
+            .unwrap_or_else(|e| panic!("register {p}: {e}"));
+    }
+
+    fn component(conn: zbus::Connection) -> NetworkManagerComponent {
+        NetworkManagerComponent { conn }
+    }
+
+    #[tokio::test]
+    async fn probe_health_and_channel_report_follow_service_presence() {
+        let bus = TestBus::start().await;
+        // 空 bus：服务缺席必须诚实报告，而不是 assume 可用。
+        let absent = component(bus.connect().await);
+        assert!(!absent.probe().await);
+        assert_eq!(absent.health().await, ComponentHealth::Unavailable);
+        assert_eq!(
+            absent.channel_report().await,
+            NM_SERVICE,
+            "proxy creation succeeds even without owner; version read fails and falls back to the service name"
+        );
+
+        let server = bus.connect().await;
+        register(&server, NM_PATH, MockNm::default()).await;
+        claim_nm(&server).await;
+        let present = component(bus.connect().await);
+        assert!(present.probe().await);
+        assert_eq!(present.health().await, ComponentHealth::Healthy);
+        assert_eq!(
+            present.channel_report().await,
+            "org.freedesktop.NetworkManager v1.46.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn network_state_reads_active_wifi_ssid_and_ip() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        register(
+            &server,
+            NM_PATH,
+            MockNm {
+                wifi_enabled: true,
+                metered: 1, // YES → metered
+                devices: vec![path(DEV_PATH)],
+                active: vec![path(ACTIVE_CONN)],
+                ..MockNm::default()
+            },
+        )
+        .await;
+        register(
+            &server,
+            DEV_PATH,
+            MockDevice {
+                device_type: nm_device_type::WIFI,
+                state: Arc::new(Mutex::new(nm_dev_state::ACTIVATED)),
+                ip4: path(IP4_CONFIG),
+                disconnects: Arc::new(Mutex::new(0)),
+            },
+        )
+        .await;
+        register(
+            &server,
+            DEV_PATH,
+            MockWireless {
+                aps: vec![],
+                active_ap: path(WIRELESS_AP),
+            },
+        )
+        .await;
+        register(
+            &server,
+            ACTIVE_CONN,
+            MockActive {
+                state: nm_active_state::ACTIVATED,
+                devices: vec![path(DEV_PATH)],
+            },
+        )
+        .await;
+        register(
+            &server,
+            IP4_CONFIG,
+            MockIp4 {
+                address: "10.0.0.42",
+            },
+        )
+        .await;
+        register(
+            &server,
+            WIRELESS_AP,
+            MockAp {
+                ssid: b"HomeNet",
+                strength: 77,
+                frequency: 5180,
+                secured: true,
+            },
+        )
+        .await;
+        claim_nm(&server).await;
+
+        let state = component(bus.connect().await)
+            .get_network_state()
+            .await
+            .expect("network state");
+        assert_eq!(state.connectivity, Connectivity::Full);
+        assert!(state.wifi_enabled);
+        assert_eq!(state.active_ssid.as_deref(), Some("HomeNet"));
+        assert_eq!(state.ip_address.as_deref(), Some("10.0.0.42"));
+        assert!(state.metered, "Metered=YES must be reported");
+    }
+
+    #[tokio::test]
+    async fn network_state_surfaces_missing_service_as_error() {
+        let bus = TestBus::start().await;
+        let err = component(bus.connect().await)
+            .get_network_state()
+            .await
+            .expect_err("no NetworkManager on bus");
+        assert!(
+            err.to_string().contains("NetworkManager"),
+            "error must name the component: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wifi_listing_skips_hidden_sorts_and_marks_known_networks() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        register(
+            &server,
+            NM_PATH,
+            MockNm {
+                devices: vec![path(DEV_PATH)],
+                ..MockNm::default()
+            },
+        )
+        .await;
+        register(
+            &server,
+            DEV_PATH,
+            MockDevice {
+                device_type: nm_device_type::WIFI,
+                state: Arc::new(Mutex::new(nm_dev_state::ACTIVATED)),
+                ip4: path("/"),
+                disconnects: Arc::new(Mutex::new(0)),
+            },
+        )
+        .await;
+        register(
+            &server,
+            DEV_PATH,
+            MockWireless {
+                aps: vec![path(WEAK_AP), path(STRONG_AP), path(HIDDEN_AP)],
+                active_ap: path("/"),
+            },
+        )
+        .await;
+        register(
+            &server,
+            WEAK_AP,
+            MockAp {
+                ssid: b"WeakNet",
+                strength: 40,
+                frequency: 2412,
+                secured: false,
+            },
+        )
+        .await;
+        register(
+            &server,
+            STRONG_AP,
+            MockAp {
+                ssid: b"StrongNet",
+                strength: 90,
+                frequency: 5180,
+                secured: true,
+            },
+        )
+        .await;
+        register(
+            &server,
+            HIDDEN_AP,
+            MockAp {
+                ssid: b"",
+                strength: 99,
+                frequency: 2437,
+                secured: true,
+            },
+        )
+        .await;
+        claim_nm(&server).await;
+
+        let networks = component(bus.connect().await)
+            .list_wifi_networks()
+            .await
+            .expect("list wifi");
+        assert_eq!(
+            networks.iter().map(|n| n.ssid.as_str()).collect::<Vec<_>>(),
+            vec!["StrongNet", "WeakNet"],
+            "hidden placeholder must be dropped and strength sorted descending"
+        );
+        assert_eq!(networks[0].strength, 90);
+        assert_eq!(networks[0].frequency, 5180);
+        assert!(networks[0].secured);
+        assert!(
+            !networks[0].known,
+            "no Settings object on the bus → nothing can be marked known"
+        );
+        assert!(!networks[1].secured);
+        assert!(!networks[1].known);
+    }
+
+    #[tokio::test]
+    async fn listing_wifi_without_device_reports_unavailable() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        register(&server, NM_PATH, MockNm::default()).await;
+        claim_nm(&server).await;
+        let err = component(bus.connect().await)
+            .list_wifi_networks()
+            .await
+            .expect_err("no wifi device");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("no Wi-Fi device"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_wifi_requires_active_device_and_calls_nm() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let device_state = Arc::new(Mutex::new(30u32));
+        let disconnects = Arc::new(Mutex::new(0));
+        register(
+            &server,
+            NM_PATH,
+            MockNm {
+                devices: vec![path(DEV_PATH)],
+                ..MockNm::default()
+            },
+        )
+        .await;
+        register(
+            &server,
+            DEV_PATH,
+            MockDevice {
+                device_type: nm_device_type::WIFI,
+                state: Arc::clone(&device_state),
+                ip4: path("/"),
+                disconnects: Arc::clone(&disconnects),
+            },
+        )
+        .await;
+        claim_nm(&server).await;
+
+        let comp = component(bus.connect().await);
+        let err = comp
+            .disconnect_wifi()
+            .await
+            .expect_err("disconnected device is not a success");
+        assert!(
+            err.to_string().contains("not connected (state 30)"),
+            "error must include observed state: {err}"
+        );
+        assert_eq!(*disconnects.lock().expect("counter"), 0);
+
+        // 同一设备改为已激活后必须真正发出 Disconnect。
+        *device_state.lock().expect("device state") = nm_dev_state::ACTIVATED;
+        comp.disconnect_wifi().await.expect("disconnect");
+        assert_eq!(*disconnects.lock().expect("counter"), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_wifi_rejects_empty_ssid_without_talking_to_nm() {
+        let bus = TestBus::start().await;
+        let err = component(bus.connect().await)
+            .connect_wifi("", None)
+            .await
+            .expect_err("empty ssid");
+        assert!(err.to_string().contains("empty ssid"), "{err}");
+    }
+}

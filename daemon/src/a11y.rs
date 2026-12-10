@@ -403,4 +403,88 @@ mod tests {
             );
         }
     }
+
+    // ── 私有总线：Registry 可激活判定 / 细节拼接 / 有界调用 ──
+
+    struct MockStatus {
+        enabled: bool,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl MockStatus {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_probe_reports_not_activatable_on_minimal_bus() {
+        let bus = crate::test_support::MinimalBus::start().await;
+        let conn = bus.connect().await;
+        let dbus = zbus::fdo::DBusProxy::new(&conn).await.expect("dbus proxy");
+        assert!(
+            !is_activatable(&dbus, "com.example.DefinitelyNotActivatable")
+                .await
+                .expect("activatable list"),
+        );
+        let err = ensure_registry(&conn).await.unwrap_err();
+        assert!(err.contains("not running and not activatable"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn detail_appends_note_enabled_state_and_node_count() {
+        let bus = crate::test_support::MinimalBus::start().await;
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(STATUS_PATH, MockStatus { enabled: false })
+            .await
+            .expect("register status");
+        server
+            .request_name(BUS_SERVICE)
+            .await
+            .expect("own launcher name");
+
+        let detail_line = detail(
+            &server,
+            &server,
+            Some("Registry started on demand".to_string()),
+            true,
+        )
+        .await;
+        assert_eq!(
+            detail_line,
+            "; Registry started on demand, AT-SPI off (a11y query enables it on demand)"
+        );
+        let empty = detail(&server, &server, None, false).await;
+        assert_eq!(empty, "");
+    }
+
+    #[tokio::test]
+    async fn bounded_reports_timeout_and_context() {
+        let err = bounded(
+            std::future::pending::<std::result::Result<(), String>>(),
+            Duration::from_millis(10),
+            "NameHasOwner",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "NameHasOwner timed out");
+        let err = bounded(
+            async { Err::<(), _>("boom".to_string()) },
+            Duration::from_secs(1),
+            "ListActivatableNames",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "ListActivatableNames: boom");
+    }
+
+    #[test]
+    fn well_known_rejects_malformed_names() {
+        assert!(well_known("org.a11y.Bus").is_ok());
+        let err = well_known("not a bus name").unwrap_err();
+        assert!(err.contains("bad bus name"), "{err}");
+    }
 }

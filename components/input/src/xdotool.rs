@@ -242,4 +242,80 @@ mod tests {
         assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
         assert!(!x.is_available().await);
     }
+
+    fn fake_xdotool(
+        dir: &std::path::Path,
+        log: &std::path::Path,
+        message: Option<&str>,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("xdotool");
+        let mut script = format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", log.display());
+        if let Some(message) = message {
+            script.push_str(&format!("echo \"{message}\" >&2\nexit 1\n"));
+        } else {
+            script.push_str("exit 0\n");
+        }
+        std::fs::write(&path, script).expect("write fake xdotool");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake xdotool");
+        path
+    }
+
+    #[tokio::test]
+    async fn forwards_modifiers_keys_text_and_pointer_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.log");
+        let x = XdotoolInput {
+            bin: Some(fake_xdotool(dir.path(), &log, None)),
+        };
+        x.send_key(&KeyCombo {
+            keys: vec![Key::Named(KeyName::Return), Key::Char('a')],
+            modifiers: ModifierMask {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                meta: true,
+            },
+        })
+        .await
+        .expect("send_key");
+        x.type_text("hi", 5).await.expect("type_text");
+        x.mouse_move(10, 20).await.expect("mouse_move");
+        x.mouse_click(MouseButton::Right).await.expect("click");
+        x.mouse_scroll(1, -2).await.expect("scroll");
+        let calls = std::fs::read_to_string(&log).expect("call log");
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            calls,
+            [
+                "key ctrl alt shift meta Return a",
+                "type --delay 5 hi",
+                "mousemove 10 20",
+                "click 3",
+                "click 4",
+                "click 4",
+                "click 7",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_is_retried_then_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("calls.log");
+        let x = XdotoolInput {
+            bin: Some(fake_xdotool(dir.path(), &log, Some("cannot open display"))),
+        };
+        let err = x.mouse_move(1, 2).await.expect_err("script fails");
+        match err {
+            AgentShellError::Input(m) => {
+                assert!(m.contains("failed after 3 attempts"), "got: {m}");
+                assert!(m.contains("cannot open display"), "got: {m}");
+            }
+            other => panic!("expected Input error, got {other:?}"),
+        }
+        let calls = std::fs::read_to_string(&log).expect("call log");
+        assert_eq!(calls.lines().count(), INPUT_RETRIES as usize);
+    }
 }

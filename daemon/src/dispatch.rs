@@ -4321,6 +4321,10 @@ mod tests {
             json_to_zvariant(&json!(1.5)),
             Some(zbus::zvariant::Value::F64(f)) if (f - 1.5).abs() < f64::EPSILON
         ));
+        assert!(matches!(
+            json_to_zvariant(&json!(-5)),
+            Some(zbus::zvariant::Value::I64(i)) if i == -5
+        ));
     }
     #[test]
     fn json_to_zvariant_rejects_non_scalars() {
@@ -4867,5 +4871,860 @@ mod tests {
             "error must name the missing component: {}",
             err.message
         );
+    }
+
+    // ── 验收合成器：窗口/工作区/doctor/info 全链路 ──
+
+    fn install_fake_desktop(d: &mut TestDaemon) {
+        use crate::test_support::{fake_window, fake_workspace, FakeCompositor};
+        let fake = FakeCompositor::named("kwin-compositor")
+            .with_windows(vec![
+                fake_window("w1", "Editor — Kate", "kate"),
+                fake_window("w2", "Terminal — Konsole", "konsole"),
+            ])
+            .with_workspaces(vec![
+                fake_workspace("0", "Desktop 1", 1, true),
+                fake_workspace("1", "Desktop 2", 2, false),
+            ]);
+        d.install_acceptance_compositor(
+            std::sync::Arc::new(fake),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_serves_window_workspace_and_info_commands() {
+        let mut d = test_daemon().await;
+        install_fake_desktop(&mut d);
+
+        let resp = dispatch(&mut d, &req(method::WINDOWS_LIST, None)).await;
+        let windows = resp.result.expect("windows")["windows"]
+            .as_array()
+            .cloned()
+            .expect("windows array");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["native_id"], "w1");
+        assert_eq!(windows[0]["title"], "Editor — Kate");
+
+        // filter 命中 app_id；workspace 过滤按 native_id 精确匹配（未知归属不命中）。
+        let resp = dispatch(
+            &mut d,
+            &req(method::WINDOWS_LIST, Some(json!({ "filter": "kate" }))),
+        )
+        .await;
+        assert_eq!(
+            resp.result.expect("filtered")["windows"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let resp = dispatch(
+            &mut d,
+            &req(method::WINDOWS_LIST, Some(json!({ "workspace": "0" }))),
+        )
+        .await;
+        assert_eq!(
+            resp.result.expect("workspace filter")["windows"]
+                .as_array()
+                .map(Vec::len),
+            Some(0),
+            "windows without workspace ownership do not match"
+        );
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::WINDOW_INFO, Some(json!({ "target": "w1" }))),
+        )
+        .await;
+        assert_eq!(resp.result.expect("window info")["title"], "Editor — Kate");
+        let resp = dispatch(
+            &mut d,
+            &req(method::WINDOW_INFO, Some(json!({ "target": "missing" }))),
+        )
+        .await;
+        assert_eq!(
+            resp.error.expect("missing window").code,
+            RpcErrorCode::NotFound as i32
+        );
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::WINDOW_OP,
+                Some(json!({ "op": "focus", "target": "w1" })),
+            ),
+        )
+        .await;
+        assert_eq!(resp.result.expect("focus")["ok"], true);
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::WINDOW_OP,
+                Some(json!({ "op": "move", "target": "w1", "x": 5, "y": 6 })),
+            ),
+        )
+        .await;
+        assert_eq!(resp.result.expect("move")["ok"], true);
+
+        let resp = dispatch(&mut d, &req(method::WORKSPACES_LIST, None)).await;
+        let workspaces = resp.result.expect("workspaces")["workspaces"]
+            .as_array()
+            .cloned()
+            .expect("workspaces array");
+        assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0]["id"], "0");
+        assert_eq!(workspaces[0]["name"], "Desktop 1");
+        assert_eq!(workspaces[0]["is_active"], true);
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::WORKSPACE_SWITCH, Some(json!({ "id": "2" }))),
+        )
+        .await;
+        assert_eq!(resp.result.expect("switch")["ok"], true);
+        let resp = dispatch(
+            &mut d,
+            &req(method::WORKSPACE_SWITCH, Some(json!({ "id": "nope" }))),
+        )
+        .await;
+        assert_eq!(
+            resp.error.expect("missing workspace").code,
+            RpcErrorCode::NotFound as i32
+        );
+
+        let resp = dispatch(&mut d, &req(method::INFO, None)).await;
+        let info = resp.result.expect("info");
+        assert_eq!(info["backend"], "kwin-compositor");
+        let caps = info["capabilities"].as_array().expect("capabilities");
+        let window_events = caps
+            .iter()
+            .find(|row| row[0] == "window_events")
+            .expect("window_events capability");
+        assert_eq!(window_events[1], "enabled");
+    }
+
+    #[tokio::test]
+    async fn doctor_uses_acceptance_compositor_lines_and_input_health() {
+        use crate::test_support::{fake_input_handle, FakeInput};
+        let mut d = test_daemon().await;
+        install_fake_desktop(&mut d);
+        d.set_acceptance_doctor_lines(vec!["kwin bridge: registered".into()]);
+        d.input = Some(
+            fake_input_handle(vec![Box::new(FakeInput::degraded(
+                "fake-input",
+                "portal authorization pending",
+            ))])
+            .await
+            .expect("input handle"),
+        );
+        d.input_error = None;
+        let resp = dispatch(&mut d, &req(method::DOCTOR, None)).await;
+        let result = resp.result.expect("doctor");
+        let lines: Vec<String> = result["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|l| l.as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("kwin bridge: registered")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("✓ 合成器")),
+            "compositor row must be healthy: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("⚠ 输入后端") && l.contains("portal authorization pending")),
+            "degraded input row must carry the reason: {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn input_send_executes_through_fake_backend_and_reports_it() {
+        use crate::test_support::{fake_input_handle, FakeInput};
+        let mut d = test_daemon().await;
+        let fake = std::sync::Arc::new(FakeInput::healthy("fake-input"));
+        d.input = Some(
+            fake_input_handle(vec![Box::new(FakeInput::healthy("fake-input"))])
+                .await
+                .expect("input handle"),
+        );
+        d.input_error = None;
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({ "kind": "key", "payload": { "combo": "ctrl+t" } })),
+            ),
+        )
+        .await;
+        let result = resp.result.expect("input send");
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["backend"], "fake-input");
+        let _ = fake;
+
+        // 后端挂死：整条命令必须在预算内失败而不是无限等待。
+        d.input = Some(
+            fake_input_handle(vec![Box::new(FakeInput::hanging("hanging-input"))])
+                .await
+                .expect("hanging input handle"),
+        );
+        d.input_budget = Duration::from_millis(50);
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({ "kind": "type_text", "payload": { "text": "hi" } })),
+            ),
+        )
+        .await;
+        let err = resp.error.expect("budget timeout");
+        assert_eq!(err.code, RpcErrorCode::BackendError as i32);
+        assert!(
+            err.message.contains("did not complete within"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_rejects_out_of_range_wait_budget_before_capture() {
+        let mut d = test_daemon().await;
+        d.capture = None;
+        for wait_ms in [0u64, agent_shell_rpc::MAX_CAPTURE_WAIT_MS + 1] {
+            let resp = dispatch(
+                &mut d,
+                &req(
+                    method::SCREENSHOT_CAPTURE,
+                    Some(json!({ "output_path": "/tmp/out.png", "wait_ms": wait_ms })),
+                ),
+            )
+            .await;
+            let err = resp.error.expect("bad wait");
+            assert_eq!(err.code, RpcErrorCode::InvalidParams as i32);
+            assert!(err.message.contains("wait_ms"), "{}", err.message);
+        }
+    }
+
+    // ── a11y：状态 / 查询 / 动作（脚本化组件） ──
+
+    #[tokio::test]
+    async fn a11y_status_query_and_action_use_scripted_component() {
+        use crate::test_support::ScriptedA11y;
+        let mut d = test_daemon().await;
+
+        let resp = dispatch(&mut d, &req(method::A11Y_STATUS, None)).await;
+        let status = resp.result.expect("a11y status");
+        assert!(status["detail"].as_str().is_some());
+        assert!(status["available"].is_boolean());
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_QUERY, Some(json!({ "all": false }))),
+        )
+        .await;
+        let err = resp.error.expect("empty filter");
+        assert_eq!(err.code, RpcErrorCode::InvalidParams as i32);
+        assert!(err.message.contains("requires `role`"), "{}", err.message);
+
+        let a11y = std::sync::Arc::new(ScriptedA11y::new(vec![ScriptedA11y::node("OK")]));
+        d.a11y = Some(a11y.clone() as std::sync::Arc<dyn A11yOps>);
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::A11Y_QUERY,
+                Some(json!({ "role": "push button", "name": "OK" })),
+            ),
+        )
+        .await;
+        let query = resp.result.expect("a11y query");
+        assert_eq!(query["count"], 1);
+        assert_eq!(query["elements"][0]["bus_name"], ":1.7");
+        assert_eq!(query["elements"][0]["name"], "OK");
+        assert_eq!(query["elements"][0]["role"], "push button");
+        assert_eq!(query["elements"][0]["role_code"], 43);
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::A11Y_ACTION,
+                Some(json!({ "path": "/org/a11y/atspi/accessible/7", "bus": 7 })),
+            ),
+        )
+        .await;
+        let err = resp.error.expect("non-string bus");
+        assert_eq!(err.code, RpcErrorCode::InvalidParams as i32);
+        assert!(
+            err.message.contains("bus must be a string"),
+            "{}",
+            err.message
+        );
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::A11Y_ACTION,
+                Some(json!({
+                    "path": "/org/a11y/atspi/accessible/7",
+                    "bus": ":1.7"
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(resp.result.expect("a11y action")["ok"], true);
+        assert_eq!(
+            a11y.clicks.lock().as_slice(),
+            &["/org/a11y/atspi/accessible/7".to_string()]
+        );
+        assert_eq!(
+            a11y.located_by_path.lock().as_slice(),
+            &[(
+                Some(":1.7".to_string()),
+                "/org/a11y/atspi/accessible/7".to_string()
+            )]
+        );
+    }
+
+    /// 定位永不返回的 a11y 组件：验证 a11y.action 的命令预算。
+    struct HangingPathA11y;
+
+    #[async_trait]
+    impl A11yOps for HangingPathA11y {
+        async fn locate(
+            &self,
+            _target: &agent_shell_core::types::SemanticTarget,
+        ) -> agent_shell_core::error::Result<Vec<ElementNode>> {
+            Ok(Vec::new())
+        }
+
+        async fn locate_by_path(
+            &self,
+            _bus: Option<&str>,
+            _path: &str,
+        ) -> agent_shell_core::error::Result<ElementNode> {
+            std::future::pending::<()>().await;
+            unreachable!("pending never resolves")
+        }
+
+        async fn click(
+            &self,
+            _element: &ElementNode,
+            _pointer: &dyn agent_shell_a11y::PointerInput,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a11y_action_fails_within_command_budget() {
+        let mut d = test_daemon().await;
+        d.a11y = Some(std::sync::Arc::new(HangingPathA11y) as std::sync::Arc<dyn A11yOps>);
+        d.a11y_action_budget = Duration::from_millis(50);
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_ACTION, Some(json!({ "path": "/never" }))),
+        )
+        .await;
+        let err = resp.error.expect("action timeout");
+        assert_eq!(err.code, RpcErrorCode::BackendError as i32);
+        assert!(
+            err.message.contains("did not complete within"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a11y_query_maps_backend_unavailable() {
+        use crate::test_support::ScriptedA11y;
+        let mut d = test_daemon().await;
+        let mut a11y = ScriptedA11y::new(vec![]);
+        a11y.locate_failure = Some("a11y bus unreachable".into());
+        d.a11y = Some(std::sync::Arc::new(a11y) as std::sync::Arc<dyn A11yOps>);
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_QUERY, Some(json!({ "role": "button" }))),
+        )
+        .await;
+        let err = resp.error.expect("query failure");
+        assert_eq!(err.code, RpcErrorCode::BackendUnavailable as i32);
+        assert!(
+            err.message.contains("a11y bus unreachable"),
+            "{}",
+            err.message
+        );
+    }
+
+    // ── IME / daemon 会话 ──
+
+    #[tokio::test]
+    async fn ime_commands_roundtrip_through_daemon_state() {
+        let mut d = test_daemon().await;
+        let resp = dispatch(&mut d, &req(method::IME_ENGINE_LIST, None)).await;
+        assert!(resp.result.expect("engines")["engines"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "libpinyin")));
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::IME_ENGINE_SET, Some(json!({ "engine": "wubi" }))),
+        )
+        .await;
+        assert_eq!(resp.result.expect("set")["set"], "wubi");
+
+        let resp = dispatch(&mut d, &req(method::IME_ENGINE_CURRENT, None)).await;
+        assert_eq!(resp.result.expect("current")["engine"], "wubi");
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::IME_TYPE, Some(json!({ "text": "你好" }))),
+        )
+        .await;
+        let typed = resp.result.expect("ime type");
+        assert_eq!(typed["committed"], "你好");
+        assert_eq!(typed["verified"], false);
+
+        let resp = dispatch(&mut d, &req(method::DAEMON_SESSIONS, None)).await;
+        assert!(resp.result.expect("sessions")["sessions"].is_array());
+
+        let resp = dispatch(&mut d, &req(method::IME_ENGINE_SET, Some(json!({})))).await;
+        assert_eq!(
+            resp.error.expect("missing engine").code,
+            RpcErrorCode::InvalidParams as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn event_filter_absent_null_and_blank_are_unfiltered() {
+        let event = event::DesktopEvent::WindowClosed {
+            id: agent_shell_core::types::WindowId {
+                native_id: "w1".into(),
+                de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+            },
+            source: event::EventSource::KWinWayland,
+            occurred_at: std::time::Instant::now(),
+        };
+        let all = parse_event_filter(&req(method::EVENTS_REPLAY, None)).expect("absent filter");
+        assert!(all.matches(&event));
+        for params in [
+            json!({}),
+            json!({ "filter": null }),
+            json!({ "filter": "   " }),
+        ] {
+            let filter = parse_event_filter(&req(method::EVENTS_REPLAY, Some(params)))
+                .expect("blank filter");
+            assert!(filter.matches(&event));
+        }
+    }
+
+    #[test]
+    fn service_and_brightness_error_mapping_is_stable() {
+        use agent_shell_core::error::AgentShellError;
+        let (code, msg) = service_error(AgentShellError::BackendUnavailable("down".into()));
+        assert_eq!(code, RpcErrorCode::BackendUnavailable);
+        assert_eq!(msg, "down");
+        let (code, msg) = service_error(AgentShellError::Permission("no".into()));
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("no"), "{msg}");
+        let (code, msg) = brightness_error(AgentShellError::BackendUnavailable("dark".into()));
+        assert_eq!(code, RpcErrorCode::BackendUnavailable);
+        assert_eq!(msg, "dark");
+        let (code, _) = brightness_error(AgentShellError::Timeout("slow".into()));
+        assert_eq!(code, RpcErrorCode::BackendError);
+    }
+
+    #[test]
+    fn package_result_parse_maps_invalid_json_to_backend_error() {
+        let ok = parse_package_result(r#"{"job_id":"job-1"}"#).expect("valid json");
+        assert_eq!(ok["job_id"], "job-1");
+        let (code, msg) = parse_package_result("not-json").unwrap_err();
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("rootd package parse"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn shortcut_bind_rejects_multi_key_combo_before_backend() {
+        let d = test_daemon().await;
+        let err = shortcut_bind(
+            &d,
+            &req(
+                method::SHORTCUT_BIND,
+                Some(json!({ "combo": "ctrl+t+u", "action": "notify-send hi" })),
+            ),
+        )
+        .await
+        .expect_err("multi-key combo");
+        assert_eq!(err.0, RpcErrorCode::InvalidParams);
+        assert!(err.1.contains("exactly one key"), "{}", err.1);
+    }
+
+    // ── rootd 特权链路（私有总线 mock） ──
+
+    fn allow_l4(d: &mut TestDaemon) {
+        d.caller_id = "trusted".into();
+        d.security
+            .write_config()
+            .permissions
+            .allow
+            .insert("trusted".into(), vec![PermissionLevel::L4]);
+    }
+
+    #[tokio::test]
+    async fn rootd_hello_reports_installed_and_matching_security_model() {
+        let _guard = crate::test_support::ROOTD_MOCK_MUTEX.lock();
+        let bus = crate::test_support::MockRootdBus::start(1).await;
+        let mut d = test_daemon().await;
+        d.rootd_connect = bus.connector();
+        let resp = dispatch(&mut d, &req(method::ROOTD_HELLO, None)).await;
+        let hello = resp.result.expect("rootd hello");
+        assert_eq!(hello["rootd_installed"], true);
+        assert_eq!(hello["version_mismatch"], false);
+        assert_eq!(
+            hello["version"],
+            "{\"security_model\":1,\"version\":\"0.9.9 (mock)\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rootd_hello_reports_security_model_mismatch() {
+        let _guard = crate::test_support::ROOTD_MOCK_MUTEX.lock();
+        let bus = crate::test_support::MockRootdBus::start(2).await;
+        let mut d = test_daemon().await;
+        d.rootd_connect = bus.connector();
+        let resp = dispatch(&mut d, &req(method::ROOTD_HELLO, None)).await;
+        let hello = resp.result.expect("rootd hello");
+        assert_eq!(hello["rootd_installed"], true);
+        assert_eq!(hello["version_mismatch"], true);
+        assert_eq!(hello["rootd_security_model"], 2);
+        assert_eq!(hello["daemon_security_model"], 1);
+        assert!(hello["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("refusing service")));
+    }
+
+    #[tokio::test]
+    async fn rootd_privileged_handlers_forward_to_mock_and_project_results() {
+        let _guard = crate::test_support::ROOTD_MOCK_MUTEX.lock();
+        let bus = crate::test_support::MockRootdBus::start(1).await;
+        let mut d = test_daemon().await;
+        d.rootd_connect = bus.connector();
+        allow_l4(&mut d);
+
+        for action in ["start", "stop", "restart", "enable", "disable", "reload"] {
+            let resp = dispatch(
+                &mut d,
+                &req(
+                    method::SERVICE_CONTROL,
+                    Some(json!({ "action": action, "unit": "nginx.service" })),
+                ),
+            )
+            .await;
+            let v = resp.result.expect("service control");
+            assert_eq!(v["accepted"], true, "{action}");
+            assert_eq!(v["action"], action);
+            assert_eq!(v["unit"], "nginx.service");
+        }
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::SERVICE_CONTROL,
+                Some(json!({ "action": "bogus", "unit": "nginx.service" })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            resp.error.expect("unknown action").code,
+            RpcErrorCode::InvalidParams as i32
+        );
+
+        let resp = dispatch(&mut d, &req(method::DAEMON_RELOAD, None)).await;
+        assert_eq!(resp.result.expect("reload")["accepted"], true);
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::SYSTEM_LOG_VIEW,
+                Some(json!({ "filter": { "unit": "nginx" } })),
+            ),
+        )
+        .await;
+        assert_eq!(resp.result.expect("journal")["result"], "mock-journal-line");
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::SYSCTL_GET, Some(json!({ "key": "kernel.ostype" }))),
+        )
+        .await;
+        assert_eq!(
+            resp.result.expect("sysctl get"),
+            Value::String("mock-value-for-kernel.ostype".into())
+        );
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::SYSCTL_SET,
+                Some(json!({ "key": "kernel.hostname", "value": "box" })),
+            ),
+        )
+        .await;
+        assert_eq!(resp.result.expect("sysctl set")["accepted"], true);
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::HOSTNAME_SET, Some(json!({ "hostname": "box" }))),
+        )
+        .await;
+        assert_eq!(resp.result.expect("hostname")["hostname"], "box");
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::PROCESS_KILL,
+                Some(json!({ "pid": 1234, "signal": 9 })),
+            ),
+        )
+        .await;
+        assert_eq!(resp.result.expect("kill")["pid"], 1234);
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::MOUNT,
+                Some(json!({
+                    "device": "/dev/sda1",
+                    "target": "/mnt/data",
+                    "fstype": "ext4",
+                    "options": ["rw", "noatime"]
+                })),
+            ),
+        )
+        .await;
+        let mounted = resp.result.expect("mount");
+        assert_eq!(mounted["accepted"], true);
+        assert_eq!(mounted["options"], json!(["rw", "noatime"]));
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::UNMOUNT, Some(json!({ "target": "/mnt/data" }))),
+        )
+        .await;
+        assert_eq!(resp.result.expect("unmount")["target"], "/mnt/data");
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::JOB_STATUS, Some(json!({ "job_id": "job-7" }))),
+        )
+        .await;
+        let job = resp.result.expect("job status");
+        assert_eq!(job["found"], true);
+        assert_eq!(job["job_id"], "job-7");
+
+        for (method_name, expected_job) in [
+            (method::PACKAGE_INSTALL, "job-install"),
+            (method::PACKAGE_REMOVE, "job-remove"),
+            (method::PACKAGE_UPDATE, "job-update"),
+        ] {
+            let resp = dispatch(
+                &mut d,
+                &req(method_name, Some(json!({ "packages": ["demo-package"] }))),
+            )
+            .await;
+            let v = resp.result.expect("package op");
+            assert_eq!(v["job_id"], expected_job, "{method_name}");
+            assert_eq!(v["pm"], "Mock");
+        }
+        let resp = dispatch(&mut d, &req(method::PACKAGE_REFRESH, None)).await;
+        assert_eq!(resp.result.expect("refresh")["job_id"], "job-refresh");
+    }
+
+    #[test]
+    fn extension_doctor_status_reports_disabled_and_unreachable_states() {
+        use agent_shell_compositor_mutter::install::EnableProbe;
+
+        let line = extension_doctor_status(true, &EnableProbe::Disabled, &Ok(()));
+        assert!(line.starts_with("⚠ Shell 扩展"), "{line}");
+        assert!(line.contains("not user-enabled"), "{line}");
+        assert!(line.contains("agent-shell extension enable"), "{line}");
+
+        let line = extension_doctor_status(
+            true,
+            &EnableProbe::Disabled,
+            &Err("session has not registered the extension".into()),
+        );
+        assert!(line.contains("installed but not enabled"), "{line}");
+        assert!(!line.contains("session has not registered"), "{line}");
+
+        let line = extension_doctor_status(
+            true,
+            &EnableProbe::Unreachable("dconf unavailable".into()),
+            &Err("not loaded in this session".into()),
+        );
+        assert!(line.contains("dconf unavailable"), "{line}");
+        assert!(line.contains("not loaded in this session"), "{line}");
+        assert!(line.contains("restart the GNOME session"), "{line}");
+    }
+    /// 可控失败的 a11y 组件：按名字返回不同 `AgentShellError`，锚定错误码
+    /// 映射（超时/未知 → BackendError；bus 不可用 → BackendUnavailable）。
+    struct ErroringA11y {
+        kind: &'static str,
+    }
+
+    impl ErroringA11y {
+        fn error(&self) -> AgentShellError {
+            match self.kind {
+                "timeout" => AgentShellError::Timeout("AT-SPI traversal stalled".into()),
+                "bus" => AgentShellError::BackendUnavailable("a11y bus unreachable".into()),
+                "unsupported" => AgentShellError::NotImplemented("no action interface".into()),
+                other => panic!("unexpected a11y failure kind: {other}"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl A11yOps for ErroringA11y {
+        async fn locate(
+            &self,
+            _target: &SemanticTarget,
+        ) -> agent_shell_core::error::Result<Vec<ElementNode>> {
+            Err(self.error())
+        }
+
+        async fn locate_by_path(
+            &self,
+            _bus: Option<&str>,
+            _path: &str,
+        ) -> agent_shell_core::error::Result<ElementNode> {
+            Err(self.error())
+        }
+
+        async fn click(
+            &self,
+            _element: &ElementNode,
+            _pointer: &dyn agent_shell_a11y::PointerInput,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 无合成器时 doctor 不追加后端子行；装了后端才把后端自报行拼进来
+    /// （空槽不得伪造桥接证据，C-034②）。
+    #[tokio::test]
+    async fn compositor_doctor_lines_only_follow_an_installed_backend() {
+        let mut d = test_daemon().await;
+        d.install_acceptance_compositor_unavailable(None);
+        assert!(compositor_doctor_lines(&d).await.is_empty());
+
+        install_fake_desktop(&mut d);
+        d.set_acceptance_doctor_lines(vec!["bridge: registered".into()]);
+        assert_eq!(
+            compositor_doctor_lines(&d).await,
+            vec!["bridge: registered".to_string()]
+        );
+    }
+
+    /// 纯 TTY 空槽（无装配根因）：回执通用不可用文案，不附会恢复动作。
+    #[tokio::test]
+    async fn input_send_reports_generic_unavailable_without_reason() {
+        let mut d = test_daemon().await;
+        d.install_acceptance_input_unavailable(None);
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({ "kind": "key", "payload": { "combo": "ctrl+c" } })),
+            ),
+        )
+        .await;
+        let err = resp.error.expect("input unavailable");
+        assert_eq!(err.code, RpcErrorCode::BackendUnavailable as i32);
+        assert_eq!(err.message, "input unavailable in this session");
+    }
+
+    /// a11y.query 后端失败映射：超时保留后端原文，其余错误带错误变体前缀；
+    /// 两者都是 BackendError（1005），不会退化成 InvalidParams。
+    #[tokio::test]
+    async fn a11y_query_maps_timeout_and_unknown_errors_to_backend_error() {
+        for (kind, expected) in [
+            ("timeout", "AT-SPI traversal stalled"),
+            ("unsupported", "Not implemented: no action interface"),
+        ] {
+            let mut d = test_daemon().await;
+            d.a11y =
+                Some(std::sync::Arc::new(ErroringA11y { kind }) as std::sync::Arc<dyn A11yOps>);
+            let resp = dispatch(
+                &mut d,
+                &req(method::A11Y_QUERY, Some(json!({ "role": "button" }))),
+            )
+            .await;
+            let err = resp.error.expect("query failure");
+            assert_eq!(err.code, RpcErrorCode::BackendError as i32, "{kind}");
+            assert!(err.message.contains(expected), "{kind}: {}", err.message);
+        }
+    }
+
+    /// a11y.action 定位失败映射：bus 不可用保持 1002，其余错误为 1005
+    /// （与 input.send 的注入期映射不同：此处尚未触达输入链）。
+    #[tokio::test]
+    async fn a11y_action_maps_locate_errors_to_rpc_codes() {
+        for (kind, code, expected) in [
+            (
+                "bus",
+                RpcErrorCode::BackendUnavailable,
+                "a11y bus unreachable",
+            ),
+            (
+                "unsupported",
+                RpcErrorCode::BackendError,
+                "Not implemented: no action interface",
+            ),
+        ] {
+            let mut d = test_daemon().await;
+            d.install_acceptance_input_unavailable(None);
+            d.a11y =
+                Some(std::sync::Arc::new(ErroringA11y { kind }) as std::sync::Arc<dyn A11yOps>);
+            let resp = dispatch(
+                &mut d,
+                &req(
+                    method::A11Y_ACTION,
+                    Some(json!({ "path": "/org/a11y/atspi/accessible/9" })),
+                ),
+            )
+            .await;
+            let err = resp.error.expect("action failure");
+            assert_eq!(err.code, code as i32, "{kind}");
+            assert!(err.message.contains(expected), "{kind}: {}", err.message);
+        }
+    }
+
+    /// 白名单按 agent 投影为「级别名数组」：线格式不泄漏内部枚举表示。
+    #[tokio::test]
+    async fn security_status_projects_allowlist_levels() {
+        let mut d = test_daemon().await;
+        d.security.write_config().permissions.allow.insert(
+            "agent-x".into(),
+            vec![PermissionLevel::L0, PermissionLevel::L1],
+        );
+        let status = security_status(&mut d, &req(method::SECURITY_STATUS, None))
+            .await
+            .expect("status");
+        assert_eq!(status["allow"]["agent-x"], json!(["L0", "L1"]));
+        assert_eq!(status["default_confirm_level"], "L3");
+    }
+
+    /// rootd 缺席时 hello 报告安装真值并降级，而非后端错误。
+    #[tokio::test]
+    async fn rootd_hello_reports_not_installed() {
+        let mut d = test_daemon().await;
+        d.rootd_connect = offline_rootd_connector();
+        let hello = dispatch(&mut d, &req(method::ROOTD_HELLO, None))
+            .await
+            .result
+            .expect("rootd hello");
+        assert_eq!(hello["rootd_installed"], false);
+        assert_eq!(hello["error"], "rootd not installed");
     }
 }

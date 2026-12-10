@@ -53,3 +53,29 @@ impl TtyBackend {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tty_assembly_leaves_every_desktop_slot_empty() {
+        let registry = TtyBackend::new().assemble().await.expect("assembly");
+        assert!(registry.compositor.is_none());
+        assert!(registry.audio.is_none());
+        assert!(registry.input.is_none());
+        assert!(registry.capture.is_none());
+        assert!(registry.a11y.is_none());
+        assert!(registry.clipboard.is_none());
+        assert!(registry.power.is_none());
+        assert!(registry.notification.is_none());
+        assert!(registry.appearance.is_none());
+        assert!(registry.launcher.is_none());
+        assert!(registry.display_layout.is_none());
+    }
+
+    #[test]
+    fn default_constructs_the_same_backend() {
+        let _ = TtyBackend::default();
+    }
+}

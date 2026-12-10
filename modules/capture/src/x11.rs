@@ -496,4 +496,103 @@ mod tests {
         let unviewable = window_capture_blocker(42, MapState::UNVIEWABLE).unwrap();
         assert!(unviewable.contains("not visible on screen"), "{unviewable}");
     }
+
+    // ---- 真实 X server 上的整屏/窗口捕获（Xvfb / X11 会话）----
+
+    use x11rb::connection::{Connection as _, RequestConnection as _};
+    use x11rb::protocol::xproto::{ConnectionExt as XProtoExt, CreateWindowAux, WindowClass};
+
+    #[tokio::test]
+    async fn capture_frame_and_window_return_pixels() {
+        let Ok(capture) = X11Capture::connect() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        assert!(X11Capture::display_present());
+
+        let root = capture.capture_frame().await.expect("root capture");
+        assert!(root.width > 0 && root.height > 0);
+        assert_eq!(
+            root.data.len(),
+            root.stride * root.height as usize,
+            "pixel buffer must match the row stride"
+        );
+
+        let (mapped, unmapped) = {
+            let x = capture.x.lock().unwrap_or_else(|p| p.into_inner());
+            let conn = x.connection();
+            let mapped = conn.generate_id().expect("mapped id");
+            conn.create_window(
+                24,
+                mapped,
+                x.root_window(),
+                0,
+                0,
+                100,
+                80,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0xffffff),
+            )
+            .expect("create mapped window");
+            conn.map_window(mapped).expect("map window");
+            let unmapped = conn.generate_id().expect("unmapped id");
+            conn.create_window(
+                24,
+                unmapped,
+                x.root_window(),
+                0,
+                0,
+                50,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &Default::default(),
+            )
+            .expect("create unmapped window");
+            let _ = conn.flush();
+            (mapped, unmapped)
+        };
+
+        let frame = capture
+            .capture_window(mapped)
+            .await
+            .expect("window capture");
+        assert_eq!((frame.width, frame.height), (100, 80));
+        assert_eq!(
+            frame.data.len(),
+            frame.stride * frame.height as usize,
+            "window pixel buffer must match the row stride"
+        );
+
+        // 未映射窗口：GetImage 只对 viewable 窗口有效，必须给出可读原因而非
+        // 原始 Match 错误码。
+        let err = capture
+            .capture_window(unmapped)
+            .await
+            .map(|_| ())
+            .expect_err("unmapped window");
+        assert!(
+            matches!(err, AgentShellError::Capture(_)),
+            "expected a Capture error, got {err:?}"
+        );
+
+        // 非法窗口 id：回吐带 bad_value 的可读错误。
+        let err = capture
+            .capture_window(7_999_999)
+            .await
+            .map(|_| ())
+            .expect_err("unknown window id");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(
+                    msg.contains("7999999") || msg.contains("bad_value"),
+                    "got {msg}"
+                )
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+    }
 }

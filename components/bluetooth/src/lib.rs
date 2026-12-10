@@ -670,4 +670,96 @@ mod tests {
             "expected BackendUnavailable, got {err:?}"
         );
     }
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvScope {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvScope {
+        async fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let guard = ENV_LOCK.lock().await;
+            let saved: Vec<(&'static str, Option<std::ffi::OsString>)> = vars
+                .iter()
+                .map(|(key, _)| (*key, std::env::var_os(key)))
+                .collect();
+            for (key, value) in vars {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self {
+                _guard: guard,
+                saved,
+            }
+        }
+    }
+
+    impl Drop for EnvScope {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn new_connects_to_the_configured_system_bus() {
+        let bus = TestBus::start().await;
+        let _env = EnvScope::new(&[("DBUS_SYSTEM_BUS_ADDRESS", Some(bus.addr.as_str()))]).await;
+        BluezClient::new()
+            .await
+            .expect("private system bus must be reachable");
+    }
+
+    #[tokio::test]
+    async fn new_reports_unreachable_system_bus_as_backend_unavailable() {
+        let _env = EnvScope::new(&[(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            Some("unix:path=/nonexistent/agent-shell-bluez-test-bus"),
+        )])
+        .await;
+        let err = match BluezClient::new().await {
+            Ok(_) => panic!("unreachable system bus must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("system bus unavailable"), "{err}");
+    }
+
+    #[test]
+    fn non_absent_call_errors_are_not_misreported_as_missing_bluez() {
+        let failed = map_call_error(zbus::Error::InputOutput(std::sync::Arc::new(
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        )));
+        assert!(!matches!(failed, AgentShellError::Timeout(_)), "{failed:?}");
+        assert!(
+            !matches!(failed, AgentShellError::BackendUnavailable(_)),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn non_array_uuids_are_ignored() {
+        let objects = objects(&[(
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_09",
+            device_with(&[
+                ("Address", value("AA:BB:CC:DD:EE:09")),
+                ("UUIDs", value("not-an-array")),
+            ]),
+        )]);
+        let devices = map_devices(&objects);
+        assert_eq!(devices.len(), 1);
+        assert!(devices[0].uuids.is_empty());
+    }
 }

@@ -295,4 +295,90 @@ mod tests {
         .is_none());
         assert!(map_raw_to_core(RawEvent::KWinActiveWindowChanged { id: None }).is_none());
     }
+
+    // ---- 真实 X server 上的 PropertyNotify 差分（Xvfb / X11 会话）----
+
+    use x11rb::protocol::xproto::PropMode;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    fn set_windows(x11: &X11DisplayServer, property: u32, values: &[u32]) {
+        x11.connection()
+            .change_property32(
+                PropMode::REPLACE,
+                x11.root_window(),
+                property,
+                x11rb::protocol::xproto::AtomEnum::WINDOW,
+                values,
+            )
+            .unwrap();
+        let _ = x11.connection().flush();
+    }
+
+    #[test]
+    fn monitor_reports_added_removed_and_focused_windows() {
+        let Ok(server) = X11DisplayServer::connect() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let x11 = Arc::new(server);
+        let atoms = *x11.atoms();
+        set_windows(&x11, atoms._NET_CLIENT_LIST_STACKING, &[111]);
+        set_windows(&x11, atoms._NET_ACTIVE_WINDOW, &[111]);
+        x11.sync().unwrap();
+
+        let mut monitor = spawn_ewmh_monitor(&x11).expect("subscribe root PropertyNotify");
+        let mut rx = monitor.take_rx().expect("event receiver");
+        // 让事件线程先完成初始快照，避免把启动前状态当成变更。
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // 新增窗口 → WindowAdded；随后切换焦点 → ActiveWindowChanged。
+        set_windows(&x11, atoms._NET_CLIENT_LIST_STACKING, &[111, 222]);
+        x11.sync().unwrap();
+        let added = rx.blocking_recv().expect("added event");
+        assert!(
+            matches!(&added, RawEvent::KWinWindowAdded { id } if id == "222"),
+            "expected WindowAdded(222), got {added:?}"
+        );
+
+        set_windows(&x11, atoms._NET_ACTIVE_WINDOW, &[222]);
+        x11.sync().unwrap();
+        let focused = rx.blocking_recv().expect("focus event");
+        assert!(
+            matches!(&focused, RawEvent::KWinActiveWindowChanged { id } if id.as_deref() == Some("222")),
+            "expected ActiveWindowChanged(222), got {focused:?}"
+        );
+
+        // 移除窗口 → WindowRemoved。
+        set_windows(&x11, atoms._NET_CLIENT_LIST_STACKING, &[222]);
+        x11.sync().unwrap();
+        let removed = rx.blocking_recv().expect("removed event");
+        assert!(
+            matches!(&removed, RawEvent::KWinWindowRemoved { id } if id == "111"),
+            "expected WindowRemoved(111), got {removed:?}"
+        );
+
+        // 失去焦点不产出事件（与 event_monitor.js 的 `if (w)` 守卫一致）。
+        set_windows(&x11, atoms._NET_ACTIVE_WINDOW, &[0]);
+        x11.sync().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            rx.try_recv().is_err(),
+            "clearing focus must not emit a focus event"
+        );
+    }
+
+    #[test]
+    fn take_rx_is_one_shot() {
+        let Ok(server) = X11DisplayServer::connect() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let x11 = Arc::new(server);
+        let mut monitor = spawn_ewmh_monitor(&x11).expect("monitor");
+        assert!(monitor.take_rx().is_some());
+        assert!(
+            monitor.take_rx().is_none(),
+            "receiver is taken exactly once"
+        );
+    }
 }

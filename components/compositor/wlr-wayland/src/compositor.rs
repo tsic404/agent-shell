@@ -916,4 +916,236 @@ mod tests {
         let state = WlrState::new();
         assert!(state.find_handle("nonexistent").is_none());
     }
+
+    #[test]
+    fn to_window_info_maps_state_bits_in_protocol_order() {
+        let info = ToplevelInfo {
+            title: "Term".into(),
+            app_id: "foot".into(),
+            object_id: "wl_toplevel@9".into(),
+            state_bytes: vec![
+                ToplevelState::Minimized as u8,
+                ToplevelState::Maximized as u8,
+                ToplevelState::Fullscreen as u8,
+                ToplevelState::Activated as u8,
+            ],
+        };
+        let wi = WlrWaylandCompositor::to_window_info(&info, 7);
+        assert_eq!(
+            wi.states,
+            vec![
+                WindowState::Minimized,
+                WindowState::Maximized,
+                WindowState::FullScreen,
+            ]
+        );
+        assert_eq!(wi.stacking_order, 7);
+        assert_eq!(wi.pid, 0);
+        assert_eq!(wi.geometry, Rect::default());
+        assert!(wi.workspace_id.is_none());
+        assert!(wi.monitor_id.is_none());
+        assert_eq!(wi.window_type, WindowType::Normal);
+        assert!(!wi.keep_above);
+    }
+
+    /// socketpair 裸 Wayland 服务端：无 global，只驱动 wl_display sync 回调。
+    struct WaylandTestServer {
+        done: Arc<std::sync::atomic::AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WaylandTestServer {
+        fn start() -> (Self, Connection) {
+            use std::os::unix::net::UnixStream;
+            use std::sync::atomic::Ordering;
+            use std::time::Duration;
+
+            let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_t = Arc::clone(&done);
+            let join = std::thread::spawn(move || {
+                let mut backend =
+                    wayland_backend::rs::server::Backend::<()>::new().expect("wayland backend");
+                let mut handle = backend.handle();
+                handle
+                    .insert_client(server_stream, Arc::new(()))
+                    .expect("insert client");
+                for _ in 0..100_000 {
+                    if done_t.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = backend.dispatch_all_clients(&mut ());
+                    let _ = backend.flush(None);
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            });
+            let conn = Connection::from_socket(client_stream).expect("client connection");
+            (
+                Self {
+                    done,
+                    join: Some(join),
+                },
+                conn,
+            )
+        }
+    }
+
+    impl Drop for WaylandTestServer {
+        fn drop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn bare_compositor() -> (WlrWaylandCompositor, WaylandTestServer) {
+        let (server, conn) = WaylandTestServer::start();
+        let ds = WaylandDisplayServer::connect_with(conn).expect("wayland core connect");
+        let compositor =
+            WlrWaylandCompositor::connect_with(ds).expect("wlr base connect without globals");
+        (compositor, server)
+    }
+
+    #[test]
+    fn bare_server_reports_every_protocol_as_unbound() {
+        let (comp, _server) = bare_compositor();
+        assert_eq!(comp.bound_count(), 0);
+        assert!(comp.foreign_toplevel().is_none());
+        assert_eq!(comp.bind_failures().len(), 7);
+        for (name, reason) in comp.bind_failures() {
+            assert!(!name.is_empty());
+            assert!(!reason.is_empty(), "{name} has no failure detail");
+        }
+        let lines = comp.doctor_lines();
+        assert_eq!(lines.len(), 10, "{lines:?}");
+        assert!(lines[0].contains("wayland-0") && lines[0].contains("0 globals"));
+        assert!(lines[1].starts_with("⚠ wlr 协议") && lines[1].contains("0/7 bound"));
+        assert!(lines[2].contains("foreign-toplevel") && lines[2].contains("not bound"));
+        assert!(lines[9].starts_with("⚠ 事件流"));
+        assert_eq!(comp.display_server().global_count(), 0);
+        let debug = format!("{comp:?}");
+        assert!(debug.contains("WlrWaylandCompositor") && debug.contains("bound_count: 0"));
+    }
+
+    #[test]
+    fn bindings_mut_is_the_same_binding_set() {
+        let (mut comp, _server) = bare_compositor();
+        let failures = comp.bindings().bind_failures.len();
+        comp.bindings_mut()
+            .bind_failures
+            .push(("synthetic", "test".into()));
+        assert_eq!(comp.bind_failures().len(), failures + 1);
+        assert_eq!(comp.bound_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn component_identity_capabilities_and_health_without_bindings() {
+        let (comp, _server) = bare_compositor();
+        assert_eq!(comp.name(), "wlr-wayland-compositor");
+        assert_eq!(comp.component_type(), ComponentType::Compositor);
+        assert!(comp.is_available());
+        let caps = comp.capabilities();
+        assert!(!caps.window_management);
+        assert!(!caps.workspace_management);
+        assert!(!caps.monitor_layout);
+        assert!(!caps.window_events);
+        assert!(!caps.workspace_events);
+        assert!(!caps.native_input);
+        assert!(!caps.native_capture);
+        assert!(!caps.virtual_desktops);
+        match comp.health().await {
+            ComponentHealth::Degraded(reason) => {
+                assert!(reason.contains("no wlr protocols"), "{reason}")
+            }
+            other => panic!("unexpected health: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_cache_queries_return_empty_or_not_found() {
+        let (comp, _server) = bare_compositor();
+        assert!(comp.list_windows().await.expect("windows").is_empty());
+        assert!(comp.get_active_window().await.expect("active").is_none());
+        assert!(comp.list_workspaces().await.expect("workspaces").is_empty());
+        assert!(comp.list_monitors().await.expect("monitors").is_empty());
+
+        let id = WindowId {
+            native_id: "wl_toplevel@404".into(),
+            de_type: DesktopEnvironment::WLRWayland,
+        };
+        let err = comp.get_window_info(&id).await.expect_err("missing window");
+        assert!(
+            matches!(err, AgentShellError::WindowNotFound(ref native) if native == "wl_toplevel@404"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_mutations_on_missing_handles_report_window_not_found() {
+        let (comp, _server) = bare_compositor();
+        let id = WindowId {
+            native_id: "wl_toplevel@404".into(),
+            de_type: DesktopEnvironment::WLRWayland,
+        };
+        for result in [
+            comp.focus_window(&id).await,
+            comp.minimize_window(&id).await,
+            comp.unminimize_window(&id).await,
+            comp.maximize_window(&id).await,
+            comp.close_window(&id).await,
+        ] {
+            assert!(
+                matches!(result, Err(AgentShellError::WindowNotFound(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn geometry_and_workspace_operations_are_not_implemented() {
+        let (comp, _server) = bare_compositor();
+        let id = WindowId {
+            native_id: "wl_toplevel@1".into(),
+            de_type: DesktopEnvironment::WLRWayland,
+        };
+        let ws = WorkspaceId {
+            native_id: "1".into(),
+            de_type: DesktopEnvironment::WLRWayland,
+        };
+        assert!(matches!(
+            comp.move_window(&id, 1, 2).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.resize_window(&id, 100, 80).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.set_window_geometry(&id, Rect::default()).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.activate_workspace(&ws).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.move_window_to_workspace(&id, &ws).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn subscribe_returns_an_event_stream_that_is_already_ended() {
+        let (comp, _server) = bare_compositor();
+        let stream = comp.subscribe().await.expect("subscribe");
+        assert!(stream.next_event().await.is_none());
+    }
+
+    #[test]
+    fn wlr_state_default_matches_new() {
+        let state = WlrState::default();
+        assert!(state.snapshot().is_empty());
+        assert!(state.find_handle("anything").is_none());
+    }
 }

@@ -57,6 +57,7 @@ version = "0.1.0"
 dependencies = [
  "agent-shell-core",
  "async-trait",
+ "tempfile",
  "tokio",
  "tracing",
  "zbus",
@@ -388,6 +389,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "wayland-backend",
+ "wayland-client",
 ]
 
 [[package]]
@@ -408,7 +411,9 @@ dependencies = [
  "agent-shell-displayserver-wayland",
  "async-trait",
  "parking_lot",
+ "tokio",
  "tracing",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
@@ -542,6 +547,7 @@ dependencies = [
  "agent-shell-core",
  "async-trait",
  "regex",
+ "tempfile",
  "tokio",
  "tracing",
  "zbus",
@@ -578,6 +584,7 @@ dependencies = [
  "agent-shell-core",
  "async-trait",
  "futures-lite",
+ "libc",
  "serde",
  "tokio",
  "tracing",
@@ -593,6 +600,7 @@ version = "0.1.0"
 dependencies = [
  "agent-shell-core",
  "async-trait",
+ "tempfile",
  "tokio",
  "tracing",
  "zbus",

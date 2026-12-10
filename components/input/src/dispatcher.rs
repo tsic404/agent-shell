@@ -930,6 +930,14 @@ impl InputDispatcher {
             op_budget: INPUT_OPERATION_BUDGET,
         }
     }
+
+    /// 测试装配：标记某个候选仍在等待授权确认（doctor 降级态用）。
+    pub(crate) fn test_mark_recovering(&self, i: usize) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .recovering = Some(i);
+    }
 }
 
 #[cfg(test)]
@@ -1878,5 +1886,212 @@ mod tests {
             }
         }
         d
+    }
+
+    #[test]
+    fn op_capability_names_each_operation() {
+        let combo = combo(true);
+        assert_eq!(
+            Op::Key(&combo).capability(),
+            "键盘注入 (keyboard-injection)"
+        );
+        assert_eq!(
+            Op::Text("x", 0).capability(),
+            "键盘注入 (keyboard-injection)"
+        );
+        assert_eq!(
+            Op::Move(1, 2).capability(),
+            "绝对坐标定位 (absolute-pointer)"
+        );
+        assert_eq!(
+            Op::Click(MouseButton::Left).capability(),
+            "指针按键注入 (pointer-button)"
+        );
+        assert_eq!(Op::Scroll(0, 1).capability(), "滚轮注入 (pointer-scroll)");
+    }
+
+    #[test]
+    fn setup_failure_display_keeps_classification() {
+        assert_eq!(
+            SetupFailure::CapabilityGap("no absolute-pointer".into()).to_string(),
+            "no absolute-pointer"
+        );
+        let pending = SetupFailure::Pending(AgentShellError::Permission("portal pending".into()));
+        assert!(pending.to_string().contains("portal pending"));
+        let unavailable = SetupFailure::Unavailable(AgentShellError::DBus("bus gone".into()));
+        assert!(unavailable.to_string().contains("bus gone"));
+    }
+
+    #[test]
+    fn transient_setup_failures_are_retryable_only() {
+        assert!(is_transient_setup_failure(&AgentShellError::DBus(
+            "x".into()
+        )));
+        assert!(is_transient_setup_failure(&AgentShellError::Input(
+            "x".into()
+        )));
+        assert!(is_transient_setup_failure(&AgentShellError::Timeout(
+            "x".into()
+        )));
+        assert!(!is_transient_setup_failure(&AgentShellError::Permission(
+            "x".into()
+        )));
+        assert!(!is_transient_setup_failure(
+            &AgentShellError::BackendUnavailable("x".into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn default_health_follows_availability() {
+        let available = FakeBackend::new("up", 0);
+        assert_eq!(available.health().await, ComponentHealth::Healthy);
+        let unavailable = FakeBackend::new("down", usize::MAX);
+        assert_eq!(
+            unavailable.health().await,
+            ComponentHealth::Degraded("probe failed at health check".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_exhaustion_demotes_to_next_candidate() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let flaky = FlakySetupBackend {
+            fail_times: usize::MAX,
+            attempts: Arc::clone(&attempts),
+        };
+        let ok = FakeBackend::new("ok", 0);
+        let d = dispatch_with(vec![Box::new(flaky), Box::new(ok)], Some(0));
+        d.send_key(&combo(true)).await.expect("falls back to ok");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            INPUT_RETRIES as usize,
+            "transient failures retry up to the §19 budget"
+        );
+        assert_eq!(d.active_backend_name(), Some("ok"));
+    }
+
+    #[test]
+    fn demote_only_advances_when_failed_is_active() {
+        let d = dispatch_with(
+            vec![
+                Box::new(FakeBackend::new("a", 0)),
+                Box::new(FakeBackend::new("b", 0)),
+            ],
+            Some(1),
+        );
+        d.state.lock().expect("state lock").recovering = Some(0);
+        d.demote(0);
+        assert_eq!(
+            d.active_backend_name(),
+            Some("b"),
+            "non-active failure must not move the cursor"
+        );
+        assert_eq!(
+            d.recovering_backend_name(),
+            None,
+            "demoting a candidate also clears its recovering mark"
+        );
+    }
+
+    #[test]
+    fn empty_chain_error_without_probe_reasons_is_generic() {
+        let err = InputDispatcher::test_empty(None).empty_chain_error(DesktopEnvironment::Tty);
+        assert_eq!(
+            err.to_string(),
+            "Backend not available: input: no usable input backend in Tty session"
+        );
+    }
+
+    #[test]
+    fn chain_accessors_report_probe_and_order() {
+        let d = dispatch_with(
+            vec![
+                Box::new(FakeBackend::new("a", 0)),
+                Box::new(FakeBackend::new("b", 0)),
+            ],
+            Some(0),
+        );
+        assert_eq!(d.backend_names(), vec!["a", "b"]);
+        assert_eq!(d.probe_failure(), None);
+        assert_eq!(d.recovering_backend_name(), None);
+        assert_eq!(
+            InputDispatcher::test_empty(Some("probe root cause".into())).probe_failure(),
+            Some("probe root cause")
+        );
+    }
+
+    #[tokio::test]
+    async fn active_health_reads_selected_backend() {
+        let d = dispatch_with(vec![Box::new(FakeBackend::new("a", 0))], Some(0));
+        assert_eq!(d.active_health().await, ComponentHealth::Healthy);
+        let empty = dispatch_with(Vec::new(), None);
+        assert_eq!(empty.active_health().await, ComponentHealth::Unavailable);
+    }
+
+    #[test]
+    fn persist_active_creates_missing_parent_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("input-active.json");
+        persist_active(&path, "uinput");
+        let parsed: PersistedActive =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("state file"))
+                .expect("valid json");
+        assert_eq!(parsed.active, "uinput");
+    }
+
+    #[test]
+    fn clear_active_state_tolerates_missing_file_and_directory_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        clear_active_state(&dir.path().join("absent.json"));
+        let as_dir = dir.path().join("state-dir");
+        std::fs::create_dir(&as_dir).expect("create dir");
+        clear_active_state(&as_dir);
+        assert!(
+            as_dir.is_dir(),
+            "a failed removal must not delete the directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_candidate_is_chain_head_and_selected_first() {
+        // 原生协议候选（KDE fake_input 等）必须作为链首：探测 libei/uinput
+        // 失败或可用都不影响「原生可用即选中」。
+        let d = InputDispatcher::new_with_native(
+            DesktopEnvironment::GNOME,
+            Some(Box::new(FakeBackend::new("native", 0))),
+            None,
+        )
+        .await
+        .expect("native candidate keeps the chain non-empty");
+        assert_eq!(d.backend_names().first(), Some(&"native"));
+        assert_eq!(d.active_backend_name(), Some("native"));
+    }
+
+    #[tokio::test]
+    async fn tty_assembly_keeps_native_candidate() {
+        // TTY 跳过 libei/uinput 探测，但显式传入的原生候选仍然可用。
+        let d = InputDispatcher::new_with_native(
+            DesktopEnvironment::Tty,
+            Some(Box::new(FakeBackend::new("native", 0))),
+            None,
+        )
+        .await
+        .expect("native candidate is available even on TTY");
+        assert_eq!(d.active_backend_name(), Some("native"));
+        d.send_key(&combo(false))
+            .await
+            .expect("delegates to native");
+    }
+
+    #[test]
+    fn persist_active_reports_unusable_parent_without_panicking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("blocking-file");
+        std::fs::write(&file, b"x").expect("create file");
+        // 父路径是文件：create_dir_all 失败，只记诊断日志、不 panic。
+        persist_active(&file.join("input-active.json"), "uinput");
+        assert!(file.is_file(), "the blocking file must be left untouched");
+        // 空路径没有父目录：同样只记日志。
+        persist_active(Path::new(""), "uinput");
     }
 }

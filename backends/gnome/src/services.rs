@@ -276,3 +276,53 @@ impl agent_shell_core::component::LauncherComponent for GnomeLauncher {
         self.0.launch_uri(uri).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_scheme_maps_to_gsettings_values() {
+        assert_eq!(scheme_to_gsettings(ColorScheme::Dark), "prefer-dark");
+        assert_eq!(scheme_to_gsettings(ColorScheme::Light), "default");
+        assert_eq!(scheme_to_gsettings(ColorScheme::NoPreference), "default");
+    }
+
+    #[test]
+    fn service_names_are_the_documented_gnome_ones() {
+        assert_eq!(GNOME_POWER_SERVICE, "org.gnome.SettingsDaemon.Power");
+        assert_eq!(GNOME_SCREENSAVER, "org.gnome.ScreenSaver");
+    }
+
+    #[tokio::test]
+    async fn wallpaper_with_missing_file_reports_the_path() {
+        let missing = format!(
+            "/nonexistent/agent-shell-gnome-{}/wallpaper.png",
+            std::process::id()
+        );
+        let err = GnomeAppearance
+            .set_wallpaper(&missing)
+            .await
+            .expect_err("canonicalize must fail");
+        assert!(matches!(err, AgentShellError::Other(_)), "{err:?}");
+        assert!(
+            err.to_string().contains(&missing),
+            "error must name the offending path: {err}"
+        );
+    }
+
+    #[test]
+    fn appearance_identity_is_stable() {
+        assert_eq!(GnomeAppearance.name(), "gnome-appearance");
+        assert_eq!(GnomeAppearance.component_type(), ComponentType::Appearance);
+        assert!(GnomeAppearance.is_available());
+    }
+
+    #[test]
+    fn launcher_defaults_to_the_shared_desktop_file_launcher() {
+        let launcher = GnomeLauncher::default();
+        assert_eq!(launcher.name(), "gnome-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert_eq!(launcher.is_available(), launcher.0.is_available());
+    }
+}

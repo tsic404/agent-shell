@@ -1540,4 +1540,397 @@ mod tests {
         assert!(ok.is_ok());
         assert!(d.event_pipeline_started, "成功应置位启动标志");
     }
+
+    // ── 验收合成器：窗口/工作区/doctor/事件管线状态机 ──
+
+    fn install_fake(
+        d: &mut TestDaemon,
+        fake: crate::test_support::FakeCompositor,
+        de_type: agent_shell_core::types::DesktopEnvironment,
+        source: event::EventSource,
+    ) {
+        d.install_acceptance_compositor(std::sync::Arc::new(fake), de_type, source);
+    }
+
+    fn fake_with_desktop() -> crate::test_support::FakeCompositor {
+        crate::test_support::FakeCompositor::named("kwin-compositor")
+            .with_windows(vec![
+                crate::test_support::fake_window("w1", "Editor", "kate"),
+                crate::test_support::fake_window("w2", "Terminal", "konsole"),
+            ])
+            .with_workspaces(vec![
+                crate::test_support::fake_workspace("0", "Desktop 1", 1, true),
+                crate::test_support::fake_workspace("1", "Desktop 2", 2, false),
+            ])
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_reports_identity_and_capabilities() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        install_fake(
+            &mut d,
+            fake_with_desktop(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+
+        assert!(d.has_compositor());
+        assert_eq!(d.compositor_report(), "kwin-compositor");
+        assert!(d.compositor_health().is_ok());
+        assert_eq!(
+            d.compositor_capabilities(),
+            agent_shell_core::component::BackendCapabilities {
+                window_management: true,
+                workspace_management: true,
+                monitor_layout: false,
+                window_events: true,
+                workspace_events: true,
+                native_input: false,
+                native_capture: false,
+                virtual_desktops: true,
+                effects_control: false,
+            }
+        );
+        assert_eq!(
+            d.lazy_capabilities(),
+            &["window_events", "workspace_events"]
+        );
+        assert_eq!(d.event_source_kind(), event::EventSource::KWinWayland);
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_window_listing_warms_cache_and_queries_info() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let fake = fake_with_desktop();
+        install_fake(
+            &mut d,
+            fake.clone(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+
+        let (wins, from_cache) = d.list_windows().await.expect("list windows");
+        assert_eq!(wins.len(), 2);
+        assert!(!from_cache, "first query is served by the backend");
+        // 查询差分把新窗口写入 ring（事件管线的兜底数据源）。
+        assert_eq!(d.ring.snapshot().len(), 2);
+        assert!(matches!(
+            d.ring.snapshot().first(),
+            Some(event::DesktopEvent::WindowOpened { .. })
+        ));
+        assert_eq!(d.windows_cached(), Some(2));
+
+        let (cached, from_cache) = d.list_windows().await.expect("cached list");
+        assert!(from_cache, "second query within TTL uses the cache");
+        assert_eq!(cached.len(), 2);
+        assert_eq!(d.ring.snapshot().len(), 2, "cache hit must not republish");
+
+        let info = d.window_info("w1").await.expect("window info");
+        assert_eq!(info.title, "Editor");
+        assert_eq!(info.app_id, "kate");
+        let (code, msg) = d.window_info("missing").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+        assert!(msg.contains("window not found"), "{msg}");
+        assert!(fake.calls().is_empty(), "read paths must not write");
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_window_ops_reach_backend() {
+        use agent_shell_rpc::WindowOpKind as K;
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let fake = fake_with_desktop();
+        install_fake(
+            &mut d,
+            fake.clone(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+
+        d.window_op("w1", K::Focus, 0, 0, 0, 0).await.unwrap();
+        d.window_op("w1", K::Move, 30, 40, 0, 0).await.unwrap();
+        d.window_op("w1", K::Resize, 0, 0, 640, 480).await.unwrap();
+        d.window_op("w1", K::Minimize, 0, 0, 0, 0).await.unwrap();
+        d.window_op("w1", K::Restore, 0, 0, 0, 0).await.unwrap();
+        d.window_op("w2", K::Close, 0, 0, 0, 0).await.unwrap();
+
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "focus:w1".to_string(),
+                "move:w1:30,40".to_string(),
+                "resize:w1:640,480".to_string(),
+                "minimize:w1".to_string(),
+                "restore:w1".to_string(),
+                "close:w2".to_string(),
+            ]
+        );
+        let (code, msg) = d
+            .window_op("missing", K::Focus, 0, 0, 0, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+        assert!(msg.contains("window not found"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_window_op_surfaces_backend_failure() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        install_fake(
+            &mut d,
+            fake_with_desktop().with_op_failure("compositor gone"),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+        let (code, msg) = d
+            .window_op("w1", agent_shell_rpc::WindowOpKind::Focus, 0, 0, 0, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendError);
+        assert!(msg.contains("compositor gone"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_workspaces_resolve_and_activate() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let fake = fake_with_desktop();
+        install_fake(
+            &mut d,
+            fake.clone(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+
+        let workspaces = d.list_workspaces().await.expect("list workspaces");
+        assert_eq!(workspaces.len(), 2);
+        assert_eq!(workspaces[0].name, "Desktop 1");
+
+        d.activate_workspace("2").await.expect("activate by number");
+        d.activate_workspace("Desktop 1")
+            .await
+            .expect("activate by name");
+        d.activate_workspace("1")
+            .await
+            .expect("activate by native id");
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "activate:1".to_string(),
+                "activate:0".to_string(),
+                "activate:0".to_string(),
+            ]
+        );
+
+        let (code, msg) = d.activate_workspace("nope").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+        assert!(msg.contains("workspace not found"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn acceptance_compositor_doctor_lines_and_raw_source_lifecycle() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        install_fake(
+            &mut d,
+            fake_with_desktop(),
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            event::EventSource::MutterExtension,
+        );
+        d.set_acceptance_doctor_lines(vec!["bridge: registered".into()]);
+        assert_eq!(
+            d.doctor_lines_async().await,
+            vec!["bridge: registered".to_string()]
+        );
+
+        // 无原始事件源：管线不启动，保持查询差分兜底。
+        d.ensure_event_pipeline().await.expect("unavailable is ok");
+        assert!(!d.acceptance_event_pipeline_started());
+        assert_eq!(d.acceptance_raw_source_taken(), 0);
+
+        d.set_acceptance_raw_source(Some(Box::new(FakeRawSource)));
+        d.ensure_event_pipeline().await.expect("pipeline start");
+        assert!(d.acceptance_event_pipeline_started());
+        assert_eq!(d.acceptance_raw_source_taken(), 1);
+        // 幂等：第二次订阅不重复取流。
+        d.ensure_event_pipeline().await.expect("idempotent");
+        assert_eq!(d.acceptance_raw_source_taken(), 1);
+    }
+
+    #[tokio::test]
+    async fn window_resolver_uses_acceptance_compositor_for_full_window_info() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        install_fake(
+            &mut d,
+            fake_with_desktop(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+        let compositor = std::sync::Arc::clone(d.compositor.as_ref().expect("compositor"));
+        let resolver = window_resolver(compositor);
+        let info = resolver("w1").await.expect("resolved window");
+        assert_eq!(info.title, "Editor");
+        assert_eq!(
+            info.id.de_type,
+            agent_shell_core::types::DesktopEnvironment::KDE
+        );
+        assert!(resolver("missing").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_compositor_recovery_installs_pending_backend_on_use() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        d.stage_compositor_recovery(
+            std::sync::Arc::new(fake_with_desktop()),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+            "startup channel failed",
+        );
+        assert!(!d.has_compositor());
+        let (code, msg) = match d.require_compositor() {
+            Ok(_) => panic!("expected missing compositor"),
+            Err(err) => err,
+        };
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        assert!(msg.contains("startup channel failed"), "{msg}");
+
+        d.ensure_compositor().await;
+        assert!(d.has_compositor(), "pending backend must be installed");
+        assert_eq!(d.compositor_report(), "kwin-compositor");
+        assert!(
+            d.compositor_error.is_none(),
+            "successful recovery clears the stored reason"
+        );
+        // 已装配时 ensure 不再探测（无 pending 可装）。
+        d.ensure_compositor().await;
+        assert_eq!(d.compositor_report(), "kwin-compositor");
+    }
+
+    #[tokio::test]
+    async fn staged_input_recovery_installs_pending_handle_on_use() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let handle = crate::test_support::fake_input_handle(vec![Box::new(
+            crate::test_support::FakeInput::healthy("fake-input"),
+        )])
+        .await
+        .expect("input handle");
+        d.stage_input_recovery(handle, "portal authorization pending");
+        assert!(d.input.is_none());
+        assert_eq!(
+            d.input_error.as_deref(),
+            Some("portal authorization pending")
+        );
+
+        d.ensure_input().await;
+        let input = d.input.as_ref().expect("recovered input handle");
+        assert_eq!(input.backend_name(), Some("fake-input"));
+        assert!(d.input_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn unavailable_acceptance_slots_report_reason_and_hint() {
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        d.install_acceptance_compositor_unavailable(Some("org.gnome.Shell.Eval unavailable"));
+        let (code, msg) = match d.require_compositor() {
+            Ok(_) => panic!("expected unavailable compositor"),
+            Err(err) => err,
+        };
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        assert!(msg.contains("org.gnome.Shell.Eval unavailable"), "{msg}");
+        assert!(msg.contains(ASSEMBLY_RECOVERY_HINT_EN), "{msg}");
+
+        d.install_acceptance_compositor_unavailable(None);
+        let (_, msg) = match d.require_compositor() {
+            Ok(_) => panic!("expected unavailable compositor"),
+            Err(err) => err,
+        };
+        assert_eq!(msg, "compositor channel unavailable in this session");
+
+        d.install_acceptance_input_unavailable(Some("no uinput"));
+        assert!(d.input.is_none());
+        assert_eq!(d.input_error.as_deref(), Some("no uinput"));
+        assert_eq!(d.acceptance_raw_source_taken(), 0);
+    }
+
+    #[tokio::test]
+    async fn event_pipeline_without_compositor_is_a_noop() {
+        let (d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let mut d = d.with_compositor_none();
+        assert!(!d.has_compositor());
+        d.ensure_event_pipeline()
+            .await
+            .expect("no compositor is ok");
+        assert!(!d.event_pipeline_started);
+        let resolver = noop_resolver();
+        d.apply_assembly_outcome(resolver, RawSourceOutcome::Unavailable)
+            .expect("unavailable keeps difference fallback");
+        assert!(!d.event_pipeline_started);
+    }
+    /// 无合成器会话的事件源标签与 doctor 子行：标签回落 KWinWayland（差分
+    /// 兜底不发原生源事件），doctor 无后端子行可拼——空槽不得伪造后端证据。
+    #[tokio::test]
+    async fn empty_compositor_slot_reports_default_source_and_no_doctor_lines() {
+        let sandbox = Sandbox::new();
+        let d = bare_daemon(&sandbox);
+        assert!(!d.has_compositor());
+        assert_eq!(d.event_source_kind(), event::EventSource::KWinWayland);
+        assert!(d.doctor_lines_async().await.is_empty());
+    }
+
+    /// 非 KWin 会话没有原生注入句柄与桌面几何来源：uinput 候选据此声明能力
+    /// 缺口，不得把绝对坐标换算错接到 KWin 私有接口。
+    #[tokio::test]
+    async fn non_kwin_backend_exposes_no_native_input_or_desktop_geometry() {
+        use agent_shell_core::types::DesktopEnvironment;
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        install_fake(
+            &mut d,
+            fake_with_desktop(),
+            DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+        let backend = d.compositor.as_ref().expect("acceptance backend");
+        assert!(backend.kwin_native_input().is_none());
+        assert!(backend.desktop_geometry().is_none());
+        assert!(backend.desktop_geometry_source().is_none());
+        assert_eq!(backend.de_type(), DesktopEnvironment::KDE);
+    }
+
+    /// 查询差分把「缓存有、后端已无」的窗口发布为 WindowClosed：无原生事件
+    /// 流的会话里，订阅者与 replay 只能靠这条兜底路径观测到窗口关闭。
+    #[tokio::test]
+    async fn window_difference_publishes_closed_event_once() {
+        use agent_shell_core::types::DesktopEnvironment;
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let fake = fake_with_desktop();
+        install_fake(
+            &mut d,
+            fake.clone(),
+            DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+
+        let (wins, from_cache) = d.list_windows().await.expect("initial list");
+        assert_eq!(wins.len(), 2);
+        assert!(!from_cache);
+        assert_eq!(d.ring.snapshot().len(), 2, "每个新窗口一条 WindowOpened");
+
+        // 后端侧窗口关闭；缓存过期使下一次查询重算差分。
+        fake.state()
+            .lock()
+            .windows
+            .retain(|w| w.id.native_id != "w2");
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let (wins, from_cache) = d.list_windows().await.expect("refresh");
+        assert_eq!(wins.len(), 1);
+        assert!(!from_cache);
+
+        let events = d.ring.snapshot();
+        assert_eq!(events.len(), 3, "只追加关闭事件，未重发 w1 的打开事件");
+        match events.last() {
+            Some(event::DesktopEvent::WindowClosed { id, source, .. }) => {
+                assert_eq!(id.native_id, "w2");
+                assert_eq!(*source, event::EventSource::KWinWayland);
+            }
+            other => panic!("expected WindowClosed, got {other:?}"),
+        }
+        assert_eq!(d.windows_cached(), Some(1), "缓存替换为当前窗口集");
+    }
 }

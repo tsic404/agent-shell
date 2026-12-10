@@ -310,4 +310,31 @@ mod tests {
         let seq = combo_to_press_sequence(&combo).unwrap();
         assert_eq!(seq, vec![(42, true), (30, false)]);
     }
+
+    #[test]
+    fn press_sequence_orders_all_modifiers_before_keys() {
+        let combo = KeyCombo {
+            keys: vec![],
+            modifiers: ModifierMask {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                meta: true,
+            },
+        };
+        assert_eq!(
+            combo_to_press_sequence(&combo).unwrap(),
+            vec![(29, false), (56, false), (42, false), (125, false)]
+        );
+    }
+
+    #[test]
+    fn press_sequence_rejects_unmappable_character() {
+        let err = combo_to_press_sequence(&KeyCombo {
+            keys: vec![Key::Char('中')],
+            modifiers: ModifierMask::NONE,
+        })
+        .expect_err("no evdev code for CJK character");
+        assert!(err.contains("cannot inject character"), "got: {err}");
+    }
 }

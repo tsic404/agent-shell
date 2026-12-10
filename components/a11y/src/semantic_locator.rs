@@ -701,4 +701,231 @@ mod tests {
             .expect_err("unknown path must fail");
         assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
     }
+
+    fn window(path: &str) -> WindowNode {
+        WindowNode {
+            bus_name: ":1.0".into(),
+            path: path.into(),
+            name: "win".into(),
+            states: AtspiState(0),
+        }
+    }
+
+    /// 直接读取返回错误：`locate_by_path` 必须原样上抛而非回退成 WindowNotFound。
+    struct DirectErrorSource;
+
+    #[async_trait]
+    impl TreeSource for DirectErrorSource {
+        async fn all_windows(&self) -> Result<Vec<WindowNode>> {
+            Ok(vec![])
+        }
+
+        async fn window_as_element(&self, _window: &WindowNode) -> Result<ElementNode> {
+            Err(AgentShellError::NotImplemented("direct error".into()))
+        }
+
+        async fn children(&self, _node: &ElementNode) -> Result<Vec<ElementNode>> {
+            Ok(vec![])
+        }
+
+        async fn element_at(&self, _bus: &str, _path: &str) -> Option<Result<ElementNode>> {
+            Some(Err(AgentShellError::DBus("direct read failed".into())))
+        }
+    }
+
+    /// 子枚举失败：路径 DFS 必须向上传播，不得折叠成「未找到」。
+    struct FailingPathSource;
+
+    #[async_trait]
+    impl TreeSource for FailingPathSource {
+        async fn all_windows(&self) -> Result<Vec<WindowNode>> {
+            Ok(vec![window("/w")])
+        }
+
+        async fn window_as_element(&self, _window: &WindowNode) -> Result<ElementNode> {
+            Ok(element_at("/w", "frame", "win"))
+        }
+
+        async fn children(&self, _node: &ElementNode) -> Result<Vec<ElementNode>> {
+            Err(AgentShellError::DBus("children gone".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn locate_honors_parent_role_and_name_constraint() {
+        let windows = vec![window("/w")];
+        let mut roots = std::collections::HashMap::new();
+        roots.insert("/w".to_string(), element_at("/w", "frame", "win"));
+        let mut children = std::collections::HashMap::new();
+        children.insert(
+            "/w".to_string(),
+            vec![
+                element_at("/w/panel", "panel", "pane"),
+                element_at("/w/outside", "push button", "OK"),
+            ],
+        );
+        children.insert(
+            "/w/panel".to_string(),
+            vec![element_at("/w/panel/ok", "push button", "OK")],
+        );
+        let locator = SemanticLocator::new(FakeWindows {
+            windows,
+            roots,
+            children,
+        });
+        let found = locator
+            .locate(&SemanticTarget::ByAccessibility {
+                role: Some("push button".into()),
+                name: Some("OK".into()),
+                parent_role: Some("panel".into()),
+                parent_name: Some("pane".into()),
+            })
+            .await
+            .expect("locate");
+        let paths: Vec<&str> = found.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/w/panel/ok"],
+            "only matches inside the constrained parent count"
+        );
+    }
+
+    #[tokio::test]
+    async fn find_elements_name_match_is_exact() {
+        let locator = fake_locator();
+        let root = element_at("/root", "frame", "win");
+        let found = locator
+            .find_elements(&root, None, Some("OK".into()))
+            .await
+            .expect("search");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "/root/btn1");
+
+        // 前缀重叠的控件不得被命中。
+        let found = locator
+            .find_elements(&root, Some("panel"), Some("OK".into()))
+            .await
+            .expect("search");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn locate_rejects_non_accessibility_strategies() {
+        let locator = fake_locator();
+        let err = locator
+            .locate(&SemanticTarget::ByTitle(
+                "Editor".into(),
+                agent_shell_core::types::TitleMatchMode::Exact,
+            ))
+            .await
+            .expect_err("only ByAccessibility is implemented");
+        assert!(matches!(err, AgentShellError::NotImplemented(_)), "{err:?}");
+        assert!(err.to_string().contains("locator strategy"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn locate_by_path_surfaces_direct_lookup_errors() {
+        let locator = SemanticLocator::new(DirectErrorSource);
+        let err = locator
+            .locate_by_path(Some(":1.0"), "/btn")
+            .await
+            .expect_err("direct read error must surface");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("direct read failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn locate_by_path_propagates_child_enumeration_failure() {
+        let locator = SemanticLocator::new(FailingPathSource);
+        let err = locator
+            .locate_by_path(None, "/missing")
+            .await
+            .expect_err("child failure must not look like not-found");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("children gone"), "{err}");
+    }
+
+    /// 构造深度为 `depth + 1` 的单链（节点 `/d0` … `/d{depth}`）。
+    fn chain(
+        depth: usize,
+    ) -> (
+        ElementNode,
+        std::collections::HashMap<String, Vec<ElementNode>>,
+    ) {
+        let mut children = std::collections::HashMap::new();
+        for index in 0..depth {
+            children.insert(
+                format!("/d{index}"),
+                vec![element_at(&format!("/d{}", index + 1), "panel", "")],
+            );
+        }
+        (element_at("/d0", "frame", "win"), children)
+    }
+
+    #[tokio::test]
+    async fn collect_by_path_stops_at_depth_limit() {
+        let max = MAX_TRAVERSE_DEPTH as usize;
+        let (root, children) = chain(max + 1);
+        let mut roots = std::collections::HashMap::new();
+        roots.insert("/w".to_string(), root);
+        let locator = SemanticLocator::new(FakeWindows {
+            windows: vec![window("/w")],
+            roots,
+            children,
+        });
+        let err = locator
+            .locate_by_path(None, &format!("/d{}", max + 1))
+            .await
+            .expect_err("beyond-depth path must not be found");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn search_stops_at_depth_limit() {
+        let max = MAX_TRAVERSE_DEPTH as usize;
+        let (root, children) = chain(max + 1);
+        let locator = SemanticLocator::new(FakeTree { children });
+        let found = locator
+            .find_elements(&root, None, None)
+            .await
+            .expect("search");
+        assert_eq!(
+            found.len(),
+            max + 1,
+            "root plus nodes up to MAX_TRAVERSE_DEPTH"
+        );
+        assert_eq!(found.last().unwrap().path, format!("/d{max}"));
+    }
+
+    #[tokio::test]
+    async fn search_caps_results_at_the_global_limit() {
+        let mut children = std::collections::HashMap::new();
+        children.insert(
+            "/root".to_string(),
+            (0..=MAX_SEARCH_RESULTS)
+                .map(|index| element_at(&format!("/root/c{index}"), "push button", "leaf"))
+                .collect(),
+        );
+        let locator = SemanticLocator::new(FakeTree { children });
+        let root = element_at("/root", "frame", "win");
+        let found = locator
+            .find_elements(&root, None, None)
+            .await
+            .expect("search");
+        assert_eq!(found.len(), MAX_SEARCH_RESULTS);
+    }
+
+    #[tokio::test]
+    async fn locate_reports_missing_window_root() {
+        let locator = SemanticLocator::new(FakeWindows {
+            windows: vec![window("/w")],
+            roots: std::collections::HashMap::new(),
+            children: std::collections::HashMap::new(),
+        });
+        let err = locator
+            .locate(&unfiltered_target())
+            .await
+            .expect_err("window without root must fail");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+    }
 }

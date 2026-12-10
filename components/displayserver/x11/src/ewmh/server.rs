@@ -1352,4 +1352,621 @@ mod tests {
         server.conn.destroy_window(win).unwrap();
         let _ = server.conn.flush();
     }
+
+    // ---- EWMH 读写与请求（真实 X server：Xvfb / XWayland）----
+
+    use x11rb::protocol::xproto::{CreateWindowAux, PropMode, WindowClass};
+    use x11rb::wrapper::ConnectionExt as _;
+
+    fn live_server() -> Option<X11DisplayServer> {
+        X11DisplayServer::connect().ok()
+    }
+
+    fn new_window(
+        server: &X11DisplayServer,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> x11rb::protocol::xproto::Window {
+        let win = server.connection().generate_id().unwrap();
+        server
+            .connection()
+            .create_window(
+                24,
+                win,
+                server.root_window(),
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0xffffff),
+            )
+            .unwrap();
+        server.connection().map_window(win).unwrap();
+        let _ = server.connection().flush();
+        server.sync().unwrap();
+        win
+    }
+
+    fn set_cardinals(
+        server: &X11DisplayServer,
+        window: x11rb::protocol::xproto::Window,
+        property: u32,
+        values: &[u32],
+    ) {
+        server
+            .connection()
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::CARDINAL,
+                values,
+            )
+            .unwrap();
+        let _ = server.connection().flush();
+    }
+
+    fn set_atoms(
+        server: &X11DisplayServer,
+        window: x11rb::protocol::xproto::Window,
+        property: u32,
+        values: &[u32],
+    ) {
+        server
+            .connection()
+            .change_property32(PropMode::REPLACE, window, property, AtomEnum::ATOM, values)
+            .unwrap();
+        let _ = server.connection().flush();
+    }
+
+    fn set_windows(
+        server: &X11DisplayServer,
+        window: x11rb::protocol::xproto::Window,
+        property: u32,
+        values: &[u32],
+    ) {
+        server
+            .connection()
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::WINDOW,
+                values,
+            )
+            .unwrap();
+        let _ = server.connection().flush();
+    }
+
+    fn set_text(
+        server: &X11DisplayServer,
+        window: x11rb::protocol::xproto::Window,
+        property: u32,
+        value: &str,
+    ) {
+        server
+            .connection()
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::STRING,
+                value.as_bytes(),
+            )
+            .unwrap();
+        let _ = server.connection().flush();
+    }
+
+    #[test]
+    fn client_list_and_stacking_read_root_properties() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let w1 = new_window(&server, 0, 0, 100, 100);
+        let w2 = new_window(&server, 120, 0, 100, 100);
+        set_windows(
+            &server,
+            server.root_window(),
+            server.atoms()._NET_CLIENT_LIST,
+            &[w1, w2],
+        );
+        set_windows(
+            &server,
+            server.root_window(),
+            server.atoms()._NET_CLIENT_LIST_STACKING,
+            &[w2, w1],
+        );
+        assert_eq!(server.get_client_list().unwrap(), vec![w1, w2]);
+        assert_eq!(
+            server.get_client_list_stacking().unwrap(),
+            vec![w2, w1],
+            "stacking order preserves bottom→top order from the property"
+        );
+
+        // 属性缺失时返回空列表而非错误。
+        server
+            .connection()
+            .delete_property(server.root_window(), server.atoms()._NET_CLIENT_LIST)
+            .unwrap();
+        let _ = server.connection().flush();
+        assert!(server.get_client_list().unwrap().is_empty());
+
+        server.connection().destroy_window(w1).unwrap();
+        server.connection().destroy_window(w2).unwrap();
+        let _ = server.connection().flush();
+    }
+
+    #[test]
+    fn desktop_state_reads_active_current_count_and_work_area() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let root = server.root_window();
+        let win = new_window(&server, 0, 0, 50, 50);
+        set_windows(&server, root, server.atoms()._NET_ACTIVE_WINDOW, &[win]);
+        set_cardinals(&server, root, server.atoms()._NET_CURRENT_DESKTOP, &[2]);
+        set_cardinals(&server, root, server.atoms()._NET_NUMBER_OF_DESKTOPS, &[4]);
+        set_cardinals(
+            &server,
+            root,
+            server.atoms()._NET_WORKAREA,
+            &[0, 24, 1920, 1056, 0, 0, 0, 0],
+        );
+
+        assert_eq!(server.get_active_window().unwrap(), Some(win));
+        assert_eq!(server.get_current_desktop().unwrap(), 2);
+        assert_eq!(server.get_number_of_desktops().unwrap(), 4);
+        assert_eq!(
+            server.get_work_area().unwrap(),
+            Some(Rect {
+                x: 0,
+                y: 24,
+                width: 1920,
+                height: 1056
+            })
+        );
+
+        // 活动窗口为 0（无焦点）→ None；工作区属性为空 → None。
+        set_windows(&server, root, server.atoms()._NET_ACTIVE_WINDOW, &[0]);
+        assert_eq!(server.get_active_window().unwrap(), None);
+        set_cardinals(&server, root, server.atoms()._NET_WORKAREA, &[]);
+        assert_eq!(server.get_work_area().unwrap(), None);
+
+        // 当前桌面/总数缺失 → 结构化错误（不是默认 0）。
+        server
+            .connection()
+            .delete_property(root, server.atoms()._NET_CURRENT_DESKTOP)
+            .unwrap();
+        let _ = server.connection().flush();
+        assert!(server.get_current_desktop().is_err());
+
+        server.connection().destroy_window(win).unwrap();
+        let _ = server.connection().flush();
+    }
+
+    #[test]
+    fn window_metadata_roundtrips_through_properties() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let win = new_window(&server, 10, 20, 300, 200);
+        let atoms = server.atoms().clone();
+        server
+            .connection()
+            .change_property8(
+                PropMode::REPLACE,
+                win,
+                atoms._NET_WM_NAME,
+                atoms.UTF8_STRING,
+                "Über Fenster".as_bytes(),
+            )
+            .unwrap();
+        set_text(&server, win, atoms.WM_CLASS, "Firefox\0Firefox\0");
+        set_cardinals(&server, win, atoms._NET_WM_PID, &[4242]);
+        set_cardinals(&server, win, atoms._NET_WM_DESKTOP, &[3]);
+        set_atoms(
+            &server,
+            win,
+            atoms._NET_WM_STATE,
+            &[atoms._NET_WM_STATE_HIDDEN, atoms._NET_WM_STATE_ABOVE],
+        );
+        server.sync().unwrap();
+
+        assert_eq!(server.get_window_name(win).unwrap(), "Über Fenster");
+        assert_eq!(
+            server.get_wm_class(win).unwrap().as_deref(),
+            Some("Firefox")
+        );
+        assert_eq!(server.get_window_pid(win).unwrap(), Some(4242));
+        assert_eq!(server.get_window_desktop(win).unwrap(), Some(3));
+        assert_eq!(
+            server.get_window_states(win).unwrap(),
+            vec![atoms._NET_WM_STATE_HIDDEN, atoms._NET_WM_STATE_ABOVE]
+        );
+        assert_eq!(
+            server.get_window_geometry(win).unwrap(),
+            Rect {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200
+            }
+        );
+
+        // 未命名窗口 → 空标题而不是错误。
+        let unnamed = new_window(&server, 0, 0, 20, 20);
+        assert_eq!(server.get_window_name(unnamed).unwrap(), "");
+        assert_eq!(server.get_wm_class(unnamed).unwrap(), None);
+        assert_eq!(server.get_window_pid(unnamed).unwrap(), None);
+
+        server.connection().destroy_window(win).unwrap();
+        server.connection().destroy_window(unnamed).unwrap();
+        let _ = server.connection().flush();
+    }
+
+    #[test]
+    fn icccm_protocols_and_wm_state_roundtrip() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        use x11rb::protocol::xproto::AtomEnum as XAtom;
+        let win = new_window(&server, 0, 0, 80, 60);
+        let wm_delete = server
+            .connection()
+            .intern_atom(false, b"WM_DELETE_WINDOW")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let wm_protocols = server
+            .connection()
+            .intern_atom(false, b"WM_PROTOCOLS")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        server
+            .connection()
+            .change_property32(
+                PropMode::REPLACE,
+                win,
+                wm_protocols,
+                XAtom::ATOM,
+                &[wm_delete],
+            )
+            .unwrap();
+        // WM_STATE：ICCCM 4.1.3.1，类型即 WM_STATE atom，首字 = NormalState(1)。
+        server
+            .connection()
+            .change_property32(
+                PropMode::REPLACE,
+                win,
+                server.wm_atoms.wm_state,
+                server.wm_atoms.wm_state,
+                &[1, 0],
+            )
+            .unwrap();
+        server.sync().unwrap();
+
+        assert!(
+            server.supports_delete_window(win).unwrap(),
+            "WM_PROTOCOLS advertising WM_DELETE_WINDOW must be detected"
+        );
+        assert!(
+            !server.get_wm_protocols(win).unwrap().is_empty(),
+            "protocol list must be readable"
+        );
+        assert_eq!(
+            server.get_wm_state(win).unwrap(),
+            1,
+            "WM_STATE first word is the ICCCM state"
+        );
+        // 不支持的窗口 → false 而非错误。
+        let plain = new_window(&server, 0, 0, 20, 20);
+        assert!(!server.supports_delete_window(plain).unwrap());
+        // delete_window 在无 WM 时也返回成功（消息已发出，无人处理）。
+        server.delete_window(win).unwrap();
+
+        server.connection().destroy_window(win).unwrap();
+        server.connection().destroy_window(plain).unwrap();
+        let _ = server.connection().flush();
+    }
+
+    /// 选中 root 的 SubstructureRedirect，捕获组件发给 WM 的 ClientMessage。
+    fn root_redirect(server: &X11DisplayServer) -> bool {
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        let ok = server
+            .connection()
+            .change_window_attributes(
+                server.root_window(),
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY),
+            )
+            .is_ok();
+        let _ = server.connection().flush();
+        ok
+    }
+
+    /// 读取指定类型的 ClientMessage：同一 root 上可能有其它测试的 EWMH 请求，
+    /// 按类型过滤避免把无关消息当成本次操作的证据。
+    fn next_client_message(server: &X11DisplayServer, expected: u32) -> Option<ClientMessageEvent> {
+        server.sync().ok()?;
+        for _ in 0..80 {
+            if let Ok(Some(event)) = server.connection().poll_for_event() {
+                if let x11rb::protocol::Event::ClientMessage(msg) = event {
+                    if msg.type_ == expected {
+                        return Some(msg);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn ewmh_requests_carry_target_ids_and_payload() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let win = new_window(&server, 0, 0, 100, 100);
+        if !root_redirect(&server) {
+            eprintln!("skipped: cannot select SubstructureRedirect (WM running)");
+            return;
+        }
+
+        server.activate_window(win).unwrap();
+        let msg = next_client_message(&server, server.atoms()._NET_ACTIVE_WINDOW)
+            .expect("activate ClientMessage");
+        assert_eq!(msg.window, win, "ClientMessage carries the target window");
+        assert_eq!(msg.type_, server.atoms()._NET_ACTIVE_WINDOW);
+        let data = msg.data.as_data32();
+        assert_eq!(
+            data[0],
+            super::active_window_source::PAGER,
+            "focus request must declare pager source"
+        );
+
+        server
+            .move_resize_window(win, Some(-1920), Some(40), Some(800), Some(600))
+            .unwrap();
+        let msg = next_client_message(&server, server.atoms()._NET_MOVERESIZE_WINDOW)
+            .expect("moveresize ClientMessage");
+        assert_eq!(msg.type_, server.atoms()._NET_MOVERESIZE_WINDOW);
+        let data = msg.data.as_data32();
+        assert_eq!(
+            data[0],
+            super::moveresize_flags::X
+                | super::moveresize_flags::Y
+                | super::moveresize_flags::WIDTH
+                | super::moveresize_flags::HEIGHT,
+            "all four provided fields must be flagged valid"
+        );
+        assert_eq!(
+            data[1] as i32, -1920,
+            "negative coordinates pass as two's complement"
+        );
+        assert_eq!(data[2] as i32, 40);
+        assert_eq!(data[3], 800);
+        assert_eq!(data[4], 600);
+
+        // 只给位置：尺寸标志位必须为 0（WM 保持原尺寸）。
+        server
+            .move_resize_window(win, Some(10), Some(20), None, None)
+            .unwrap();
+        let msg = next_client_message(&server, server.atoms()._NET_MOVERESIZE_WINDOW)
+            .expect("position-only ClientMessage");
+        let data = msg.data.as_data32();
+        assert_eq!(
+            data[0],
+            super::moveresize_flags::X | super::moveresize_flags::Y
+        );
+
+        let win2 = new_window(&server, 0, 0, 60, 60);
+
+        server.close_window(win2).unwrap();
+        let msg = next_client_message(&server, server.atoms()._NET_CLOSE_WINDOW)
+            .expect("close ClientMessage");
+        assert_eq!(msg.type_, server.atoms()._NET_CLOSE_WINDOW);
+        let data = msg.data.as_data32();
+        assert_eq!(data[0], 0, "close timestamp uses CurrentTime");
+        assert_eq!(msg.window, win2, "close targets the client window");
+
+        server.set_current_desktop(3).unwrap();
+        let msg = next_client_message(&server, server.atoms()._NET_CURRENT_DESKTOP)
+            .expect("desktop switch ClientMessage");
+        assert_eq!(msg.type_, server.atoms()._NET_CURRENT_DESKTOP);
+        let data = msg.data.as_data32();
+        assert_eq!(data[0], 3);
+
+        server.move_window_to_desktop(win2, 2).unwrap();
+        let msg = next_client_message(&server, server.atoms()._NET_WM_DESKTOP)
+            .expect("move-to-desktop ClientMessage");
+        assert_eq!(msg.type_, server.atoms()._NET_WM_DESKTOP);
+        let data = msg.data.as_data32();
+        assert_eq!(data[0], 2);
+
+        server.connection().destroy_window(win).unwrap();
+        server.connection().destroy_window(win2).unwrap();
+        let _ = server.connection().flush();
+    }
+
+    #[test]
+    fn xtest_helpers_and_wm_state_requests_are_delivered() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let win = new_window(&server, 0, 0, 64, 64);
+        // XTest 事件落在焦点窗口；本连接接收并断言其类型与坐标。
+        server
+            .connection()
+            .set_input_focus(
+                x11rb::protocol::xproto::InputFocus::PARENT,
+                win,
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap();
+        server
+            .connection()
+            .change_window_attributes(
+                win,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::KEY_PRESS
+                        | EventMask::KEY_RELEASE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION,
+                ),
+            )
+            .unwrap();
+        let _ = server.connection().flush();
+        server.sync().unwrap();
+
+        // 先把指针移入窗口（鼠标事件按指针位置投递，不跟随输入焦点）。
+        server.fake_motion_event(10, 10).expect("fake motion");
+        assert!(
+            collect_until(&server, |e| matches!(
+                e,
+                x11rb::protocol::Event::MotionNotify(m) if m.root_x == 10 && m.root_y == 10
+            )),
+            "fake_motion_event(10, 10) must deliver a MotionNotify at (10, 10)",
+        );
+
+        server
+            .fake_button_event(2, true)
+            .expect("fake button press");
+        assert!(
+            collect_until(&server, |e| matches!(
+                e,
+                x11rb::protocol::Event::ButtonPress(b) if b.detail == 2
+            )),
+            "fake_button_event(2, press) must deliver a ButtonPress",
+        );
+
+        server.fake_key_event(38, true).expect("fake key press");
+        assert!(
+            collect_until(&server, |e| matches!(
+                e,
+                x11rb::protocol::Event::KeyPress(k) if k.detail == 38
+            )),
+            "fake_key_event(38, press) must deliver a KeyPress",
+        );
+
+        // WM 状态请求是 root 上的 ClientMessage。
+        if !root_redirect(&server) {
+            eprintln!("skipped: cannot select SubstructureRedirect (WM running)");
+            return;
+        }
+        server.maximize_window(win, true).expect("maximize");
+        // 垂直/水平两个状态原子各自一次 ADD 请求。
+        let first =
+            next_client_message(&server, server.atoms()._NET_WM_STATE).expect("maximize request");
+        let second = next_client_message(&server, server.atoms()._NET_WM_STATE)
+            .expect("maximize second request");
+        let first = first.data.as_data32();
+        let second = second.data.as_data32();
+        assert_eq!(first[0], super::wm_state_action::ADD);
+        assert_eq!(second[0], super::wm_state_action::ADD);
+        let mut sent = [first[1], second[1]];
+        sent.sort();
+        let mut expected = [
+            server.atoms()._NET_WM_STATE_MAXIMIZED_VERT,
+            server.atoms()._NET_WM_STATE_MAXIMIZED_HORZ,
+        ];
+        expected.sort();
+        assert_eq!(
+            sent, expected,
+            "maximize must add both VERT and HORZ state atoms"
+        );
+
+        server.set_fullscreen(win, false).expect("unfullscreen");
+        let msg =
+            next_client_message(&server, server.atoms()._NET_WM_STATE).expect("fullscreen request");
+        let data = msg.data.as_data32();
+        assert_eq!(data[0], super::wm_state_action::REMOVE);
+        assert_eq!(data[1], server.atoms()._NET_WM_STATE_FULLSCREEN);
+
+        server.set_keep_above(win, true).expect("keep above");
+        let msg =
+            next_client_message(&server, server.atoms()._NET_WM_STATE).expect("keep-above request");
+        let data = msg.data.as_data32();
+        assert_eq!(data[0], super::wm_state_action::ADD);
+        assert_eq!(data[1], server.atoms()._NET_WM_STATE_ABOVE);
+
+        server
+            .toggle_wm_state(
+                win,
+                super::wm_state_action::TOGGLE,
+                server.atoms()._NET_WM_STATE_HIDDEN,
+            )
+            .expect("toggle");
+        let msg =
+            next_client_message(&server, server.atoms()._NET_WM_STATE).expect("toggle request");
+        let data = msg.data.as_data32();
+        assert_eq!(data[0], super::wm_state_action::TOGGLE);
+        assert_eq!(data[1], server.atoms()._NET_WM_STATE_HIDDEN);
+
+        server.sync().expect("sync");
+        server.connection().destroy_window(win).unwrap();
+        let _ = server.connection().flush();
+    }
+
+    /// 轮询到匹配事件（其余事件——FocusIn/MappingNotify 等——直接丢弃）。
+    fn collect_until(
+        server: &X11DisplayServer,
+        predicate: impl Fn(&x11rb::protocol::Event) -> bool,
+    ) -> bool {
+        for _ in 0..100 {
+            while let Ok(Some(event)) = server.connection().poll_for_event() {
+                if predicate(&event) {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn window_depth_and_primary_output_geometry_are_readable() {
+        let Some(server) = live_server() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let win = new_window(&server, 20, 30, 100, 80);
+        assert_eq!(server.window_depth(win).unwrap(), 24);
+        let geo = server.primary_output_geometry().unwrap();
+        assert!(
+            geo.width > 0 && geo.height > 0,
+            "RANDR must report a non-empty output geometry"
+        );
+
+        // 缺失属性 → None（不是零值或错误）。
+        assert_eq!(
+            server
+                .get_property_string(win, server.atoms()._NET_WM_NAME, server.atoms().UTF8_STRING)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            server
+                .property_bytes(win, server.atoms()._NET_WM_NAME, server.atoms().UTF8_STRING)
+                .unwrap(),
+            None
+        );
+
+        server.connection().destroy_window(win).unwrap();
+        let _ = server.connection().flush();
+    }
 }

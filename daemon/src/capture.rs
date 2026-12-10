@@ -516,4 +516,85 @@ mod tests {
         assert_eq!(&body[..11], b"P6\n1 1\n255\n");
         assert_eq!(&body[11..], &[100, 110, 120], "crop must emit pixel (1,1)");
     }
+
+    // ── PNG 复制 / 落盘 / 像素格式分支 ──
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut data = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        data.extend_from_slice(&13u32.to_be_bytes());
+        data.extend_from_slice(b"IHDR");
+        data.extend_from_slice(&width.to_be_bytes());
+        data.extend_from_slice(&height.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn copy_png_moves_source_and_reports_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("portal.png");
+        let dst = dir.path().join("nested/copy.png");
+        std::fs::write(&src, png_bytes(320, 200)).unwrap();
+        let result = copy_png(&src, &dst.to_string_lossy()).expect("copy png");
+        assert_eq!((result.width, result.height), (320, 200));
+        assert_eq!(result.path, dst.to_string_lossy());
+        assert_eq!(std::fs::read(&dst).unwrap(), png_bytes(320, 200));
+        assert!(!src.exists(), "portal source must be cleaned up");
+    }
+
+    #[test]
+    fn copy_png_reports_missing_source_and_bad_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("out.png");
+        let missing = dir.path().join("missing.png");
+        let (code, msg) = copy_png(&missing, &dst.to_string_lossy()).unwrap_err();
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("read"), "{msg}");
+
+        let bad = dir.path().join("bad.png");
+        std::fs::write(&bad, b"not a png but long enough....").unwrap();
+        let (code, msg) = copy_png(&bad, &dst.to_string_lossy()).unwrap_err();
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("not a PNG"), "{msg}");
+        assert!(!dst.exists(), "failed copy must not write the target");
+    }
+
+    #[test]
+    fn write_file_creates_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a/b/out.ppm");
+        write_file(&path.to_string_lossy(), b"payload").expect("write file");
+        assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn png_dimensions_rejects_short_input() {
+        assert_eq!(png_dimensions(b"short").unwrap_err(), "png too short");
+    }
+
+    #[test]
+    fn write_frame_to_ppm_rejects_area_outside_bounds() {
+        let frame = sample_frame(PixelFormat::Rgba);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.ppm");
+        let (code, msg) =
+            write_frame_to_ppm(&frame, Some([10, 0, 1, 1]), &path.to_string_lossy()).unwrap_err();
+        assert_eq!(code, RpcErrorCode::InvalidParams);
+        assert!(msg.contains("area outside capture bounds"), "{msg}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn ppm_writer_clut8_uses_palette_index_as_gray() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.ppm");
+        let result = write_frame_to_ppm(
+            &sample_frame(PixelFormat::Clut8),
+            None,
+            &path.to_string_lossy(),
+        )
+        .expect("write clut8");
+        assert_eq!((result.width, result.height), (2, 1));
+        let body = std::fs::read(&path).unwrap();
+        assert_eq!(&body[11..], &[1, 1, 1, 4, 4, 4]);
+    }
 }

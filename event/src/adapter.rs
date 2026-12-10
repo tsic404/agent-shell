@@ -286,3 +286,354 @@ impl MoveMerger {
 
 /// 便捷重导出：测试与调用方常用 `Duration`。
 pub const MOVE_MERGE_WINDOW: Duration = throttle::WINDOW_MERGE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::DesktopEvent;
+    use agent_shell_core::services::PowerState;
+    use agent_shell_core::types::{DesktopEnvironment, Rect, WindowId, WindowInfo};
+    use futures::stream;
+    use futures::StreamExt;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    /// 一次性事件源：`events()` 取走预置事件后结束。
+    struct StaticSource {
+        name: &'static str,
+        kind: crate::EventSource,
+        events: Mutex<Vec<RawEvent>>,
+    }
+
+    impl StaticSource {
+        fn new(name: &'static str, kind: crate::EventSource, events: Vec<RawEvent>) -> Self {
+            Self {
+                name,
+                kind,
+                events: Mutex::new(events),
+            }
+        }
+    }
+
+    impl RawSource for StaticSource {
+        fn source_name(&self) -> &'static str {
+            self.name
+        }
+
+        fn source_kind(&self) -> crate::EventSource {
+            self.kind.clone()
+        }
+
+        fn events(&self) -> BoxStream<'static, RawEvent> {
+            stream::iter(std::mem::take(&mut *self.events.lock())).boxed()
+        }
+    }
+
+    /// 第一条移动事件后停顿超过合并窗口，再发非移动事件——驱动 drain_expired 分支。
+    struct DelayedMoveSource;
+
+    impl RawSource for DelayedMoveSource {
+        fn source_name(&self) -> &'static str {
+            "slow-hyprland"
+        }
+
+        fn source_kind(&self) -> crate::EventSource {
+            crate::EventSource::Hyprland
+        }
+
+        fn events(&self) -> BoxStream<'static, RawEvent> {
+            let first = stream::iter(vec![RawEvent::HyprlandMoveWindow {
+                address: "w1".into(),
+            }]);
+            let second = stream::once(async {
+                tokio::time::sleep(throttle::WINDOW_MERGE + Duration::from_millis(40)).await;
+                RawEvent::PowerStateChanged(PowerState::On)
+            });
+            first.chain(second).boxed()
+        }
+    }
+
+    fn window_info(geometry: Rect) -> WindowInfo {
+        WindowInfo {
+            id: WindowId {
+                native_id: "w1".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            },
+            title: "t".into(),
+            app_id: "a".into(),
+            pid: 1,
+            geometry,
+            frame_geometry: geometry,
+            states: vec![],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 0,
+            desktop_file: None,
+            window_type: agent_shell_core::types::WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        }
+    }
+
+    fn resolver(info: Option<WindowInfo>) -> crate::normalize::WindowResolver {
+        Arc::new(move |_id: &str| {
+            let info = info.clone();
+            Box::pin(async move { info })
+        })
+    }
+
+    #[test]
+    fn debug_and_ring_and_source_count_expose_configuration() {
+        let normalizer = EventNormalizer::new(EventHub::new());
+        assert_eq!(normalizer.source_count(), 0);
+        assert_eq!(normalizer.ring().capacity(), 1000);
+
+        let mut normalizer = normalizer;
+        normalizer.add_source(Box::new(StaticSource::new(
+            "kwin-scripting",
+            crate::EventSource::KWinWayland,
+            vec![],
+        )));
+        assert_eq!(normalizer.source_count(), 1);
+        let dbg = format!("{normalizer:?}");
+        assert!(dbg.contains("EventNormalizer"), "{dbg}");
+        assert!(dbg.contains("kwin-scripting"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn run_publishes_normalized_event_and_fills_ring() {
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(crate::EventFilter::all());
+        let mut normalizer = EventNormalizer::new(hub.clone());
+        normalizer.add_source(Box::new(StaticSource::new(
+            "libei",
+            crate::EventSource::Input,
+            vec![RawEvent::PointerButtonPressed { x: 11, y: 22 }],
+        )));
+        let ring = normalizer.ring().clone();
+
+        let names = normalizer.run();
+        assert_eq!(names, vec!["libei"]);
+
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("event must be published")
+            .expect("event present");
+        match event {
+            DesktopEvent::PointerButton {
+                position, pressed, ..
+            } => {
+                assert_eq!(position, (11, 22));
+                assert!(pressed);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(ring.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_flushes_pending_moves_through_resolver_at_stream_end() {
+        let geometry = Rect {
+            x: 5,
+            y: 6,
+            width: 700,
+            height: 500,
+        };
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(crate::EventFilter::all());
+        let normalizer =
+            EventNormalizer::new(hub.clone()).with_resolver(resolver(Some(window_info(geometry))));
+        let mut normalizer = normalizer;
+        normalizer.add_source(Box::new(StaticSource::new(
+            "hyprland-socket2",
+            crate::EventSource::Hyprland,
+            vec![RawEvent::HyprlandMoveWindow {
+                address: "w1".into(),
+            }],
+        )));
+
+        normalizer.run();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("flushed move must be published")
+            .expect("event present");
+        match event {
+            DesktopEvent::WindowMoved {
+                id, geometry: g, ..
+            } => {
+                assert_eq!(id.native_id, "w1");
+                assert_eq!(g, geometry);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_drains_expired_move_before_processing_next_event() {
+        let geometry = Rect {
+            x: 1,
+            y: 2,
+            width: 100,
+            height: 100,
+        };
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(crate::EventFilter::all());
+        let mut normalizer =
+            EventNormalizer::new(hub.clone()).with_resolver(resolver(Some(window_info(geometry))));
+        normalizer.add_source(Box::new(DelayedMoveSource));
+
+        normalizer.run();
+
+        let mut saw_move = false;
+        let mut saw_power = false;
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+                .await
+                .expect("both events must be published")
+                .expect("event present");
+            match event {
+                DesktopEvent::WindowMoved { .. } => saw_move = true,
+                DesktopEvent::PowerStateChanged {
+                    state: PowerState::On,
+                    ..
+                } => saw_power = true,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(saw_move, "expired pending move must eventually flush");
+        assert!(saw_power);
+    }
+
+    #[tokio::test]
+    async fn move_event_requires_resolver_and_existing_window() {
+        let source = crate::EventSource::Hyprland;
+        assert!(move_event("w1", Rect::default(), &source, "s", &None)
+            .await
+            .is_none());
+        assert!(
+            move_event("w1", Rect::default(), &source, "s", &Some(resolver(None)))
+                .await
+                .is_none()
+        );
+
+        let geometry = Rect {
+            x: 3,
+            y: 4,
+            width: 30,
+            height: 40,
+        };
+        let event = move_event(
+            "w1",
+            Rect::default(),
+            &source,
+            "s",
+            &Some(resolver(Some(window_info(geometry)))),
+        )
+        .await
+        .expect("resolved move");
+        match event {
+            DesktopEvent::WindowMoved {
+                geometry: got,
+                source: got_source,
+                ..
+            } => {
+                assert_eq!(got, geometry);
+                assert_eq!(got_source, crate::EventSource::Hyprland);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn merger_keeps_latest_geometry_within_window() {
+        let mut merger = MoveMerger::default();
+        let first = Rect {
+            x: 1,
+            ..Rect::default()
+        };
+        let latest = Rect {
+            x: 9,
+            width: 90,
+            ..Rect::default()
+        };
+        assert_eq!(merger.observe("w", first), None);
+        assert_eq!(merger.observe("w", latest), None);
+        assert_eq!(merger.pending_count(), 1);
+
+        // 未过窗口期：drain 不发布。
+        assert!(merger.drain_expired().is_empty());
+        // 强制过期后 drain 返回最新几何（覆盖观察窗口内的旧值）。
+        let expired = Instant::now() - throttle::WINDOW_MERGE - Duration::from_millis(1);
+        merger.pending.get_mut("w").expect("pending").0 = expired;
+        let drained = merger.drain_expired();
+        assert_eq!(drained, vec![("w".to_string(), latest)]);
+        assert_eq!(merger.pending_count(), 0);
+    }
+
+    #[test]
+    fn merger_observe_reports_previous_expired_geometry() {
+        let mut merger = MoveMerger::default();
+        let old = Rect {
+            x: 7,
+            width: 70,
+            ..Rect::default()
+        };
+        merger.pending.insert(
+            "w".into(),
+            (
+                Instant::now() - throttle::WINDOW_MERGE - Duration::from_millis(1),
+                old,
+            ),
+        );
+        let new = Rect {
+            x: 8,
+            width: 80,
+            ..Rect::default()
+        };
+        assert_eq!(merger.observe("w", new), Some(old));
+        assert_eq!(merger.pending_count(), 1);
+    }
+
+    #[test]
+    fn merger_gc_drops_only_expired_entries() {
+        let mut merger = MoveMerger::default();
+        merger.observe("fresh", Rect::default());
+        merger.pending.insert(
+            "stale".into(),
+            (
+                Instant::now() - throttle::WINDOW_MERGE - Duration::from_millis(1),
+                Rect::default(),
+            ),
+        );
+        assert_eq!(merger.pending_count(), 2);
+        merger.gc();
+        assert_eq!(merger.pending_count(), 1);
+        assert!(merger.pending.contains_key("fresh"));
+    }
+
+    #[test]
+    fn merge_window_matches_ring_throttle() {
+        assert_eq!(MOVE_MERGE_WINDOW, throttle::WINDOW_MERGE);
+        assert_eq!(MOVE_MERGE_WINDOW, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn power_state_events_still_normalize_through_sync_path() {
+        let mut merger = MoveMerger::default();
+        let event = crate::normalize::normalize(
+            "upower",
+            crate::EventSource::Power,
+            RawEvent::PowerStateChanged(PowerState::On),
+            &mut merger,
+        )
+        .expect("power event");
+        assert!(matches!(
+            event,
+            DesktopEvent::PowerStateChanged {
+                state: PowerState::On,
+                ..
+            }
+        ));
+    }
+}

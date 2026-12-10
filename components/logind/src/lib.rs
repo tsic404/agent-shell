@@ -550,4 +550,292 @@ mod tests {
             Err(AgentShellError::DBus(_))
         ));
     }
+
+    // ── 会话/生命周期 mock ─────────────────────────────────────────────
+
+    struct MockLogin1Full {
+        sessions: Vec<(String, u32, String, String, OwnedObjectPath)>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn sess_path(id: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(format!("/org/freedesktop/login1/session/{id}"))
+            .expect("valid session path")
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl MockLogin1Full {
+        fn list_sessions(&self) -> Vec<(String, u32, String, String, OwnedObjectPath)> {
+            self.sessions.clone()
+        }
+
+        fn get_session(&self, id: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.calls.lock().push(format!("get-session {id}"));
+            if id == "s2" {
+                Ok(sess_path("s2"))
+            } else {
+                Err(zbus::fdo::Error::Failed(format!(
+                    "mock: unknown session {id}"
+                )))
+            }
+        }
+
+        fn reboot(&self, interactive: bool) {
+            self.calls
+                .lock()
+                .push(format!("reboot interactive={interactive}"));
+        }
+
+        fn power_off(&self, interactive: bool) {
+            self.calls
+                .lock()
+                .push(format!("power-off interactive={interactive}"));
+        }
+    }
+
+    struct MockSession {
+        id: &'static str,
+        uid: u32,
+        user_name: &'static str,
+        seat: &'static str,
+        display: &'static str,
+        remote: bool,
+        remote_host: &'static str,
+        state: &'static str,
+        tty: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl MockSession {
+        #[zbus(property, name = "Id")]
+        fn id(&self) -> String {
+            self.id.to_string()
+        }
+
+        #[zbus(property, name = "User")]
+        fn user(&self) -> (u32, zbus::zvariant::ObjectPath<'static>) {
+            (
+                self.uid,
+                zbus::zvariant::ObjectPath::try_from("/org/freedesktop/login1/user/1000")
+                    .expect("user path"),
+            )
+        }
+
+        #[zbus(property, name = "Name")]
+        fn name(&self) -> String {
+            self.user_name.to_string()
+        }
+
+        #[zbus(property, name = "Seat")]
+        fn seat(&self) -> (String, zbus::zvariant::ObjectPath<'static>) {
+            (
+                self.seat.to_string(),
+                zbus::zvariant::ObjectPath::try_from("/org/freedesktop/login1/seat/seat0")
+                    .expect("seat path"),
+            )
+        }
+
+        #[zbus(property, name = "Display")]
+        fn display(&self) -> String {
+            self.display.to_string()
+        }
+
+        #[zbus(property, name = "Remote")]
+        fn remote(&self) -> bool {
+            self.remote
+        }
+
+        #[zbus(property, name = "RemoteHost")]
+        fn remote_host(&self) -> String {
+            self.remote_host.to_string()
+        }
+
+        #[zbus(property, name = "State")]
+        fn state(&self) -> String {
+            self.state.to_string()
+        }
+
+        #[zbus(property, name = "TTY")]
+        fn tty(&self) -> String {
+            self.tty.to_string()
+        }
+
+        fn lock(&self) {
+            self.calls.lock().push(format!("lock {}", self.id));
+        }
+
+        fn unlock(&self) {
+            self.calls.lock().push(format!("unlock {}", self.id));
+        }
+    }
+
+    async fn spawn_full_login1(
+        bus: &TestBus,
+    ) -> (zbus::Connection, Arc<Mutex<Vec<String>>>, LogindComponent) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let server = bus.connect().await;
+        let manager = MockLogin1Full {
+            sessions: vec![
+                (
+                    "s1".to_string(),
+                    1000,
+                    "alice".to_string(),
+                    "seat0".to_string(),
+                    sess_path("s1"),
+                ),
+                (
+                    "s2".to_string(),
+                    1001,
+                    "bob".to_string(),
+                    "seat1".to_string(),
+                    sess_path("s2"),
+                ),
+            ],
+            calls: Arc::clone(&calls),
+        };
+        server
+            .object_server()
+            .at("/org/freedesktop/login1", manager)
+            .await
+            .expect("register mock login1 manager");
+        server
+            .object_server()
+            .at(
+                sess_path("s1").as_str(),
+                MockSession {
+                    id: "s1",
+                    uid: 1000,
+                    user_name: "alice",
+                    seat: "seat0",
+                    display: ":0",
+                    remote: false,
+                    remote_host: "",
+                    state: "active",
+                    tty: "tty2",
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register session s1");
+        server
+            .object_server()
+            .at(
+                sess_path("s2").as_str(),
+                MockSession {
+                    id: "s2",
+                    uid: 1001,
+                    user_name: "bob",
+                    seat: "seat1",
+                    display: "wayland-0",
+                    remote: true,
+                    remote_host: "10.0.0.1",
+                    state: "online",
+                    tty: "",
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register session s2");
+        let name =
+            WellKnownName::try_from("org.freedesktop.login1".to_string()).expect("valid bus name");
+        server
+            .request_name(name)
+            .await
+            .expect("claim org.freedesktop.login1");
+        let comp = LogindComponent {
+            conn: bus.connect().await,
+        };
+        (server, calls, comp)
+    }
+
+    #[tokio::test]
+    async fn list_sessions_maps_properties_and_empty_strings_to_none() {
+        let bus = TestBus::start().await;
+        let (_server, _calls, comp) = spawn_full_login1(&bus).await;
+        let sessions = comp.list_sessions().await.expect("list sessions");
+        assert_eq!(sessions.len(), 2);
+
+        let s1 = &sessions[0];
+        assert_eq!(s1.id, "s1");
+        assert_eq!(s1.uid, 1000);
+        assert_eq!(s1.user_name, "alice");
+        assert_eq!(s1.seat, "seat0");
+        assert_eq!(s1.display, ":0");
+        assert!(!s1.remote);
+        assert_eq!(s1.remote_host, None, "empty RemoteHost means local");
+        assert_eq!(s1.state, "active");
+        assert_eq!(s1.tty.as_deref(), Some("tty2"));
+
+        let s2 = &sessions[1];
+        assert!(s2.remote);
+        assert_eq!(s2.remote_host.as_deref(), Some("10.0.0.1"));
+        assert_eq!(s2.tty, None, "empty TTY must not become Some(\"\")");
+    }
+
+    #[tokio::test]
+    async fn get_session_reads_one_session_and_reports_missing_id() {
+        let bus = TestBus::start().await;
+        let (_server, _calls, comp) = spawn_full_login1(&bus).await;
+        let s2 = comp.get_session("s2").await.expect("session s2");
+        assert_eq!(s2.id, "s2");
+        assert_eq!(s2.user_name, "bob");
+        assert_eq!(s2.display, "wayland-0");
+
+        let err = comp.get_session("missing").await.expect_err("unknown id");
+        assert!(
+            err.to_string().contains("GetSession(missing)"),
+            "error must name the call and id: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_and_unlock_reach_the_session_object() {
+        let bus = TestBus::start().await;
+        let (_server, calls, comp) = spawn_full_login1(&bus).await;
+        comp.lock_session("s2").await.expect("lock");
+        comp.unlock_session("s2").await.expect("unlock");
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                "get-session s2".to_string(),
+                "lock s2".to_string(),
+                "get-session s2".to_string(),
+                "unlock s2".to_string()
+            ],
+            "both calls resolve the id again before acting"
+        );
+    }
+
+    #[tokio::test]
+    async fn reboot_and_poweroff_use_non_interactive_jobs() {
+        let bus = TestBus::start().await;
+        let (_server, calls, comp) = spawn_full_login1(&bus).await;
+        comp.reboot().await.expect("reboot");
+        comp.poweroff().await.expect("poweroff");
+        assert_eq!(
+            *calls.lock(),
+            vec![
+                "reboot interactive=false".to_string(),
+                "power-off interactive=false".to_string(),
+            ],
+            "non-idempotent power jobs must not prompt polkit"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_is_healthy_with_manager_and_degraded_without() {
+        let bus = TestBus::start().await;
+        // 空 bus：Manager 代理可建但方法不可调。
+        let absent = LogindComponent {
+            conn: bus.connect().await,
+        };
+        assert!(matches!(
+            absent.health().await,
+            ComponentHealth::Degraded(_)
+        ));
+
+        let (_server, _calls, comp) = spawn_full_login1(&bus).await;
+        assert_eq!(comp.health().await, ComponentHealth::Healthy);
+    }
 }

@@ -651,4 +651,44 @@ mod tests {
         assert_eq!(v.major(), DdeMajor::V25);
         assert_eq!(v.major().label(), "DDE 25");
     }
+
+    #[test]
+    fn treeland_pending_error_names_the_missing_aggregation() {
+        let err = treeland_pending();
+        assert!(matches!(err, AgentShellError::NotImplemented(_)), "{err:?}");
+        assert!(err.to_string().contains("T3b"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn x11_branch_delegates_identity_capabilities_and_health() {
+        let bus = TestBus::start().await;
+        let kwin = KWinCompositor::for_test(bridge_on(&bus).await, None).await;
+        let caps = kwin.capabilities();
+        let lazy = kwin.lazy_capabilities();
+        let c = DdeCompositor::with_parts(Compositor::X11(Box::new(kwin)), DdeVersion::default());
+
+        assert_eq!(c.compositor.kind(), CompositorKind::X11);
+        assert_eq!(c.capabilities(), caps);
+        assert_eq!(c.lazy_capabilities(), lazy);
+        assert_eq!(c.name(), "dde-compositor");
+        assert_eq!(c.component_type(), ComponentType::Compositor);
+        assert!(c.is_available());
+        // 健康检查委托给 KWin 分支：注入实例无 Wayland 协议绑定 → Degraded。
+        let health = c.health().await;
+        assert!(
+            matches!(&health, ComponentHealth::Degraded(msg) if msg.contains("X11 session")),
+            "{health:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deepin_kwin_branch_reports_its_kind() {
+        let bus = TestBus::start().await;
+        let kwin = KWinCompositor::for_test(bridge_on(&bus).await, None).await;
+        let c = DdeCompositor::with_parts(
+            Compositor::DeepinKwin(Box::new(kwin)),
+            DdeVersion::default(),
+        );
+        assert_eq!(c.compositor.kind(), CompositorKind::DeepinKwin);
+    }
 }

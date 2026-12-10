@@ -143,16 +143,24 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev
+        # Xvfb：X11/EWMH 单测需要真实 X 协议面（与 check job 的 X11 fixture 同口径）。
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev xvfb xauth
 
       - name: Install cargo-llvm-cov
-        run: cargo install cargo-llvm-cov --locked --version 0.9.4
+        # 版本唯一来源：scripts/coverage-tool-version.txt。工作流不声明版本字面量。
+        run: |
+          version=$(sed -n '1p' scripts/coverage-tool-version.txt)
+          test -n "$version" || { echo "coverage-tool-version.txt is empty"; exit 1; }
+          cargo install cargo-llvm-cov --locked --version "$version"
 
       - name: Coverage gate (unit tests, AC-123)
         # 自检先证明裁决两条路径可复算；正式入口未达标仍使 job 失败。
+        # Xvfb 提供无桌面会话的 X 协议面：X11/EWMH 单测在 CI 与本地同口径执行。
+        env:
+          AGENT_SHELL_LIVE_X11: "1"
         run: |
           sh scripts/coverage_report_selftest.sh
-          sh scripts/coverage.sh
+          xvfb-run -a sh scripts/coverage.sh
 
       - name: Upload coverage report
         if: always()

@@ -509,4 +509,296 @@ mod tests {
             Err(other) => panic!("构造失败必须可归因（BackendUnavailable），got: {other:?}"),
         }
     }
+
+    // ---- 真实 XTest 注入面（Xvfb / X11 会话）----
+
+    use agent_shell_core::types::ModifierMask;
+    use x11rb::protocol::xproto::{
+        ChangeWindowAttributesAux, CreateWindowAux, EventMask, InputFocus, WindowClass,
+    };
+    use x11rb::protocol::Event as XEvent;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    /// 测试用聚焦窗口：独立连接接收注入产生的键鼠事件。
+    struct FocusWindow {
+        conn: RustConnection,
+        win: u32,
+    }
+
+    impl FocusWindow {
+        fn new() -> Option<Self> {
+            let (conn, screen) = RustConnection::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen)?.root;
+            let win = conn.generate_id().ok()?;
+            conn.create_window(
+                24,
+                win,
+                root,
+                0,
+                0,
+                200,
+                200,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0xffffff),
+            )
+            .ok()?;
+            conn.map_window(win).ok()?;
+            conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::KEY_PRESS
+                        | EventMask::KEY_RELEASE
+                        | EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION,
+                ),
+            )
+            .ok()?;
+            conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME)
+                .ok()?;
+            conn.flush().ok()?;
+            conn.sync().ok()?;
+            Some(Self { conn, win })
+        }
+
+        fn drain(&self) {
+            while self.conn.poll_for_event().ok().flatten().is_some() {}
+        }
+
+        /// 等事件到齐（注入是异步请求，服务端投递有延迟）。
+        fn collect(&self, want: usize) -> Vec<XEvent> {
+            let _ = self.conn.sync();
+            let mut out = Vec::new();
+            for _ in 0..100 {
+                while let Ok(Some(event)) = self.conn.poll_for_event() {
+                    out.push(event);
+                }
+                if out.len() >= want {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            out
+        }
+
+        fn key_details(events: &[XEvent]) -> Vec<(u8, bool)> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    XEvent::KeyPress(k) => Some((k.detail, true)),
+                    XEvent::KeyRelease(k) => Some((k.detail, false)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn button_details(events: &[XEvent]) -> Vec<(u8, bool)> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    XEvent::ButtonPress(b) => Some((b.detail, true)),
+                    XEvent::ButtonRelease(b) => Some((b.detail, false)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn live_xtest() -> Option<XTestInput> {
+        XTestInput::new().ok()
+    }
+
+    #[tokio::test]
+    async fn send_key_emits_modifier_press_and_reverse_release_order() {
+        let Some(xt) = live_xtest() else {
+            eprintln!("skipped: no X11 display with XTEST");
+            return;
+        };
+        let Some(fw) = FocusWindow::new() else {
+            eprintln!("skipped: no X11 display");
+            return;
+        };
+        fw.drain();
+        xt.send_key(&KeyCombo {
+            keys: vec![Key::Char('c')],
+            modifiers: ModifierMask {
+                ctrl: true,
+                ..ModifierMask::default()
+            },
+        })
+        .await
+        .expect("ctrl+c injection");
+        let details = FocusWindow::key_details(&fw.collect(4));
+        assert_eq!(
+            details,
+            vec![(37, true), (40, true), (40, false), (37, false)],
+            "ctrl (37) must wrap 'c' (40), releases in reverse order"
+        );
+        let _ = fw.win;
+    }
+
+    #[tokio::test]
+    async fn type_text_adds_temporary_shift_for_uppercase() {
+        let Some(xt) = live_xtest() else {
+            eprintln!("skipped: no X11 display with XTEST");
+            return;
+        };
+        let Some(fw) = FocusWindow::new() else {
+            eprintln!("skipped: no X11 display");
+            return;
+        };
+        fw.drain();
+        xt.type_text("A1", 0).await.expect("type A1");
+        let details = FocusWindow::key_details(&fw.collect(6));
+        assert_eq!(
+            details,
+            vec![
+                (50, true),
+                (38, true),
+                (38, false),
+                (50, false),
+                (10, true),
+                (10, false)
+            ],
+            "uppercase A needs a temporary shift; '1' does not"
+        );
+
+        let err = xt
+            .type_text("\n", 0)
+            .await
+            .map(|_| ())
+            .expect_err("newline is not injectable as text");
+        assert!(matches!(err, AgentShellError::Input(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn mouse_move_click_and_scroll_emit_expected_buttons() {
+        let Some(xt) = live_xtest() else {
+            eprintln!("skipped: no X11 display with XTEST");
+            return;
+        };
+        let Some(fw) = FocusWindow::new() else {
+            eprintln!("skipped: no X11 display");
+            return;
+        };
+        fw.drain();
+        xt.mouse_move(11, 22).await.expect("move");
+        let events = fw.collect(1);
+        let motion = events
+            .iter()
+            .find_map(|e| match e {
+                XEvent::MotionNotify(m) => Some((m.root_x, m.root_y)),
+                _ => None,
+            })
+            .expect("motion event");
+        assert_eq!(motion, (11, 22));
+
+        fw.drain();
+        xt.mouse_click(MouseButton::Left).await.expect("click");
+        assert_eq!(
+            FocusWindow::button_details(&fw.collect(2)),
+            vec![(1, true), (1, false)]
+        );
+
+        fw.drain();
+        xt.mouse_scroll(0, 2).await.expect("scroll down");
+        assert_eq!(
+            FocusWindow::button_details(&fw.collect(4)),
+            vec![(5, true), (5, false), (5, true), (5, false)],
+            "downward scroll is two button-5 clicks"
+        );
+
+        fw.drain();
+        xt.mouse_scroll(-1, 0).await.expect("scroll left");
+        assert_eq!(
+            FocusWindow::button_details(&fw.collect(2)),
+            vec![(6, true), (6, false)],
+            "leftward scroll is button 6"
+        );
+
+        // 零位移不产生任何按键事件，但仍是合法调用。
+        xt.mouse_scroll(0, 0).await.expect("no-op scroll");
+        assert!(
+            fw.collect(1)
+                .iter()
+                .all(|e| !matches!(e, XEvent::ButtonPress(_) | XEvent::ButtonRelease(_))),
+            "a zero scroll must not synthesize buttons"
+        );
+
+        let err = xt
+            .mouse_move(100_000, 0)
+            .await
+            .map(|_| ())
+            .expect_err("out-of-range coordinate must fail");
+        assert!(matches!(err, AgentShellError::Input(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn unavailable_backend_rejects_every_operation() {
+        let Some((conn, _screen)) = RustConnection::connect(None).ok() else {
+            eprintln!("skipped: no X11 display");
+            return;
+        };
+        // 探测判定为不可用时，注入接口必须统一拒绝（不发起任何 XTest 请求）。
+        let input = XTestInput {
+            conn: Arc::new(conn),
+            root: Window::from(1u32),
+            available: false,
+            inject_lock: Mutex::new(()),
+        };
+        assert!(!input.is_available().await);
+        let key = KeyCombo {
+            keys: vec![Key::Char('a')],
+            modifiers: ModifierMask::default(),
+        };
+        for (label, err) in [
+            (
+                "send_key",
+                input
+                    .send_key(&key)
+                    .await
+                    .map(|_| ())
+                    .expect_err("send_key"),
+            ),
+            (
+                "type_text",
+                input
+                    .type_text("a", 0)
+                    .await
+                    .map(|_| ())
+                    .expect_err("type_text"),
+            ),
+            (
+                "mouse_move",
+                input
+                    .mouse_move(1, 1)
+                    .await
+                    .map(|_| ())
+                    .expect_err("mouse_move"),
+            ),
+            (
+                "mouse_click",
+                input
+                    .mouse_click(MouseButton::Left)
+                    .await
+                    .map(|_| ())
+                    .expect_err("mouse_click"),
+            ),
+            (
+                "mouse_scroll",
+                input
+                    .mouse_scroll(0, 1)
+                    .await
+                    .map(|_| ())
+                    .expect_err("mouse_scroll"),
+            ),
+        ] {
+            assert!(
+                matches!(err, AgentShellError::BackendUnavailable(_)),
+                "{label} must reject with BackendUnavailable, got {err:?}"
+            );
+        }
+    }
 }

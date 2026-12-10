@@ -1206,4 +1206,113 @@ mod tests {
         .expect("de minimal");
         assert_eq!(minimal.note, None);
     }
+
+    /// 事件通知没有 `id` 字段：接收端据此与请求响应区分（§22.5 D4）。
+    #[test]
+    fn notification_has_no_id_and_roundtrips_params() {
+        let notification =
+            Notification::event(json!({"category": "window", "event": "WindowOpened"}));
+        assert_eq!(notification.method, method::EVENTS_NOTIFY);
+        let line = notification.to_line();
+        assert!(
+            !line.contains("\"id\""),
+            "notifications must not carry an id: {line}"
+        );
+        let parsed: Notification = serde_json::from_str(&line).expect("notification parses");
+        assert_eq!(parsed, notification);
+        assert_eq!(parsed.params["event"], "WindowOpened");
+    }
+
+    /// 两侧的解析错误必须指明朝向，便于区分「daemon 发坏帧」与「CLI 发坏帧」。
+    #[test]
+    fn request_and_response_parse_errors_name_the_direction() {
+        assert!(Request::from_line("not json")
+            .expect_err("garbage request must fail")
+            .contains("bad request line"));
+        assert!(Response::from_line("not json")
+            .expect_err("garbage response must fail")
+            .contains("bad response line"));
+    }
+
+    /// 错误码线格式：规范保留段 + 项目自定义段不得漂移。
+    #[test]
+    fn error_codes_keep_the_wire_contract() {
+        assert_eq!(RpcErrorCode::ParseError as i32, -32700);
+        assert_eq!(RpcErrorCode::InvalidRequest as i32, -32600);
+        assert_eq!(RpcErrorCode::InvalidParams as i32, -32602);
+        assert_eq!(RpcErrorCode::InternalError as i32, -32603);
+        assert_eq!(RpcErrorCode::DaemonUnavailable as i32, 1001);
+        assert_eq!(RpcErrorCode::MethodNotFound as i32, 1008);
+
+        let value =
+            serde_json::to_value(Response::err(1, RpcErrorCode::InvalidParams, "bad params"))
+                .expect("response serializes");
+        assert_eq!(value["error"]["code"], -32602);
+        assert_eq!(value["error"]["message"], "bad params");
+        assert!(
+            value["error"].get("data").is_none(),
+            "absent data must be omitted: {value}"
+        );
+    }
+
+    /// 截图等待预算的显式值与缺省值都保持线格式兼容。
+    #[test]
+    fn capture_params_carry_wait_budget() {
+        let params = CaptureParams {
+            window: Some("0x1".into()),
+            area: None,
+            output_path: "/tmp/x.ppm".into(),
+            wait_ms: Some(1_500),
+        };
+        let roundtrip: CaptureParams =
+            serde_json::from_value(serde_json::to_value(&params).expect("ser"))
+                .expect("de roundtrip");
+        assert_eq!(roundtrip, params);
+
+        let legacy: CaptureParams =
+            serde_json::from_value(json!({"output_path": "/tmp/y.ppm"})).expect("de legacy");
+        assert_eq!(
+            legacy.wait_ms, None,
+            "missing wait_ms is the daemon default"
+        );
+    }
+
+    /// 冷窗口缓存时省略 `windows_cached`，不输出恒 0 的误导值。
+    #[test]
+    fn daemon_status_omits_absent_cache_count() {
+        let value = serde_json::to_value(DaemonStatusResult {
+            running: true,
+            windows_cached: None,
+            subscribers: 2,
+            ime_engine: None,
+        })
+        .expect("ser");
+        assert!(value.get("windows_cached").is_none(), "{value}");
+        assert_eq!(value["subscribers"], 2);
+
+        let back: DaemonStatusResult = serde_json::from_value(json!({
+            "running": false,
+            "subscribers": 0,
+            "ime_engine": "pinyin"
+        }))
+        .expect("de");
+        assert_eq!(back.windows_cached, None);
+        assert_eq!(back.ime_engine.as_deref(), Some("pinyin"));
+    }
+
+    /// daemon 二进制定位失败时列出搜索过的目录（错误必须可排障）。
+    #[test]
+    fn find_daemon_binary_reports_searched_candidates() {
+        let missing = "/nonexistent/agent-shell-test-target";
+        match daemon_bin::find_daemon_binary(&[missing]) {
+            Ok(path) => assert!(
+                path.ends_with(daemon_bin::NAME),
+                "found path must point at the daemon binary: {path}"
+            ),
+            Err(error) => {
+                assert!(error.contains(daemon_bin::NAME), "{error}");
+                assert!(error.contains(missing), "must list searched dirs: {error}");
+            }
+        }
+    }
 }
