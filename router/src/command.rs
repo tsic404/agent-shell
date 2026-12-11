@@ -146,3 +146,192 @@ pub enum CommandResult {
     /// 落盘文件路径（如截图输出）。
     File(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_shell_core::types::{DesktopEnvironment, TitleMatchMode};
+
+    fn target() -> SemanticTarget {
+        SemanticTarget::Active
+    }
+
+    fn workspace() -> WorkspaceId {
+        WorkspaceId {
+            native_id: "1".into(),
+            de_type: DesktopEnvironment::KDE,
+        }
+    }
+
+    fn combo() -> KeyCombo {
+        KeyCombo {
+            keys: vec![],
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn every_command_maps_to_its_permission_operation() {
+        let cases: Vec<(Command, &'static str, PermissionLevel)> = vec![
+            (
+                Command::ListWindows { filter: None },
+                "windows.list",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::GetActiveWindow,
+                "windows.info",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::FocusWindow { target: target() },
+                "windows.focus",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::MoveWindow {
+                    target: target(),
+                    x: 1,
+                    y: 2,
+                },
+                "windows.move",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::ResizeWindow {
+                    target: target(),
+                    w: 800,
+                    h: 600,
+                },
+                "windows.resize",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::MinimizeWindow { target: target() },
+                "windows.minimize",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::CloseWindow { target: target() },
+                "windows.close",
+                PermissionLevel::L2,
+            ),
+            (
+                Command::SetWindowGeometry {
+                    target: target(),
+                    rect: Rect::default(),
+                },
+                "windows.geometry",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::ListWorkspaces,
+                "workspaces.list",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::SwitchWorkspace { id: workspace() },
+                "workspaces.switch",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::MoveWindowToWorkspace {
+                    window: target(),
+                    workspace: workspace(),
+                },
+                "workspaces.move_window",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::SendKey { combo: combo() },
+                "input.send",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::TypeText {
+                    text: "hi".into(),
+                    target: None,
+                },
+                "input.type",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::MouseClick {
+                    button: MouseButton::Left,
+                    target: None,
+                },
+                "input.click",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::MouseMove { x: 1, y: 2 },
+                "input.move",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::Scroll { dx: 0, dy: -1 },
+                "input.scroll",
+                PermissionLevel::L1,
+            ),
+            (
+                Command::Screenshot {
+                    target: CaptureTarget::Screen,
+                    output: None,
+                },
+                "screenshot.capture",
+                PermissionLevel::L2,
+            ),
+            (
+                Command::GetElementText { target: target() },
+                "a11y.element_text",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::GetA11yTree { target: None },
+                "a11y.tree",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::WaitForWindow {
+                    app_id: "app".into(),
+                    timeout: Duration::from_secs(1),
+                },
+                "wait.window",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::WaitForText {
+                    text: "text".into(),
+                    timeout: Duration::from_secs(1),
+                },
+                "wait.text",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::GetDesktopInfo,
+                "system.desktop_info",
+                PermissionLevel::L0,
+            ),
+            (
+                Command::GetBackendStatus,
+                "system.backend_status",
+                PermissionLevel::L0,
+            ),
+        ];
+
+        for (command, name, level) in cases {
+            let op = command.operation();
+            assert_eq!(op.name(), name, "{command:?}");
+            assert_eq!(op.level(), level, "{command:?}");
+            assert_eq!(op.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn title_target_commands_keep_operation_independent_of_matcher() {
+        let command = Command::FocusWindow {
+            target: SemanticTarget::ByTitle("Konsole".into(), TitleMatchMode::Regex),
+        };
+        assert_eq!(command.operation().name(), "windows.focus");
+    }
+}

@@ -372,4 +372,85 @@ mod tests {
         let ctrl_alt_pageup = combo(ctrl_alt(), Key::Named(KeyName::PageUp));
         assert_eq!(canonical(&ctrl_alt_pageup), "ctrl+alt+pageup");
     }
+
+    #[test]
+    fn named_key_tables_cover_every_variant() {
+        // 三张表必须逐项一致：CLI 写法、X11 keysym、Qt::Key_*。任一分支写错
+        // 都只会在用户真正按键后暴露，故整表对拍。
+        let cases: &[(KeyName, &str, &str, i32)] = &[
+            (KeyName::Return, "return", "Return", 0x0100_0004),
+            (KeyName::Escape, "escape", "Escape", 0x0100_0000),
+            (KeyName::BackSpace, "backspace", "BackSpace", 0x0100_0003),
+            (KeyName::Tab, "tab", "Tab", 0x0100_0001),
+            (KeyName::Space, "space", "space", 0x20),
+            (KeyName::Left, "left", "Left", 0x0100_0012),
+            (KeyName::Right, "right", "Right", 0x0100_0014),
+            (KeyName::Up, "up", "Up", 0x0100_0013),
+            (KeyName::Down, "down", "Down", 0x0100_0015),
+            (KeyName::Home, "home", "Home", 0x0100_0010),
+            (KeyName::End, "end", "End", 0x0100_0011),
+            (KeyName::PageUp, "pageup", "Prior", 0x0100_0016),
+            (KeyName::PageDown, "pagedown", "Next", 0x0100_0017),
+            (KeyName::Insert, "insert", "Insert", 0x0100_0006),
+            (KeyName::Delete, "delete", "Delete", 0x0100_0007),
+            (KeyName::Menu, "menu", "Menu", 0x0100_0055),
+            (KeyName::F1, "f1", "F1", 0x0100_0030),
+            (KeyName::F2, "f2", "F2", 0x0100_0031),
+            (KeyName::F3, "f3", "F3", 0x0100_0032),
+            (KeyName::F4, "f4", "F4", 0x0100_0033),
+            (KeyName::F5, "f5", "F5", 0x0100_0034),
+            (KeyName::F6, "f6", "F6", 0x0100_0035),
+            (KeyName::F7, "f7", "F7", 0x0100_0036),
+            (KeyName::F8, "f8", "F8", 0x0100_0037),
+            (KeyName::F9, "f9", "F9", 0x0100_0038),
+            (KeyName::F10, "f10", "F10", 0x0100_0039),
+            (KeyName::F11, "f11", "F11", 0x0100_003a),
+            (KeyName::F12, "f12", "F12", 0x0100_003b),
+        ];
+        for &(key, label, keysym, qt) in cases {
+            assert_eq!(named_label(key), label, "cli label for {key:?}");
+            assert_eq!(keysym_name(key), keysym, "keysym for {key:?}");
+            assert_eq!(qt_named(key), qt, "Qt key for {key:?}");
+            let key = Key::Named(key);
+            assert_eq!(key_label(&key), label);
+            let c = combo(ModifierMask::NONE, key);
+            assert_eq!(canonical(&c), label);
+            assert_eq!(qt_keycode(&c).unwrap(), qt);
+            assert_eq!(gtk_accelerator(&c).unwrap(), keysym);
+            assert_eq!(hyprland_bind(&c).unwrap(), format!(", {keysym}"));
+        }
+    }
+
+    #[test]
+    fn character_labels_lowercase_and_modifier_order_is_stable() {
+        assert_eq!(key_label(&Key::Char('T')), "t");
+        let all_mods = combo(
+            ModifierMask {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                meta: true,
+            },
+            Key::Char('p'),
+        );
+        assert_eq!(canonical(&all_mods), "ctrl+alt+shift+meta+p");
+        assert_eq!(
+            qt_keycode(&all_mods).unwrap(),
+            QT_CTRL | QT_ALT | QT_SHIFT | QT_META | 0x50
+        );
+        assert_eq!(
+            gtk_accelerator(&all_mods).unwrap(),
+            "<Control><Alt><Shift><Super>p"
+        );
+        assert_eq!(hyprland_bind(&all_mods).unwrap(), "SUPER SHIFT CTRL ALT, P");
+
+        // 空键列表：仅修饰键成串，不 panic；格式转换显式拒绝。
+        let modifiers_only = KeyCombo {
+            keys: vec![],
+            modifiers: ctrl_alt(),
+        };
+        assert_eq!(canonical(&modifiers_only), "ctrl+alt");
+        let err = single_key(&modifiers_only).unwrap_err();
+        assert!(err.contains("got 0"), "{err}");
+    }
 }

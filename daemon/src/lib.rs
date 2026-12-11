@@ -45,3 +45,56 @@ pub fn log_exit(msg: &str) {
         libc::close(fd);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 在 fork 出的子进程里把 fd 2 指向管道并调用 `log_exit`，父进程读回字节。
+    ///
+    /// 用子进程而非本进程 fd 2：测试线程并行时任何其他线程的 stderr 写入都会
+    /// 混进捕获结果；子进程只有调用线程，且 `log_exit` 仅用 libc fcntl/write。
+    fn capture_log_exit(msg: &'static str) -> String {
+        let mut fds = [0i32; 2];
+        // SAFETY: 标准 pipe/fork/dup2/read/waitpid 调用；子进程只执行
+        // async-signal-safe 的 libc 操作后 `_exit`。
+        unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe");
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                libc::dup2(fds[1], libc::STDERR_FILENO);
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                log_exit(msg);
+                libc::_exit(0);
+            }
+            libc::close(fds[1]);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let n = libc::read(fds[0], chunk.as_mut_ptr().cast(), chunk.len());
+                if n <= 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n as usize]);
+            }
+            libc::close(fds[0]);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+            String::from_utf8(buf).expect("stderr capture is UTF-8")
+        }
+    }
+
+    #[test]
+    fn log_exit_writes_message_with_single_newline() {
+        assert_eq!(
+            capture_log_exit("unit-test-exit-line"),
+            "unit-test-exit-line\n"
+        );
+    }
+
+    #[test]
+    fn log_exit_keeps_empty_message_as_blank_line() {
+        assert_eq!(capture_log_exit(""), "\n");
+    }
+}

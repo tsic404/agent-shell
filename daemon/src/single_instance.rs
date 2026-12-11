@@ -412,4 +412,63 @@ mod tests {
         );
         holder.join().expect("holder join");
     }
+
+    #[test]
+    fn resolve_lock_path_matches_env_and_default_resolution() {
+        let env = std::env::var(ENV_LOCK_PATH).ok();
+        assert_eq!(
+            resolve_lock_path(None),
+            resolve_lock_path_from(None, env.as_deref())
+        );
+        let explicit = Path::new("/tmp/explicit.lock");
+        assert_eq!(resolve_lock_path(Some(explicit)), explicit.to_path_buf());
+    }
+
+    #[test]
+    fn acquire_at_path_and_release_keep_lock_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell.lock");
+        let lock = SingleInstanceLock::acquire_at_path(&path).expect("acquire at path");
+        assert!(path.is_file(), "lock file must exist while held");
+        lock.release();
+        assert!(path.is_file(), "release must not delete the lock file");
+        let reacquired =
+            SingleInstanceLock::acquire_at_path(&path).expect("reacquire after release");
+        drop(reacquired);
+    }
+
+    #[test]
+    fn acquire_reports_uninspectable_lock_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).expect("create dir");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let path = private.join("agent-shell.lock");
+        let result = SingleInstanceLock::acquire_at(&path, Duration::from_millis(50));
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+            .expect("restore permissions");
+        let err = match result {
+            Ok(_) => panic!("uninspectable path must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("cannot inspect lock path"), "{err}");
+    }
+
+    #[test]
+    fn acquire_reports_uncreatable_lock_file_when_parent_is_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").expect("write blocker");
+        let path = blocker.join("agent-shell.lock");
+        let err = match SingleInstanceLock::acquire_at(&path, Duration::from_millis(50)) {
+            Ok(_) => panic!("path under a regular file must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("cannot inspect lock path") || err.contains("cannot create lock file"),
+            "{err}"
+        );
+    }
 }

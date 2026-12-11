@@ -411,8 +411,10 @@ fn js_number(native_id: &str) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::parse_shell_version;
     use agent_shell_core::types::{DesktopEnvironment, Rect, WindowState, WindowType, WorkspaceId};
     use serde_json::json;
+    use std::sync::Arc;
 
     #[test]
     fn parses_eval_window_payload() {
@@ -639,5 +641,308 @@ mod tests {
         assert!(GnomeEvalBridge::LIST_WINDOWS_JS.contains("rect(() => mw.get_frame_rect())"));
         assert!(GnomeEvalBridge::LIST_WINDOWS_JS.contains("ws.index()"));
         assert!(!GnomeEvalBridge::LIST_WINDOWS_JS.contains("geometry: mw.get_frame_rect()"));
+    }
+
+    /// 独立私有 session bus（并行测试互不争用 `DBUS_SESSION_BUS_ADDRESS`）。
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for Eval bridge tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(addr.starts_with("unix:"), "unexpected address: {addr:?}");
+            Self { addr, child }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: 存活子进程 PID；SIGTERM 让 dbus-daemon 自行清理 socket。
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let _ = self.child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => bytes.push(buf[0]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("address UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// mock `org.gnome.Shell`：记录每次 Eval 脚本，回放固定 `(success, result)`。
+    struct FakeShell {
+        success: bool,
+        result: String,
+        scripts: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.gnome.Shell")]
+    impl FakeShell {
+        fn eval(&self, script: String) -> (bool, String) {
+            self.scripts.lock().expect("scripts").push(script);
+            (self.success, self.result.clone())
+        }
+    }
+
+    async fn spawn_shell(
+        bus: &TestBus,
+        success: bool,
+        result: &str,
+    ) -> (zbus::Connection, Arc<std::sync::Mutex<Vec<String>>>) {
+        let conn = bus.connect().await;
+        let scripts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        conn.object_server()
+            .at(
+                SHELL_PATH,
+                FakeShell {
+                    success,
+                    result: result.to_string(),
+                    scripts: Arc::clone(&scripts),
+                },
+            )
+            .await
+            .expect("register org.gnome.Shell");
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(SHELL_SERVICE.to_string()).expect("bus name");
+        conn.request_name(name).await.expect("claim service");
+        (conn, scripts)
+    }
+
+    fn version(raw: &str) -> GnomeVersion {
+        parse_shell_version(raw).expect("version")
+    }
+
+    async fn bridge_with(
+        bus: &TestBus,
+        success: bool,
+        result: &str,
+    ) -> (GnomeEvalBridge, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (service, scripts) = spawn_shell(bus, success, result).await;
+        let client = bus.connect().await;
+        // 服务连接必须活到测试结束：挂在 bridge 上通过闭包无法表达，直接泄漏
+        // 到测试结束前（Drop 由 bus 子进程退出收敛）。
+        std::mem::forget(service);
+        (GnomeEvalBridge::new(client, version("45.2")), scripts)
+    }
+
+    #[tokio::test]
+    async fn probe_succeeds_when_shell_eval_returns_true() {
+        let bus = TestBus::start().await;
+        let (bridge, scripts) = bridge_with(&bus, true, "null").await;
+        bridge.probe().await.expect("probe");
+        assert_eq!(scripts.lock().unwrap().as_slice(), ["1 + 1"]);
+    }
+
+    #[tokio::test]
+    async fn eval_side_failure_reports_version_specific_hint() {
+        let bus = TestBus::start().await;
+        let (bridge, _scripts) = bridge_with(&bus, false, "").await;
+        let err = bridge.eval_js("1").await.expect_err("shell failure");
+        let text = err.to_string();
+        assert!(text.contains("shell-side failure"), "{text}");
+        assert!(text.contains("developer-tools"), "{text}");
+
+        let bus47 = TestBus::start().await;
+        let (service, _scripts) = spawn_shell(&bus47, false, "").await;
+        let client = bus47.connect().await;
+        let bridge47 = GnomeEvalBridge::new(client, version("47.0"));
+        let text = bridge47
+            .eval_js("1")
+            .await
+            .expect_err("47+ failure")
+            .to_string();
+        assert!(text.contains("removed the developer-tools key"), "{text}");
+        assert!(text.contains("Shell Extension"), "{text}");
+        std::mem::forget(service);
+    }
+
+    #[tokio::test]
+    async fn eval_rejects_invalid_json_payload() {
+        let bus = TestBus::start().await;
+        let (bridge, _scripts) = bridge_with(&bus, true, "not-json").await;
+        let err = bridge.eval_js("1").await.expect_err("bad json");
+        assert!(
+            matches!(&err, MutterError::Eval(m) if m.contains("invalid JSON from eval")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_windows_decodes_shell_string_and_skips_incomplete_entries() {
+        let bus = TestBus::start().await;
+        let payload = r#"[{"id":1,"title":"a"},{"title":"missing id"},{"id":3,"title":"c"}]"#;
+        let encoded = serde_json::to_string(payload).expect("encode shell result");
+        let (bridge, scripts) = bridge_with(&bus, true, &encoded).await;
+        let windows = bridge.list_windows().await.expect("windows");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].id.native_id, "1");
+        assert_eq!(windows[1].id.native_id, "3");
+        assert_eq!(windows[1].stacking_order, 2);
+        assert_eq!(
+            scripts.lock().unwrap().as_slice(),
+            [GnomeEvalBridge::LIST_WINDOWS_JS]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_windows_rejects_payload_that_drops_every_entry() {
+        let bus = TestBus::start().await;
+        let encoded = serde_json::to_string(r#"[{"title":"no id"}]"#).unwrap();
+        let (bridge, _scripts) = bridge_with(&bus, true, &encoded).await;
+        let err = bridge
+            .list_windows()
+            .await
+            .expect_err("all entries incomplete");
+        assert!(
+            matches!(&err, MutterError::Eval(m) if m.contains("dropped every incomplete entry")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_windows_accepts_already_decoded_array() {
+        let bus = TestBus::start().await;
+        let (bridge, _scripts) = bridge_with(&bus, true, r#"[{"id":1,"title":"bare"}]"#).await;
+        let windows = bridge.list_windows().await.expect("bare array");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].title, "bare");
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_parses_complete_entries_only() {
+        let bus = TestBus::start().await;
+        let payload = r#"[{"id":0,"name":"Workspace 1","number":1,"isActive":true},
+                          {"id":1,"name":"broken"}]"#;
+        let encoded = serde_json::to_string(payload).unwrap();
+        let (bridge, _scripts) = bridge_with(&bus, true, &encoded).await;
+        let workspaces = bridge.list_workspaces().await.expect("workspaces");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].number, 1);
+        assert!(workspaces[0].is_active);
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_rejects_payload_that_drops_every_entry() {
+        let bus = TestBus::start().await;
+        let encoded = serde_json::to_string(r#"[{"id":0}]"#).unwrap();
+        let (bridge, _scripts) = bridge_with(&bus, true, &encoded).await;
+        let err = bridge.list_workspaces().await.expect_err("all incomplete");
+        assert!(
+            matches!(&err, MutterError::Eval(m) if m.contains("workspaces payload dropped every incomplete entry")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_active_window_selects_has_focus_or_none() {
+        let bus = TestBus::start().await;
+        let payload = r#"[{"id":1,"title":"bg","hasFocus":false},
+                          {"id":2,"title":"fg","hasFocus":true}]"#;
+        let encoded = serde_json::to_string(payload).unwrap();
+        let (bridge, _scripts) = bridge_with(&bus, true, &encoded).await;
+        let active = bridge
+            .get_active_window()
+            .await
+            .expect("active")
+            .expect("window");
+        assert_eq!(active.id.native_id, "2");
+
+        let bus2 = TestBus::start().await;
+        let encoded = serde_json::to_string(r#"[{"id":1,"hasFocus":false}]"#).unwrap();
+        let (bridge2, _s) = bridge_with(&bus2, true, &encoded).await;
+        assert!(bridge2.get_active_window().await.expect("none").is_none());
+
+        let bus3 = TestBus::start().await;
+        let encoded = serde_json::to_string(r#"[{"title":"no id","hasFocus":true}]"#).unwrap();
+        let (bridge3, _s) = bridge_with(&bus3, true, &encoded).await;
+        let err = bridge3.get_active_window().await.expect_err("missing id");
+        assert!(
+            matches!(&err, MutterError::Eval(m) if m.contains("missing window id")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_window_checks_true_reply_and_numeric_ids() {
+        let bus = TestBus::start().await;
+        let (bridge, scripts) = bridge_with(&bus, true, "\"true\"").await;
+        bridge.focus_window("7").await.expect("focus");
+        assert!(
+            scripts.lock().unwrap()[0].contains("get_id() == 7"),
+            "script carries the validated id"
+        );
+
+        let bus2 = TestBus::start().await;
+        let (bridge2, _s) = bridge_with(&bus2, true, "\"false\"").await;
+        let err = bridge2.focus_window("7").await.expect_err("not found");
+        assert!(
+            matches!(&err, MutterError::Eval(m) if m.contains("not found")),
+            "{err:?}"
+        );
+
+        let err = bridge2
+            .focus_window("7; rm -rf /")
+            .await
+            .expect_err("injection");
+        assert!(
+            matches!(&err, MutterError::Eval(m) if m.contains("numeric")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_minimize_and_maximize_issue_scripts_with_expected_flags() {
+        let bus = TestBus::start().await;
+        let (bridge, scripts) = bridge_with(&bus, true, "null").await;
+        bridge.close_window("9").await.expect("close");
+        bridge.minimize_window("9", true).await.expect("minimize");
+        bridge
+            .minimize_window("9", false)
+            .await
+            .expect("unminimize");
+        bridge.maximize_window("9", true).await.expect("maximize");
+        bridge
+            .maximize_window("9", false)
+            .await
+            .expect("unmaximize");
+
+        let scripts = scripts.lock().unwrap().clone();
+        assert_eq!(scripts.len(), 5);
+        assert!(scripts[0].contains("meta_window.delete()"));
+        assert!(scripts[1].contains(".minimized = true"));
+        assert!(scripts[2].contains(".minimized = false"));
+        assert!(scripts[3].contains("Meta.MaximizeFlags.BOTH"));
+        assert!(scripts[4].contains(".maximize(0)"));
     }
 }

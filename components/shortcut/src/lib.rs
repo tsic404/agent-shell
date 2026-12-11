@@ -278,4 +278,96 @@ mod tests {
             assert!(message.contains(segment), "missing {segment} in: {message}");
         }
     }
+
+    /// 进程环境在测试间是共享的：改动 env 的用例必须串行并恢复。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(String, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))
+            .collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let out = f();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn xdg_dir_prefers_env_then_home_then_fallback() {
+        with_env(
+            &[
+                ("XDG_DATA_HOME", Some("/tmp/xdg-data")),
+                ("HOME", Some("/home/tester")),
+            ],
+            || {
+                assert_eq!(
+                    xdg_dir("XDG_DATA_HOME", ".local/share"),
+                    PathBuf::from("/tmp/xdg-data")
+                );
+            },
+        );
+        with_env(
+            &[("XDG_DATA_HOME", None), ("HOME", Some("/home/tester"))],
+            || {
+                assert_eq!(
+                    xdg_dir("XDG_DATA_HOME", ".local/share"),
+                    PathBuf::from("/home/tester/.local/share")
+                );
+            },
+        );
+        // 空串按未设置处理；HOME 也缺失时退回相对 fallback（不 panic）。
+        with_env(&[("XDG_DATA_HOME", Some("")), ("HOME", None)], || {
+            assert_eq!(
+                xdg_dir("XDG_DATA_HOME", ".local/share"),
+                PathBuf::from(".local/share")
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn new_assembles_paths_from_xdg_environment() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("XDG_DATA_HOME", "/tmp/data");
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/config");
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agent-shell-shortcut-test-bus",
+        );
+        let binder = ShortcutBinder::new().await;
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert_eq!(binder.data_home, PathBuf::from("/tmp/data"));
+        assert_eq!(binder.config_home, PathBuf::from("/tmp/config"));
+        assert_eq!(binder.gsettings, PathBuf::from("gsettings"));
+        assert_eq!(binder.hyprctl, PathBuf::from("hyprctl"));
+        assert!(
+            binder.conn.is_none(),
+            "an unreachable session address must degrade to no connection"
+        );
+    }
 }

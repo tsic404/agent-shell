@@ -174,3 +174,371 @@ fn win_id(native: &str, source: &EventSource) -> agent_shell_core::types::Window
         de_type: source.de_type(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::MOVE_MERGE_WINDOW;
+    use crate::DesktopEvent;
+    use agent_shell_core::services::PowerState;
+    use agent_shell_core::types::{DesktopEnvironment, WindowInfo};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    fn window_info(native_id: &str) -> WindowInfo {
+        WindowInfo {
+            id: agent_shell_core::types::WindowId {
+                native_id: native_id.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            title: "title".into(),
+            app_id: "app".into(),
+            pid: 5,
+            geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200,
+            },
+            frame_geometry: Rect::default(),
+            states: vec![],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 0,
+            desktop_file: None,
+            window_type: agent_shell_core::types::WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        }
+    }
+
+    fn resolver(info: Option<WindowInfo>, seen: Arc<Mutex<Vec<String>>>) -> Option<WindowResolver> {
+        Some(Arc::new(move |id: &str| {
+            seen.lock().push(id.to_string());
+            let info = info.clone();
+            Box::pin(async move { info })
+        }))
+    }
+
+    #[test]
+    fn resolver_requiring_events_are_dropped_on_sync_path() {
+        let mut merger = MoveMerger::default();
+        for raw in [
+            RawEvent::KWinWindowAdded { id: "1".into() },
+            RawEvent::HyprlandOpenWindow {
+                address: "0x1".into(),
+            },
+            RawEvent::DdeWindowOpened { id: "2".into() },
+            RawEvent::KWinActiveWindowChanged {
+                id: Some("3".into()),
+            },
+            RawEvent::KWinActiveWindowChanged { id: None },
+            RawEvent::HyprlandActiveWindow {
+                address: "0x3".into(),
+            },
+            RawEvent::SwayWindowFocus { id: "4".into() },
+        ] {
+            assert!(
+                normalize("src", EventSource::KWinWayland, raw, &mut merger).is_none(),
+                "resolver-requiring event must not produce a sync event"
+            );
+        }
+    }
+
+    #[test]
+    fn close_events_carry_source_derived_de_type() {
+        let cases = [
+            (
+                RawEvent::KWinWindowRemoved { id: "kwin".into() },
+                EventSource::KWinX11,
+                "kwin",
+                DesktopEnvironment::KDE,
+            ),
+            (
+                RawEvent::HyprlandCloseWindow {
+                    address: "0xabc".into(),
+                },
+                EventSource::Hyprland,
+                "0xabc",
+                DesktopEnvironment::Hyprland,
+            ),
+            (
+                RawEvent::SwayWindowClose { id: "sway".into() },
+                EventSource::Sway,
+                "sway",
+                DesktopEnvironment::Sway,
+            ),
+        ];
+        let mut merger = MoveMerger::default();
+        for (raw, source, native, de) in cases {
+            let event = normalize("src", source.clone(), raw, &mut merger).expect("close event");
+            match event {
+                DesktopEvent::WindowClosed {
+                    id,
+                    source: got_source,
+                    occurred_at,
+                } => {
+                    assert_eq!(id.native_id, native);
+                    assert_eq!(id.de_type, de);
+                    assert_eq!(got_source, source);
+                    assert!(occurred_at.elapsed() < std::time::Duration::from_secs(5));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn move_events_only_become_pending_without_emitting_zero_geometry() {
+        let mut merger = MoveMerger::default();
+        let event = normalize(
+            "hyprland",
+            EventSource::Hyprland,
+            RawEvent::HyprlandMoveWindow {
+                address: "0x1".into(),
+            },
+            &mut merger,
+        );
+        assert!(event.is_none());
+        assert_eq!(merger.pending_count(), 1);
+        assert!(MOVE_MERGE_WINDOW > std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn pointer_buttons_map_to_left_button_events() {
+        let mut merger = MoveMerger::default();
+        let pressed = normalize(
+            "libei",
+            EventSource::Input,
+            RawEvent::PointerButtonPressed { x: 7, y: 8 },
+            &mut merger,
+        )
+        .expect("pressed event");
+        match pressed {
+            DesktopEvent::PointerButton {
+                window_id,
+                button,
+                pressed,
+                position,
+                source,
+                ..
+            } => {
+                assert!(window_id.is_none());
+                assert_eq!(button, agent_shell_core::types::MouseButton::Left);
+                assert!(pressed);
+                assert_eq!(position, (7, 8));
+                assert_eq!(source, EventSource::Input);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let released = normalize(
+            "libei",
+            EventSource::Input,
+            RawEvent::PointerButtonReleased { x: 9, y: 10 },
+            &mut merger,
+        )
+        .expect("released event");
+        match released {
+            DesktopEvent::PointerButton {
+                pressed, position, ..
+            } => {
+                assert!(!pressed);
+                assert_eq!(position, (9, 10));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn power_and_atspi_events_map_to_system_events() {
+        let mut merger = MoveMerger::default();
+        let power = normalize(
+            "upower",
+            EventSource::Power,
+            RawEvent::PowerStateChanged(PowerState::Hibernate),
+            &mut merger,
+        )
+        .expect("power event");
+        assert!(matches!(
+            power,
+            DesktopEvent::PowerStateChanged {
+                state: PowerState::Hibernate,
+                ..
+            }
+        ));
+
+        let launched = normalize(
+            "atspi",
+            EventSource::AtSpi,
+            RawEvent::AtSpiAppLaunched {
+                app_id: "org.kde.kate".into(),
+                pid: 700,
+            },
+            &mut merger,
+        )
+        .expect("launch event");
+        match launched {
+            DesktopEvent::AppLaunched {
+                app_id,
+                pid,
+                desktop_file,
+                source,
+                ..
+            } => {
+                assert_eq!(app_id, "org.kde.kate");
+                assert_eq!(pid, 700);
+                assert!(desktop_file.is_none());
+                assert_eq!(source, EventSource::AtSpi);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let exited = normalize(
+            "atspi",
+            EventSource::AtSpi,
+            RawEvent::AtSpiAppExited { pid: 701 },
+            &mut merger,
+        )
+        .expect("exit event");
+        match exited {
+            DesktopEvent::AppExited { pid, source, .. } => {
+                assert_eq!(pid, 701);
+                assert_eq!(source, EventSource::AtSpi);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_path_maps_open_and_focus_variants() {
+        let mut merger = MoveMerger::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let resolver = resolver(Some(window_info("resolved")), seen.clone());
+
+        let opened = normalize_with_resolver(
+            "kwin",
+            EventSource::KWinWayland,
+            RawEvent::KWinWindowAdded { id: "1".into() },
+            &mut merger,
+            &resolver,
+        )
+        .await
+        .expect("open event");
+        assert!(matches!(opened, DesktopEvent::WindowOpened { .. }));
+
+        let dde = normalize_with_resolver(
+            "treeland",
+            EventSource::Treeland,
+            RawEvent::DdeWindowOpened { id: "2".into() },
+            &mut merger,
+            &resolver,
+        )
+        .await
+        .expect("dde open event");
+        assert!(matches!(dde, DesktopEvent::WindowOpened { .. }));
+
+        let hypr = normalize_with_resolver(
+            "hyprland",
+            EventSource::Hyprland,
+            RawEvent::HyprlandOpenWindow {
+                address: "0x3".into(),
+            },
+            &mut merger,
+            &resolver,
+        )
+        .await
+        .expect("hypr open event");
+        assert!(matches!(hypr, DesktopEvent::WindowOpened { .. }));
+
+        for raw in [
+            RawEvent::HyprlandActiveWindow {
+                address: "0x4".into(),
+            },
+            RawEvent::SwayWindowFocus { id: "5".into() },
+            RawEvent::KWinActiveWindowChanged {
+                id: Some("6".into()),
+            },
+        ] {
+            let focused = normalize_with_resolver(
+                "src",
+                EventSource::KWinWayland,
+                raw,
+                &mut merger,
+                &resolver,
+            )
+            .await
+            .expect("focus event");
+            match focused {
+                DesktopEvent::WindowFocused { info, .. } => {
+                    assert_eq!(info.id.native_id, "resolved");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        assert_eq!(seen.lock().as_slice(), ["1", "2", "0x3", "0x4", "5", "6"]);
+    }
+
+    #[tokio::test]
+    async fn resolver_path_delegates_non_resolving_variants() {
+        let mut merger = MoveMerger::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let resolver = resolver(Some(window_info("x")), seen.clone());
+        let event = normalize_with_resolver(
+            "libei",
+            EventSource::Input,
+            RawEvent::PointerButtonPressed { x: 1, y: 2 },
+            &mut merger,
+            &resolver,
+        )
+        .await
+        .expect("delegated event");
+        assert!(matches!(event, DesktopEvent::PointerButton { .. }));
+        assert!(
+            seen.lock().is_empty(),
+            "non-resolving event must not query resolver"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_missing_or_window_gone_drops_event() {
+        let mut merger = MoveMerger::default();
+        let raw = RawEvent::KWinWindowAdded { id: "1".into() };
+        assert!(
+            normalize_with_resolver("kwin", EventSource::KWinWayland, raw, &mut merger, &None)
+                .await
+                .is_none()
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let resolver = resolver(None, seen.clone());
+        assert!(normalize_with_resolver(
+            "kwin",
+            EventSource::KWinWayland,
+            RawEvent::KWinWindowAdded { id: "1".into() },
+            &mut merger,
+            &resolver
+        )
+        .await
+        .is_none());
+        assert_eq!(seen.lock().as_slice(), ["1"]);
+    }
+
+    #[tokio::test]
+    async fn active_window_change_without_id_uses_sync_path() {
+        let mut merger = MoveMerger::default();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let resolver = resolver(Some(window_info("x")), seen.clone());
+        assert!(normalize_with_resolver(
+            "kwin",
+            EventSource::KWinWayland,
+            RawEvent::KWinActiveWindowChanged { id: None },
+            &mut merger,
+            &resolver
+        )
+        .await
+        .is_none());
+        assert!(seen.lock().is_empty());
+    }
+}

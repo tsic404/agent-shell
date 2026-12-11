@@ -175,3 +175,382 @@ impl A11yOps for AtSpiComponent {
         self.bridge.in_flight_node()
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atspi_bridge::{BUS_SERVICE, REGISTRY_SERVICE, ROOT_PATH, STATUS_PATH};
+    use crate::testsupport::{EnvScope, TestBus};
+    use crate::tree::{AtspiRole, AtspiState};
+    use agent_shell_core::error::AgentShellError;
+    use agent_shell_core::types::MouseButton;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    const ELEMENT_SERVICE: &str = "org.test.AtSpiElement";
+
+    struct MockStatus;
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl MockStatus {
+        #[zbus(property, name = "IsEnabled")]
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        #[zbus(property, name = "ScreenReaderEnabled")]
+        fn screen_reader_enabled(&self) -> bool {
+            true
+        }
+    }
+
+    /// 默认会话的 `org.a11y.Status`：两开关初值 false，置位写入计数。
+    struct MutableStatus {
+        enabled: Arc<AtomicBool>,
+        screen_reader: Arc<AtomicBool>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl MutableStatus {
+        #[zbus(property, name = "IsEnabled")]
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(Ordering::SeqCst)
+        }
+
+        #[zbus(property, name = "IsEnabled")]
+        fn set_is_enabled(&mut self, value: bool) {
+            self.enabled.store(value, Ordering::SeqCst);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        #[zbus(property, name = "ScreenReaderEnabled")]
+        fn screen_reader_enabled(&self) -> bool {
+            self.screen_reader.load(Ordering::SeqCst)
+        }
+
+        #[zbus(property, name = "ScreenReaderEnabled")]
+        fn set_screen_reader_enabled(&mut self, value: bool) {
+            self.screen_reader.store(value, Ordering::SeqCst);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct MockRegistryRoot;
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl MockRegistryRoot {
+        #[zbus(property, name = "ChildCount")]
+        fn child_count(&self) -> i32 {
+            0
+        }
+    }
+
+    struct MockAction;
+
+    #[zbus::interface(name = "org.a11y.atspi.Action")]
+    impl MockAction {
+        #[zbus(property, name = "NActions")]
+        fn n_actions(&self) -> i32 {
+            1
+        }
+
+        fn do_action(&self, _index: i32) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPointer {
+        moves: Mutex<Vec<(i32, i32)>>,
+        clicks: Mutex<Vec<MouseButton>>,
+    }
+
+    #[async_trait]
+    impl PointerInput for RecordingPointer {
+        async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
+            self.moves.lock().unwrap().push((x, y));
+            Ok(())
+        }
+
+        async fn mouse_click(&self, button: MouseButton) -> Result<()> {
+            self.clicks.lock().unwrap().push(button);
+            Ok(())
+        }
+    }
+
+    fn element() -> ElementNode {
+        ElementNode {
+            bus_name: ELEMENT_SERVICE.into(),
+            path: "/btn".into(),
+            name: "OK".into(),
+            role: AtspiRole {
+                code: 43,
+                name: "push button".into(),
+            },
+            states: AtspiState(0),
+        }
+    }
+
+    async fn claim(conn: &zbus::Connection, name: &str) {
+        conn.request_name(zbus::names::WellKnownName::try_from(name).unwrap())
+            .await
+            .expect("claim bus name");
+    }
+
+    async fn bus_and_env() -> (TestBus, EnvScope) {
+        let bus = TestBus::start();
+        let runtime = bus.runtime_dir();
+        let env = EnvScope::new(&[
+            ("DBUS_SESSION_BUS_ADDRESS", Some(bus.address())),
+            ("AT_SPI_BUS_ADDRESS", Some(bus.address())),
+            ("XDG_RUNTIME_DIR", runtime.to_str()),
+        ])
+        .await;
+        (bus, env)
+    }
+
+    /// 会话总线不可达：`probe`/`health` 的 Unavailable 分支必须与宿主会话无关。
+    async fn unreachable_session_env() -> (TestBus, EnvScope) {
+        let bus = TestBus::start();
+        let runtime = bus.runtime_dir();
+        let missing = format!("unix:path={}", bus.runtime_dir().join("missing").display());
+        let env = EnvScope::new(&[
+            ("DBUS_SESSION_BUS_ADDRESS", Some(&missing)),
+            (
+                "AT_SPI_BUS_ADDRESS",
+                Some("unix:path=/nonexistent/agent-shell-a11y-bus"),
+            ),
+            ("XDG_RUNTIME_DIR", runtime.to_str()),
+        ])
+        .await;
+        (bus, env)
+    }
+
+    /// 完整 AT-SPI 环境：Status 已启用、Registry 根为空、元素带 Action。
+    async fn healthy_environment() -> (TestBus, EnvScope, zbus::Connection) {
+        let (bus, env) = bus_and_env().await;
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(STATUS_PATH, MockStatus)
+            .await
+            .expect("register status");
+        server
+            .object_server()
+            .at(ROOT_PATH, MockRegistryRoot)
+            .await
+            .expect("register registry root");
+        server
+            .object_server()
+            .at("/btn", MockAction)
+            .await
+            .expect("register element action");
+        claim(&server, BUS_SERVICE).await;
+        claim(&server, REGISTRY_SERVICE).await;
+        claim(&server, ELEMENT_SERVICE).await;
+        (bus, env, server)
+    }
+
+    fn component() -> AtSpiComponent {
+        AtSpiComponent {
+            bridge: AtspiBridge::deferred(),
+        }
+    }
+
+    #[test]
+    fn deferred_component_reports_identity_and_shares_accessors() {
+        let component = component();
+        assert_eq!(component.name(), "atspi-a11y");
+        assert_eq!(component.component_type(), ComponentType::A11y);
+        assert!(component.is_available());
+        // 访问器共享同一连接槽位：构造不触发 D-Bus 连接。
+        let _ = component.locator();
+        let _ = component.actions();
+        assert_eq!(component.in_flight_node(), None);
+    }
+
+    #[tokio::test]
+    async fn probe_returns_none_when_session_bus_is_unreachable() {
+        let (_bus, _env) = unreachable_session_env().await;
+        assert!(AtSpiComponent::probe().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_returns_component_when_launcher_is_registered() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        claim(&server, BUS_SERVICE).await;
+        let runtime = bus.runtime_dir();
+        let _env = EnvScope::new(&[
+            ("DBUS_SESSION_BUS_ADDRESS", Some(bus.address())),
+            ("XDG_RUNTIME_DIR", runtime.to_str()),
+        ])
+        .await;
+        assert!(
+            AtSpiComponent::probe().await.is_some(),
+            "registered org.a11y.Bus means AT-SPI is supported"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_reports_unavailable_without_session_bus() {
+        let (_bus, _env) = unreachable_session_env().await;
+        assert_eq!(component().health().await, ComponentHealth::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn health_reports_degraded_when_tree_query_fails() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        claim(&server, BUS_SERVICE).await;
+        let runtime = bus.runtime_dir();
+        let _env = EnvScope::new(&[
+            ("DBUS_SESSION_BUS_ADDRESS", Some(bus.address())),
+            (
+                "AT_SPI_BUS_ADDRESS",
+                Some("unix:path=/nonexistent/agent-shell-a11y-bus"),
+            ),
+            ("XDG_RUNTIME_DIR", runtime.to_str()),
+        ])
+        .await;
+        let health = component().health().await;
+        let ComponentHealth::Degraded(message) = health else {
+            panic!("unreachable a11y bus must degrade, got {health:?}");
+        };
+        assert!(message.contains("tree query failed"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn health_and_registry_are_healthy_with_empty_registry() {
+        let (_bus, _env, _server) = healthy_environment().await;
+        let component = component();
+        assert_eq!(component.health().await, ComponentHealth::Healthy);
+        assert!(component.registry_available().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn registry_is_unreachable_without_a_bus() {
+        let (_bus, _env) = unreachable_session_env().await;
+        assert!(!component().registry_available().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn locate_returns_empty_desktop_and_records_in_flight_node() {
+        let (_bus, _env, _server) = healthy_environment().await;
+        let component = component();
+        let target = SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        };
+        let found = component.locate(&target).await.expect("locate");
+        assert!(found.is_empty());
+        assert_eq!(
+            component.in_flight_node(),
+            Some((REGISTRY_SERVICE.to_string(), ROOT_PATH.to_string()))
+        );
+
+        let err = component
+            .locate_by_path(None, "/missing")
+            .await
+            .expect_err("empty desktop has no such path");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn click_dispatches_through_prepared_tree() {
+        let (_bus, _env, _server) = healthy_environment().await;
+        let pointer = RecordingPointer::default();
+        component()
+            .click(&element(), &pointer)
+            .await
+            .expect("action click");
+        assert!(pointer.moves.lock().unwrap().is_empty());
+        assert!(pointer.clicks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn locate_fails_when_status_cannot_be_enabled() {
+        // 无 Status 对象：ensure_enabled 的 Set 写不进去 → 查询在准备阶段失败。
+        let bus = TestBus::start();
+        let _env = EnvScope::new(&[
+            ("DBUS_SESSION_BUS_ADDRESS", Some(bus.address())),
+            ("AT_SPI_BUS_ADDRESS", Some(bus.address())),
+        ])
+        .await;
+        let target = SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        };
+        let err = component()
+            .locate(&target)
+            .await
+            .expect_err("cannot enable AT-SPI without status object");
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_returns_component_on_reachable_a11y_bus() {
+        let (_bus, _env) = bus_and_env().await;
+        let component = AtSpiComponent::connect().await.expect("connect a11y bus");
+        assert_eq!(component.name(), "atspi-a11y");
+        assert_eq!(component.component_type(), ComponentType::A11y);
+        assert!(component.is_available());
+    }
+
+    #[tokio::test]
+    async fn prepare_tree_waits_for_toolkit_registration_after_enabling_atspi() {
+        let (bus, _env) = bus_and_env().await;
+        let server = bus.connect().await;
+        let enabled = Arc::new(AtomicBool::new(false));
+        let screen_reader = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        server
+            .object_server()
+            .at(
+                STATUS_PATH,
+                MutableStatus {
+                    enabled: Arc::clone(&enabled),
+                    screen_reader: Arc::clone(&screen_reader),
+                    writes: Arc::clone(&writes),
+                },
+            )
+            .await
+            .expect("register status");
+        server
+            .object_server()
+            .at(ROOT_PATH, MockRegistryRoot)
+            .await
+            .expect("register registry root");
+        claim(&server, BUS_SERVICE).await;
+        claim(&server, REGISTRY_SERVICE).await;
+
+        let target = SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        };
+        let started = std::time::Instant::now();
+        let found = component()
+            .locate(&target)
+            .await
+            .expect("locate after enabling AT-SPI");
+
+        assert!(found.is_empty());
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            2,
+            "both IsEnabled and ScreenReaderEnabled are set"
+        );
+        assert!(
+            started.elapsed() >= ENABLE_SETTLE_TIMEOUT - ENABLE_SETTLE_POLL,
+            "enabling must wait (bounded) for toolkits to register, took {:?}",
+            started.elapsed()
+        );
+    }
+}

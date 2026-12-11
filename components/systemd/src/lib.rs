@@ -785,4 +785,273 @@ mod tests {
             "error must name the failed call: {err}"
         );
     }
+
+    /// 完整假 Manager：ListUnits + 单元操作，并记录调用参数供断言。
+    struct FakeManagerFull {
+        unit_path: OwnedObjectPath,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    type UnitTuple = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        OwnedObjectPath,
+        u32,
+        String,
+        OwnedObjectPath,
+    );
+
+    fn unit_tuple(
+        name: &str,
+        description: &str,
+        active_state: &str,
+        path: &OwnedObjectPath,
+    ) -> UnitTuple {
+        (
+            name.to_string(),
+            description.to_string(),
+            "loaded".to_string(),
+            active_state.to_string(),
+            "sub".to_string(),
+            String::new(),
+            path.clone(),
+            0,
+            String::new(),
+            OwnedObjectPath::try_from("/").expect("root path"),
+        )
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl FakeManagerFull {
+        #[allow(clippy::type_complexity)]
+        fn list_units(&self) -> Vec<UnitTuple> {
+            vec![
+                unit_tuple("backup.timer", "Nightly backup", "active", &self.unit_path),
+                unit_tuple("broken.service", "Broken unit", "failed", &self.unit_path),
+            ]
+        }
+
+        fn start_unit(&self, name: &str, mode: &str) -> OwnedObjectPath {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("start {name} {mode}"));
+            self.unit_path.clone()
+        }
+
+        fn stop_unit(&self, name: &str, mode: &str) -> OwnedObjectPath {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("stop {name} {mode}"));
+            self.unit_path.clone()
+        }
+
+        fn restart_unit(&self, name: &str, mode: &str) -> OwnedObjectPath {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("restart {name} {mode}"));
+            self.unit_path.clone()
+        }
+
+        fn reload_unit(&self, name: &str, mode: &str) -> OwnedObjectPath {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("reload-unit {name} {mode}"));
+            self.unit_path.clone()
+        }
+
+        fn enable_unit_files(
+            &self,
+            files: Vec<String>,
+            runtime: bool,
+            force: bool,
+        ) -> (bool, Vec<(String, String, String)>) {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("enable {files:?} runtime={runtime} force={force}"));
+            (true, vec![])
+        }
+
+        fn disable_unit_files(
+            &self,
+            files: Vec<String>,
+            runtime: bool,
+        ) -> Vec<(String, String, String)> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("disable {files:?} runtime={runtime}"));
+            vec![]
+        }
+
+        fn reset_failed_unit(&self, name: &str) {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(format!("reset-failed {name}"));
+        }
+
+        fn reload(&self) {
+            self.calls.lock().expect("calls").push("reload".to_string());
+        }
+    }
+
+    #[test]
+    fn map_active_state_maps_every_known_state_and_defaults_to_unknown() {
+        assert_eq!(
+            SystemdComponent::map_active_state("active"),
+            UnitStatus::Active
+        );
+        assert_eq!(
+            SystemdComponent::map_active_state("reloading"),
+            UnitStatus::Reloading
+        );
+        assert_eq!(
+            SystemdComponent::map_active_state("inactive"),
+            UnitStatus::Inactive
+        );
+        assert_eq!(
+            SystemdComponent::map_active_state("failed"),
+            UnitStatus::Failed
+        );
+        assert_eq!(
+            SystemdComponent::map_active_state("activating"),
+            UnitStatus::Activating
+        );
+        assert_eq!(
+            SystemdComponent::map_active_state("deactivating"),
+            UnitStatus::Deactivating
+        );
+        assert_eq!(
+            SystemdComponent::map_active_state("maintenance"),
+            UnitStatus::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn list_units_maps_tuple_fields() {
+        let bus = TestBus::start().await;
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = bus.connect().await;
+        let path =
+            OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/fake").expect("object path");
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/systemd1",
+                FakeManagerFull {
+                    unit_path: path,
+                    calls: std::sync::Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register full fake manager");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.freedesktop.systemd1".to_string()).expect("valid name");
+        server.request_name(name).await.expect("claim systemd1");
+
+        let component = SystemdComponent::with_connection(bus.connect().await);
+        let units = component.list_units().await.expect("list_units");
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].name, "backup.timer");
+        assert_eq!(units[0].description, "Nightly backup");
+        assert_eq!(units[0].status, UnitStatus::Active);
+        assert!(!units[0].enabled, "enabled is not part of ListUnits");
+        assert_eq!(units[0].main_pid, None);
+        assert_eq!(units[0].load_state, "loaded");
+        assert_eq!(units[1].status, UnitStatus::Failed);
+
+        assert_eq!(
+            component.unit_status("broken.service").await.unwrap(),
+            UnitStatus::Failed
+        );
+        assert_eq!(
+            component.unit_status("absent.service").await.unwrap(),
+            UnitStatus::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn unit_operations_send_documented_arguments() {
+        let bus = TestBus::start().await;
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = bus.connect().await;
+        let path =
+            OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/fake").expect("object path");
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/systemd1",
+                FakeManagerFull {
+                    unit_path: path,
+                    calls: std::sync::Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register full fake manager");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.freedesktop.systemd1".to_string()).expect("valid name");
+        server.request_name(name).await.expect("claim systemd1");
+
+        let component = SystemdComponent::with_connection(bus.connect().await);
+        component.start_unit("a.service").await.expect("start");
+        component.stop_unit("a.service").await.expect("stop");
+        component.enable_unit("a.service").await.expect("enable");
+        component.disable_unit("a.service").await.expect("disable");
+        component.daemon_reload().await.expect("reload");
+
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            vec![
+                "start a.service replace".to_string(),
+                "stop a.service replace".to_string(),
+                "enable [\"a.service\"] runtime=false force=false".to_string(),
+                "disable [\"a.service\"] runtime=false".to_string(),
+                "reload".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn health_reports_degraded_without_manager_and_healthy_with_it() {
+        let bus = TestBus::start().await;
+        let absent = SystemdComponent::with_connection(bus.connect().await);
+        assert!(matches!(
+            absent.health().await,
+            ComponentHealth::Degraded(_)
+        ));
+
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server = bus.connect().await;
+        let path =
+            OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/fake").expect("object path");
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/systemd1",
+                FakeManagerFull {
+                    unit_path: path,
+                    calls,
+                },
+            )
+            .await
+            .expect("register full fake manager");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.freedesktop.systemd1".to_string()).expect("valid name");
+        server.request_name(name).await.expect("claim systemd1");
+
+        let present = SystemdComponent::with_connection(bus.connect().await);
+        assert_eq!(present.health().await, ComponentHealth::Healthy);
+    }
 }

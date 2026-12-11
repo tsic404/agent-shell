@@ -1056,4 +1056,81 @@ mod tests {
             assert!(key_bit_enabled(code), "code {code} not in KEYBIT set");
         }
     }
+
+    fn return_combo() -> KeyCombo {
+        KeyCombo {
+            keys: vec![agent_shell_core::types::Key::Named(KeyName::Return)],
+            modifiers: agent_shell_core::types::ModifierMask::NONE,
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_candidate_injects_every_operation() {
+        let input = UinputInput::detached_fixed(Some(rect(1920, 1080)));
+        assert!(input.is_available().await);
+        assert_eq!(
+            input.health().await,
+            ComponentHealth::Degraded("uinput device not yet created (lazy)".into())
+        );
+        input
+            .ensure_ready(Op::Click(MouseButton::Left))
+            .await
+            .expect("device registration is detached");
+        assert_eq!(input.health().await, ComponentHealth::Healthy);
+        // 已创建后再建立通道不再重复注册。
+        input
+            .ensure_ready(Op::Click(MouseButton::Left))
+            .await
+            .expect("idempotent ensure_ready");
+
+        input
+            .send_key(&return_combo())
+            .await
+            .expect("key injection");
+        input.type_text("aA!", 0).await.expect("text injection");
+        input.mouse_move(100, 200).await.expect("absolute move");
+        input
+            .mouse_click(MouseButton::Left)
+            .await
+            .expect("button click");
+        input.mouse_scroll(2, -1).await.expect("scroll both axes");
+        assert!(input.supports(Op::Click(MouseButton::Left)));
+    }
+
+    #[tokio::test]
+    async fn type_text_reports_unmappable_character() {
+        let input = UinputInput::detached_fixed(Some(rect(1920, 1080)));
+        let err = input.type_text("中", 0).await.expect_err("no evdev code");
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("cannot type character")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_move_without_geometry_is_backend_unavailable() {
+        let input = UinputInput::detached_fixed(None);
+        let err = input.mouse_move(1, 2).await.expect_err("no geometry");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no desktop geometry")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn geometry_source_constructor_opens_device_or_reports_why() {
+        let source: DesktopGeometrySource = std::sync::Arc::new(|| Some(rect(1920, 1080)));
+        match UinputInput::with_geometry_source(source) {
+            Ok(input) => {
+                assert!(input.supports(Op::Move(10, 10)));
+                assert_eq!(input.geometry.get().map(|d| d.width), Some(1920));
+            }
+            Err(AgentShellError::BackendUnavailable(m)) => {
+                // CI 常态：/dev/uinput 存在但不可写（或缺失）——失败必须可归因。
+                assert!(m.contains("/dev/uinput"), "got: {m}");
+            }
+            Err(other) => panic!("unexpected construction error: {other:?}"),
+        }
+    }
 }

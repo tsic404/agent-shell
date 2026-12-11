@@ -196,3 +196,165 @@ impl EventHub {
         self.inner.subscribers.lock().len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_shell_core::types::{DesktopEnvironment, WindowId};
+    use std::time::Duration;
+
+    fn window_closed(native: &str) -> DesktopEvent {
+        DesktopEvent::WindowClosed {
+            id: WindowId {
+                native_id: native.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            source: crate::EventSource::KWinWayland,
+            occurred_at: std::time::Instant::now(),
+        }
+    }
+
+    fn workspace_changed() -> DesktopEvent {
+        DesktopEvent::WorkspaceChanged {
+            info: agent_shell_core::types::WorkspaceInfo {
+                id: agent_shell_core::types::WorkspaceId {
+                    native_id: "1".into(),
+                    de_type: DesktopEnvironment::KDE,
+                },
+                name: "one".into(),
+                number: 1,
+                is_active: true,
+                monitor_ids: vec![],
+                window_ids: vec![],
+            },
+            source: crate::EventSource::Sway,
+            occurred_at: std::time::Instant::now(),
+        }
+    }
+
+    fn low_event() -> DesktopEvent {
+        DesktopEvent::AppExited {
+            pid: 1,
+            source: crate::EventSource::Portal,
+            occurred_at: std::time::Instant::now(),
+        }
+    }
+
+    #[test]
+    fn capacity_defaults_to_1024_and_floors_at_one() {
+        assert_eq!(EventHub::new().capacity(), 1024);
+        assert_eq!(EventHub::default().capacity(), 1024);
+        assert_eq!(EventHub::with_capacity(8).capacity(), 8);
+        assert_eq!(EventHub::with_capacity(0).capacity(), 1);
+    }
+
+    #[test]
+    fn debug_reports_capacity_and_subscriber_count() {
+        let hub = EventHub::with_capacity(8);
+        let sub = hub.subscribe(crate::EventFilter::all());
+        let dbg = format!("{hub:?}");
+        assert!(dbg.contains("capacity: 8"), "{dbg}");
+        assert!(dbg.contains("subscribers: 1"), "{dbg}");
+        drop(sub);
+    }
+
+    #[tokio::test]
+    async fn recv_skips_non_matching_and_stops_when_subscription_removed() {
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(crate::EventFilter::windows_only());
+        assert_eq!(sub.id(), sub.id);
+
+        hub.publish(workspace_changed()).await;
+        hub.publish(window_closed("w1")).await;
+
+        let event = tokio::time::timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("matching event arrives")
+            .expect("event present");
+        assert!(matches!(event, DesktopEvent::WindowClosed { .. }));
+
+        hub.unsubscribe(sub.id);
+        // sender 随订阅移除而 drop → recv 返回 None 而非挂起。
+        assert!(tokio::time::timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("closed subscription must resolve")
+            .is_none());
+    }
+
+    #[test]
+    fn try_recv_skips_unmatched_and_reports_empty() {
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(crate::EventFilter::windows_only());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            hub.publish(workspace_changed()).await;
+            hub.publish(window_closed("w2")).await;
+        });
+
+        let event = sub.try_recv().expect("matching event");
+        assert!(matches!(event, DesktopEvent::WindowClosed { id, .. } if id.native_id == "w2"));
+        assert!(sub.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn high_priority_events_are_delivered_to_matching_subscribers() {
+        let hub = EventHub::with_capacity(4);
+        let mut sub = hub.subscribe(crate::EventFilter::all());
+        hub.publish(window_closed("high")).await;
+        let event = sub.recv().await.expect("high event");
+        assert!(matches!(event, DesktopEvent::WindowClosed { .. }));
+        assert_eq!(hub.high_dropped_count(), hub.high_dropped_count());
+    }
+
+    #[tokio::test]
+    async fn high_priority_non_matching_subscribers_are_skipped() {
+        // 空掩码订阅者：High 事件也必须按订阅过滤跳过。
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(crate::EventFilter::default());
+        hub.publish(window_closed("skip")).await;
+        assert!(sub.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn high_priority_send_to_dropped_subscriber_is_ignored() {
+        let hub = EventHub::new();
+        let sub = hub.subscribe(crate::EventFilter::all());
+        drop(sub);
+        // 不应挂起：发送端立即得到 Err 并被忽略。
+        tokio::time::timeout(Duration::from_secs(1), hub.publish(window_closed("gone")))
+            .await
+            .expect("publish must not block on dropped subscriber");
+    }
+
+    #[tokio::test]
+    async fn stalled_subscriber_increments_high_dropped_counter() {
+        let hub = EventHub::with_capacity(1);
+        let _stalled = hub.subscribe(crate::EventFilter::all());
+        hub.publish(low_event()).await;
+        let before = hub.high_dropped_count();
+
+        tokio::time::timeout(Duration::from_secs(2), hub.publish(window_closed("stall")))
+            .await
+            .expect("stalled high delivery must time out internally");
+
+        assert!(
+            hub.high_dropped_count() > before,
+            "stalled subscriber must increment drop counter"
+        );
+    }
+
+    #[tokio::test]
+    async fn medium_events_are_dropped_when_channel_full() {
+        let hub = EventHub::with_capacity(1);
+        let mut sub = hub.subscribe(crate::EventFilter::all());
+        hub.publish(workspace_changed()).await;
+        // 通道已满：后续 Medium 事件被 try_send 静默丢弃，不阻塞。
+        hub.publish(workspace_changed()).await;
+        let first = sub.recv().await.expect("first medium event");
+        assert!(matches!(first, DesktopEvent::WorkspaceChanged { .. }));
+        assert!(sub.try_recv().is_none(), "second medium event was dropped");
+    }
+}

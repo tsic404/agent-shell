@@ -89,4 +89,44 @@ mod tests {
             "error must point at a user-private location: {err}"
         );
     }
+
+    #[test]
+    fn current_uid_matches_the_process_real_uid() {
+        // SAFETY: getuid 无参数、无副作用、不会失败。
+        assert_eq!(current_uid(), unsafe { libc::getuid() });
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 规范端点位置取自 `XDG_RUNTIME_DIR`；空值等同未设置，回退 `/run/user/<uid>`。
+    #[test]
+    fn resident_socket_path_honours_xdg_runtime_dir_and_falls_back_by_uid() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("XDG_RUNTIME_DIR");
+
+        std::env::set_var("XDG_RUNTIME_DIR", "/run/user/4242");
+        assert_eq!(
+            resident_socket_path(),
+            Some(PathBuf::from("/run/user/4242/agent-shell.sock"))
+        );
+
+        // 空串不是可用运行时目录：必须回退到 uid 推导的位置。
+        std::env::set_var("XDG_RUNTIME_DIR", "");
+        let fallback_dir = PathBuf::from(format!("/run/user/{}", current_uid()));
+        let expected = fallback_dir
+            .is_dir()
+            .then(|| fallback_dir.join("agent-shell.sock"));
+        assert_eq!(
+            resident_socket_path(),
+            expected,
+            "empty XDG_RUNTIME_DIR must be treated as unset"
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+    }
 }

@@ -332,3 +332,42 @@ impl agent_shell_core::component::LauncherComponent for KdeLauncher {
         self.0.launch_uri(uri).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_constants_match_the_kde_names() {
+        assert_eq!(KDE_POWER_SERVICE, "org.kde.Solid.PowerManagement");
+        assert_eq!(KDE_SCREENSAVER_BUS, "org.kde.screensaver");
+    }
+
+    #[test]
+    fn appearance_identity_is_stable() {
+        assert_eq!(KdeAppearance.name(), "kde-appearance");
+        assert_eq!(KdeAppearance.component_type(), ComponentType::Appearance);
+        assert!(KdeAppearance.is_available());
+    }
+
+    #[tokio::test]
+    async fn missing_cli_reports_the_binary_name() {
+        let bin = format!("agent-shell-missing-kde-cli-{}", std::process::id());
+        let err = KdeAppearance::run_cli(&bin, &["--version"])
+            .await
+            .expect_err("binary cannot exist");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains(&bin), "{err}");
+    }
+
+    #[test]
+    fn launcher_defaults_to_the_shared_desktop_file_launcher() {
+        let launcher = KdeLauncher::default();
+        assert_eq!(launcher.name(), "kde-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert_eq!(launcher.is_available(), launcher.0.is_available());
+    }
+}

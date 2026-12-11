@@ -324,4 +324,23 @@ mod tests {
         let err = parse(&["--bogus"]).unwrap_err();
         assert!(err.contains("unknown arg"));
     }
+
+    /// 端到端驱动 `run` 的监听形态：零空闲超时下立即退出，端点被回收、锁被释放。
+    #[tokio::test]
+    async fn run_with_socket_and_lock_exits_and_reclaims_endpoint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let lock = dir.path().join("daemon.lock");
+        let args = Args {
+            idle_timeout: Duration::ZERO,
+            socket: Some(socket.clone()),
+            lock_path: Some(lock.clone()),
+            no_lock: false,
+        };
+        tokio::time::timeout(Duration::from_secs(60), run(args))
+            .await
+            .expect("run must exit on zero idle timeout");
+        assert!(!socket.exists(), "socket endpoint must be reclaimed");
+        assert!(lock.is_file(), "lock file stays for the next daemon");
+    }
 }

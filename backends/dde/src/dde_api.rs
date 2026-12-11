@@ -804,3 +804,591 @@ mod tests {
         assert_eq!(DDE_APPEARANCE_NAMES[0], "org.deepin.dde.Appearance1");
     }
 }
+
+#[cfg(test)]
+mod dbus_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::process::{ChildStdout, Stdio};
+    use std::sync::{Arc, Mutex};
+    use zbus::names::WellKnownName;
+    use zbus::zvariant::OwnedValue;
+
+    struct TestBus {
+        addr: String,
+        _child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for DDE tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: `_child.id()` 是存活的子进程 PID，发 SIGTERM 无内存安全风险。
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            bytes.push(buf[0]);
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("address is UTF-8");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    async fn claim(server: &zbus::Connection, name: &str) {
+        let name = WellKnownName::try_from(name.to_string()).expect("valid bus name");
+        server.request_name(name).await.expect("claim name");
+    }
+
+    // ── 电源双名探测 ──────────────────────────────────────────────────
+
+    struct MockPowerNew {
+        on_battery: bool,
+        percentage: HashMap<String, f64>,
+        present: HashMap<String, bool>,
+    }
+
+    #[zbus::interface(name = "org.deepin.dde.Power1")]
+    impl MockPowerNew {
+        #[zbus(property, name = "OnBattery")]
+        fn on_battery(&self) -> bool {
+            self.on_battery
+        }
+
+        #[zbus(property, name = "BatteryPercentage")]
+        fn battery_percentage(&self) -> HashMap<String, f64> {
+            self.percentage.clone()
+        }
+
+        #[zbus(property, name = "BatteryIsPresent")]
+        fn battery_is_present(&self) -> HashMap<String, bool> {
+            self.present.clone()
+        }
+    }
+
+    struct MockPowerOld {
+        on_battery: bool,
+        percentage: HashMap<String, f64>,
+        present: HashMap<String, bool>,
+    }
+
+    #[zbus::interface(name = "com.deepin.daemon.Power")]
+    impl MockPowerOld {
+        #[zbus(property, name = "OnBattery")]
+        fn on_battery(&self) -> bool {
+            self.on_battery
+        }
+
+        #[zbus(property, name = "BatteryPercentage")]
+        fn battery_percentage(&self) -> HashMap<String, f64> {
+            self.percentage.clone()
+        }
+
+        #[zbus(property, name = "BatteryIsPresent")]
+        fn battery_is_present(&self) -> HashMap<String, bool> {
+            self.present.clone()
+        }
+    }
+
+    fn two_batteries() -> (HashMap<String, f64>, HashMap<String, bool>) {
+        let mut pct = HashMap::new();
+        pct.insert("BAT0".to_string(), 80.0);
+        pct.insert("BAT1".to_string(), 40.0);
+        let mut present = HashMap::new();
+        present.insert("BAT0".to_string(), true);
+        present.insert("BAT1".to_string(), false);
+        (pct, present)
+    }
+
+    async fn serve_power_new(bus: &TestBus) -> (zbus::Connection, PowerProxy) {
+        let server = bus.connect().await;
+        let (percentage, present) = two_batteries();
+        server
+            .object_server()
+            .at(
+                "/org/deepin/dde/Power1",
+                MockPowerNew {
+                    on_battery: true,
+                    percentage,
+                    present,
+                },
+            )
+            .await
+            .expect("register new power");
+        claim(&server, DDE_POWER_NAMES[0]).await;
+        let proxy = PowerProxy::probe(&bus.connect().await)
+            .await
+            .expect("probe")
+            .expect("new power present");
+        (server, proxy)
+    }
+
+    #[tokio::test]
+    async fn power_probe_selects_new_name_and_aggregates_batteries() {
+        let bus = TestBus::start().await;
+        let (_server, proxy) = serve_power_new(&bus).await;
+        assert!(matches!(proxy, PowerProxy::New(_)));
+        assert!(proxy.aggregate_present().await.expect("present"));
+        assert_eq!(proxy.aggregate_percentage().await.expect("pct"), 60.0);
+        assert!(proxy.on_battery().await.expect("on battery"));
+    }
+
+    #[tokio::test]
+    async fn power_probe_falls_back_to_old_name() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let (percentage, present) = two_batteries();
+        server
+            .object_server()
+            .at(
+                "/com/deepin/daemon/Power",
+                MockPowerOld {
+                    on_battery: false,
+                    percentage,
+                    present,
+                },
+            )
+            .await
+            .expect("register old power");
+        claim(&server, DDE_POWER_NAMES[1]).await;
+        let proxy = PowerProxy::probe(&bus.connect().await)
+            .await
+            .expect("probe")
+            .expect("old power present");
+        assert!(matches!(proxy, PowerProxy::Old(_)));
+        assert_eq!(proxy.aggregate_percentage().await.expect("pct"), 60.0);
+        assert!(!proxy.on_battery().await.expect("on battery"));
+    }
+
+    #[tokio::test]
+    async fn power_probe_returns_none_without_any_name() {
+        let bus = TestBus::start().await;
+        assert!(PowerProxy::probe(&bus.connect().await)
+            .await
+            .expect("probe")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn power_probe_prefers_new_name_when_both_are_claimed() {
+        let bus = TestBus::start().await;
+        let _new = serve_power_new(&bus).await;
+        let server = bus.connect().await;
+        let (percentage, present) = two_batteries();
+        server
+            .object_server()
+            .at(
+                "/com/deepin/daemon/Power",
+                MockPowerOld {
+                    on_battery: false,
+                    percentage,
+                    present,
+                },
+            )
+            .await
+            .expect("register old power");
+        claim(&server, DDE_POWER_NAMES[1]).await;
+        let proxy = PowerProxy::probe(&bus.connect().await)
+            .await
+            .expect("probe")
+            .expect("some power");
+        assert!(
+            matches!(proxy, PowerProxy::New(_)),
+            "DDE25 name must win when both are on the bus"
+        );
+    }
+
+    // ── 通知 ─────────────────────────────────────────────────────────
+
+    #[derive(Clone)]
+    struct MockNotify {
+        records: Arc<Mutex<Vec<String>>>,
+        urgency: Arc<Mutex<Option<u8>>>,
+    }
+
+    impl MockNotify {
+        fn new() -> Self {
+            Self {
+                records: Arc::new(Mutex::new(Vec::new())),
+                urgency: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.deepin.dde.Notification1")]
+    impl MockNotify {
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &self,
+            app_name: String,
+            replaces_id: u32,
+            app_icon: String,
+            summary: String,
+            body: String,
+            actions: Vec<String>,
+            hints: HashMap<String, OwnedValue>,
+            expire_timeout: i32,
+        ) -> u32 {
+            if let Some(v) = hints.get("urgency") {
+                if let Ok(u) = v.downcast_ref::<u8>() {
+                    *self.urgency.lock().expect("urgency") = Some(u);
+                }
+            }
+            self.records.lock().expect("records").push(format!(
+                "notify app={app_name} replaces={replaces_id} icon={app_icon} summary={summary} \
+                 body={body:?} actions={actions:?} timeout={expire_timeout}"
+            ));
+            7
+        }
+
+        fn close_notification(&self, id: u32) {
+            self.records
+                .lock()
+                .expect("records")
+                .push(format!("close {id}"));
+        }
+    }
+
+    struct MockNotifyOld {
+        records: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "com.deepin.daemon.Notification")]
+    impl MockNotifyOld {
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &self,
+            _app_name: String,
+            _replaces_id: u32,
+            _app_icon: String,
+            summary: String,
+            _body: String,
+            _actions: Vec<String>,
+            _hints: HashMap<String, OwnedValue>,
+            _expire_timeout: i32,
+        ) -> u32 {
+            self.records
+                .lock()
+                .expect("records")
+                .push(format!("old notify {summary}"));
+            9
+        }
+
+        fn close_notification(&self, _id: u32) {}
+    }
+
+    async fn serve_notification_new(
+        bus: &TestBus,
+    ) -> (
+        zbus::Connection,
+        DdeNotification,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Option<u8>>>,
+    ) {
+        let server = bus.connect().await;
+        let mock = MockNotify::new();
+        let records = Arc::clone(&mock.records);
+        let urgency = Arc::clone(&mock.urgency);
+        server
+            .object_server()
+            .at("/org/deepin/dde/Notification1", mock)
+            .await
+            .expect("register notification");
+        claim(&server, DDE_NOTIFICATION_NAMES[0]).await;
+        let conn = bus.connect().await;
+        let proxy = DdeNotificationServiceProxy::builder(&conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .expect("notification proxy");
+        (
+            server,
+            DdeNotification {
+                proxy: NotificationProxy::New(proxy),
+            },
+            records,
+            urgency,
+        )
+    }
+
+    #[tokio::test]
+    async fn notification_critical_maps_to_urgency_2_and_timeout_0() {
+        let bus = TestBus::start().await;
+        let (_server, notif, records, urgency) = serve_notification_new(&bus).await;
+        let id = notif
+            .send_notification(&NotificationSpec {
+                summary: "Disk full".to_string(),
+                body: None,
+                urgency: agent_shell_core::services::NotificationUrgency::Critical,
+                icon: None,
+                timeout_ms: Some(5000),
+                actions: vec![("open".to_string(), "Open".to_string())],
+            })
+            .await
+            .expect("send");
+        assert_eq!(id, 7);
+        assert_eq!(*urgency.lock().expect("urgency"), Some(2));
+        assert_eq!(
+            *records.lock().expect("records"),
+            vec![
+                "notify app=agent-shell replaces=0 icon=dialog-information summary=Disk full \
+                 body=\"\" actions=[\"open\", \"Open\"] timeout=0"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_normal_uses_given_timeout_and_icon() {
+        let bus = TestBus::start().await;
+        let (_server, notif, records, urgency) = serve_notification_new(&bus).await;
+        notif
+            .send_notification(&NotificationSpec {
+                summary: "Build".to_string(),
+                body: Some("done".to_string()),
+                urgency: agent_shell_core::services::NotificationUrgency::Normal,
+                icon: Some("build-icon".to_string()),
+                timeout_ms: Some(2500),
+                actions: vec![],
+            })
+            .await
+            .expect("send");
+        assert_eq!(*urgency.lock().expect("urgency"), Some(1));
+        assert_eq!(
+            *records.lock().expect("records"),
+            vec![
+                "notify app=agent-shell replaces=0 icon=build-icon summary=Build body=\"done\" \
+                 actions=[] timeout=2500"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_close_forwards_id() {
+        let bus = TestBus::start().await;
+        let (_server, notif, records, _urgency) = serve_notification_new(&bus).await;
+        notif.close_notification(42).await.expect("close");
+        assert_eq!(
+            *records.lock().expect("records"),
+            vec!["close 42".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_old_name_proxy_dispatches_to_old_service() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                "/com/deepin/daemon/Notification",
+                MockNotifyOld {
+                    records: Arc::clone(&records),
+                },
+            )
+            .await
+            .expect("register old notification");
+        claim(&server, DDE_NOTIFICATION_NAMES[1]).await;
+        let conn = bus.connect().await;
+        let proxy = ComDeepinNotificationProxy::builder(&conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .expect("old notification proxy");
+        let notif = DdeNotification {
+            proxy: NotificationProxy::Old(proxy),
+        };
+        notif
+            .send_notification(&NotificationSpec {
+                summary: "Hi".to_string(),
+                body: None,
+                urgency: agent_shell_core::services::NotificationUrgency::Low,
+                icon: None,
+                timeout_ms: None,
+                actions: vec![],
+            })
+            .await
+            .expect("send");
+        assert_eq!(
+            *records.lock().expect("records"),
+            vec!["old notify Hi".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_component_identity_is_stable() {
+        let bus = TestBus::start().await;
+        let (_server, notif, _records, _urgency) = serve_notification_new(&bus).await;
+        assert_eq!(notif.name(), "dde-notification");
+        assert_eq!(notif.component_type(), ComponentType::Notification);
+        assert!(notif.is_available());
+        assert_eq!(notif.health().await, ComponentHealth::Healthy);
+    }
+
+    // ── 外观 ─────────────────────────────────────────────────────────
+
+    #[derive(Clone)]
+    struct MockAppearance {
+        records: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.deepin.dde.Appearance1")]
+    impl MockAppearance {
+        fn set_wallpaper(&self, image_path: String) {
+            self.records
+                .lock()
+                .expect("records")
+                .push(format!("wallpaper {image_path}"));
+        }
+
+        fn set_theme(&self, theme_type: String, name: String) {
+            self.records
+                .lock()
+                .expect("records")
+                .push(format!("theme {theme_type} {name}"));
+        }
+    }
+
+    async fn serve_appearance(
+        bus: &TestBus,
+    ) -> (zbus::Connection, DdeAppearance, Arc<Mutex<Vec<String>>>) {
+        let server = bus.connect().await;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                "/org/deepin/dde/Appearance1",
+                MockAppearance {
+                    records: Arc::clone(&records),
+                },
+            )
+            .await
+            .expect("register appearance");
+        claim(&server, DDE_APPEARANCE_NAMES[0]).await;
+        let conn = bus.connect().await;
+        let proxy = DdeAppearanceServiceProxy::builder(&conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .expect("appearance proxy");
+        (
+            server,
+            DdeAppearance {
+                proxy: AppearanceProxy::New(proxy),
+            },
+            records,
+        )
+    }
+
+    #[tokio::test]
+    async fn appearance_forwards_wallpaper_path() {
+        let bus = TestBus::start().await;
+        let (_server, appearance, records) = serve_appearance(&bus).await;
+        appearance
+            .set_wallpaper("/usr/share/backgrounds/dde.png")
+            .await
+            .expect("set wallpaper");
+        assert_eq!(
+            *records.lock().expect("records"),
+            vec!["wallpaper /usr/share/backgrounds/dde.png".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_maps_color_scheme_to_gtk_theme() {
+        let bus = TestBus::start().await;
+        let (_server, appearance, records) = serve_appearance(&bus).await;
+        appearance
+            .set_color_scheme(ColorScheme::Dark)
+            .await
+            .expect("dark");
+        appearance
+            .set_color_scheme(ColorScheme::Light)
+            .await
+            .expect("light");
+        appearance
+            .set_color_scheme(ColorScheme::NoPreference)
+            .await
+            .expect("default");
+        assert_eq!(
+            *records.lock().expect("records"),
+            vec![
+                "theme gtk dark".to_string(),
+                "theme gtk light".to_string(),
+                "theme gtk dark".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_reports_unverified_read_path_and_health() {
+        let bus = TestBus::start().await;
+        let (_server, appearance, _records) = serve_appearance(&bus).await;
+        let err = appearance.get_color_scheme().await.expect_err("unverified");
+        assert!(matches!(err, AgentShellError::NotImplemented(_)));
+        assert!(err.to_string().contains("portal Settings.ReadOne"));
+        assert!(matches!(
+            appearance.health().await,
+            ComponentHealth::Degraded(msg) if msg.contains("ownership unverified")
+        ));
+        assert_eq!(appearance.name(), "dde-appearance");
+    }
+
+    // ── 启动器 ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn launcher_without_dde_am_degrades_to_desktop_files() {
+        let launcher = DdeLauncher {
+            dde_am_available: false,
+            fallback: agent_shell_launcher::DesktopFileLauncher::new(),
+        };
+        assert!(!launcher.uses_dde_am());
+        assert_eq!(launcher.name(), "dde-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert!(launcher.is_available());
+        let health = launcher.health().await;
+        assert!(matches!(
+            health,
+            ComponentHealth::Degraded(msg) if msg.contains("dde-am unavailable")
+        ));
+    }
+}

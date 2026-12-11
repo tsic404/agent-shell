@@ -291,6 +291,7 @@ impl DisplayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn active_mode_size_resolves_current_mode() {
@@ -388,5 +389,190 @@ mod tests {
         assert!(json.contains("1920"));
         assert!(json.contains("1.5"));
         assert!(json.contains("DP-1"));
+    }
+
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for display-config tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            Self { addr, child }
+        }
+
+        async fn connect(&self) -> Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: 存活子进程 PID；SIGTERM 让 dbus-daemon 自行清理 socket。
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let _ = self.child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => bytes.push(buf[0]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("address UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// mock GetCurrentState：返回空监视器/逻辑监视器列表；Apply 记录调用参数。
+    struct FakeDisplayConfig {
+        serial: u32,
+        applied: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    }
+
+    #[zbus::interface(name = "org.gnome.Mutter.DisplayConfig")]
+    impl FakeDisplayConfig {
+        fn get_current_state(
+            &self,
+        ) -> (
+            u32,
+            Vec<zbus::zvariant::OwnedValue>,
+            Vec<zbus::zvariant::OwnedValue>,
+            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        ) {
+            (
+                self.serial,
+                Vec::new(),
+                Vec::new(),
+                std::collections::HashMap::new(),
+            )
+        }
+
+        fn apply_monitors_config(
+            &self,
+            serial: u32,
+            method: u32,
+            _logical_monitors: zbus::zvariant::Value<'_>,
+            _properties: std::collections::HashMap<String, zbus::zvariant::Value<'_>>,
+        ) {
+            self.applied.lock().unwrap().push((serial, method));
+        }
+    }
+
+    async fn spawn_service(
+        bus: &TestBus,
+        serial: u32,
+    ) -> (Connection, Arc<std::sync::Mutex<Vec<(u32, u32)>>>) {
+        use crate::error::DISPLAY_CONFIG_PATH;
+        let conn = bus.connect().await;
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        conn.object_server()
+            .at(
+                DISPLAY_CONFIG_PATH,
+                FakeDisplayConfig {
+                    serial,
+                    applied: Arc::clone(&applied),
+                },
+            )
+            .await
+            .expect("register DisplayConfig object");
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(DISPLAY_CONFIG_SERVICE.to_string()).expect("bus name");
+        conn.request_name(name).await.expect("claim service");
+        (conn, applied)
+    }
+
+    #[test]
+    fn str_field_returns_string_content_or_empty() {
+        let text = zbus::zvariant::Value::from("DP-1");
+        assert_eq!(str_field(&text), "DP-1");
+        let number = zbus::zvariant::Value::from(5u32);
+        assert_eq!(str_field(&number), "");
+    }
+
+    #[tokio::test]
+    async fn get_current_state_parses_empty_layout_and_probes() {
+        let bus = TestBus::start().await;
+        let (service, _applied) = spawn_service(&bus, 9).await;
+        let client = bus.connect().await;
+        let config = DisplayConfig::new(client);
+        config.probe().await.expect("probe");
+        let layout = config.get_current_state().await.expect("layout");
+        assert_eq!(layout.serial, 9);
+        assert!(layout.monitors.is_empty());
+        assert!(layout.logical_monitors.is_empty());
+        std::mem::forget(service);
+    }
+
+    #[tokio::test]
+    async fn get_current_state_reports_unreachable_service() {
+        let bus = TestBus::start().await;
+        let client = bus.connect().await;
+        let err = DisplayConfig::new(client)
+            .get_current_state()
+            .await
+            .expect_err("no service");
+        assert!(
+            matches!(&err, MutterError::DisplayConfig(m) if m.contains("GetCurrentState failed")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_monitors_config_forwards_serial_and_method() {
+        let bus = TestBus::start().await;
+        let (service, applied) = spawn_service(&bus, 3).await;
+        let client = bus.connect().await;
+        let config = DisplayConfig::new(client);
+        config
+            .apply_monitors_config(
+                7,
+                ApplyMethod::Temporary,
+                zbus::zvariant::Value::from("[]"),
+                std::collections::HashMap::new(),
+            )
+            .await
+            .expect("apply");
+        assert_eq!(applied.lock().unwrap().as_slice(), &[(7, 1)]);
+        std::mem::forget(service);
+    }
+
+    #[tokio::test]
+    async fn apply_monitors_config_without_service_is_display_config_error() {
+        let bus = TestBus::start().await;
+        let client = bus.connect().await;
+        let config = DisplayConfig::new(client);
+        let err = config
+            .apply_monitors_config(
+                1,
+                ApplyMethod::Verify,
+                zbus::zvariant::Value::from("[]"),
+                std::collections::HashMap::new(),
+            )
+            .await
+            .expect_err("no service");
+        assert!(matches!(err, MutterError::DisplayConfig(_)), "{err:?}");
     }
 }

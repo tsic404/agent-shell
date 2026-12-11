@@ -118,3 +118,40 @@ mod tests {
         assert_eq!(EventRing::default().capacity(), 1000);
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn debug_reports_length() {
+        let ring = EventRing::new(4);
+        assert!(format!("{ring:?}").contains("len: 0"));
+        ring.push(DesktopEvent::Noop);
+        let dbg = format!("{ring:?}");
+        assert!(dbg.contains("EventRing"), "{dbg}");
+        assert!(dbg.contains("len: 1"), "{dbg}");
+    }
+
+    #[test]
+    fn is_empty_tracks_pushes_and_capacity_floors_at_one() {
+        let ring = EventRing::new(0);
+        assert_eq!(ring.capacity(), 1);
+        assert!(ring.is_empty());
+        ring.push(DesktopEvent::Noop);
+        assert!(!ring.is_empty());
+        ring.push(DesktopEvent::Noop);
+        assert_eq!(ring.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_clones_are_independent_of_later_pushes() {
+        let ring = EventRing::new(4);
+        ring.push(DesktopEvent::Noop);
+        let snapshot = ring.snapshot();
+        ring.push(DesktopEvent::Noop);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring.snapshot().len(), 2);
+    }
+}

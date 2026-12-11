@@ -9,6 +9,9 @@ mod client;
 mod format;
 mod repl;
 
+#[cfg(test)]
+mod test_support;
+
 use agent_shell_rpc::{method, CapabilityStatus, RpcErrorCode, WindowOpKind, MOUNT_POLKIT_ACTION};
 use clap::Parser;
 use cli::{Cli, Command, ExtensionCommand, OutputFormat};
@@ -1382,13 +1385,1094 @@ mod tests {
         wait_for_job_impl, JobStatusSource, EXTENSION_RPC_TIMEOUT, LOG_QUERY_TIMEOUT,
     };
     use crate::client::CallError;
+    use crate::test_support::{FakeDaemon, Reply};
     use crate::{CapabilityStatus, OutputFormat, RpcErrorCode};
+    use agent_shell_rpc::{method, MOUNT_POLKIT_ACTION};
     use agent_shell_rpc::{DoctorResult, InfoResult};
     use clap::Parser;
     use serde_json::{json, Value};
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// 测试窗口条目：命令面表格/JSON 渲染与目标解析都依赖它。
+    fn window_entry() -> Value {
+        json!({
+            "native_id": "0x1",
+            "title": "Editor",
+            "app_id": "kate",
+            "pid": 42,
+            "x": 0,
+            "y": 0,
+            "width": 800,
+            "height": 600,
+            "workspace": "1",
+            "stacking_order": 1,
+            "states": ["Maximized"],
+            "window_type": "Normal",
+            "keep_above": false
+        })
+    }
+
+    /// 各子命令默认需要的 daemon 应答；未列出的方法回空对象。
+    fn default_reply(method_name: &str) -> Reply {
+        match method_name {
+            method::INFO => Reply::result(json!({
+                "detection": "KDE (wayland)",
+                "backend": "kwin-compositor",
+                "capabilities": [["window_management", "enabled"]]
+            })),
+            method::WINDOWS_LIST => Reply::result(json!({
+                "windows": [window_entry()],
+                "from_cache": false
+            })),
+            method::WORKSPACES_LIST => Reply::result(json!({
+                "workspaces": [
+                    {"id": "1", "name": "Main", "number": 1, "is_active": true},
+                    {"id": "2", "name": "Web", "number": 2, "is_active": false}
+                ]
+            })),
+            method::INPUT_SEND => Reply::result(json!({"backend": "libei"})),
+            method::SCREENSHOT_CAPTURE => Reply::result(json!({
+                "width": 800, "height": 600, "path": "/tmp/shot.ppm"
+            })),
+            method::A11Y_STATUS => Reply::result(json!({
+                "available": true, "detail": "Registry ready"
+            })),
+            method::A11Y_QUERY => Reply::result(json!({
+                "count": 1,
+                "elements": [{
+                    "bus_name": "org.kde.kate",
+                    "path": "/org/a11y/atspi/accessible/1",
+                    "name": "Save",
+                    "role": "push button",
+                    "role_code": 43,
+                    "states": 0
+                }]
+            })),
+            method::EXTENSION_STATUS
+            | method::EXTENSION_INSTALL
+            | method::EXTENSION_ENABLE
+            | method::EXTENSION_UNINSTALL => Reply::result(json!({
+                "id": "agent-shell-bridge@tsic.top",
+                "installed": true,
+                "enabled": true,
+                "dir": "/home/u/.local/share/gnome-shell/extensions/agent-shell-bridge@tsic.top",
+                "note": null
+            })),
+            method::PACKAGE_INSTALL
+            | method::PACKAGE_REMOVE
+            | method::PACKAGE_UPDATE
+            | method::PACKAGE_REFRESH => Reply::result(json!({"job_id": "job-1", "pm": "apt"})),
+            method::JOB_STATUS => Reply::result(json!({
+                "found": true,
+                "method": "Install",
+                "progress": 100,
+                "done": true,
+                "success": true,
+                "exit_code": 0,
+                "stderr": ""
+            })),
+            _ => Reply::result(json!({})),
+        }
+    }
+
+    fn request_for(daemon: &FakeDaemon, method_name: &str) -> Value {
+        daemon
+            .requests()
+            .into_iter()
+            .find(|request| request["method"] == method_name)
+            .unwrap_or_else(|| panic!("no request for {method_name}"))
+    }
+
+    /// 以显式 `--socket` 驱动 CLI 分派层（与单次执行同一条路径）。
+    async fn run_with_daemon(daemon: &FakeDaemon, args: &[&str]) -> Result<i32, String> {
+        let mut argv: Vec<std::ffi::OsString> = vec![
+            "agent-shell".into(),
+            "--socket".into(),
+            daemon.path().into(),
+        ];
+        argv.extend(args.iter().map(std::ffi::OsString::from));
+        let cli = crate::cli::Cli::try_parse_from(argv).expect("parse argv");
+        dispatch(cli).await
+    }
+
+    /// doctor 的退出码必须由 daemon 的 healthy 决定（不健康 → exit 2）。
+    #[tokio::test]
+    async fn doctor_exit_code_reflects_health() {
+        let healthy = FakeDaemon::start(|method_name, _request| match method_name {
+            method::DOCTOR => Reply::result(json!({"lines": ["✓ ok"], "healthy": true})),
+            other => default_reply(other),
+        });
+        assert_eq!(run_with_daemon(&healthy, &["doctor"]).await.unwrap(), 0);
+
+        let unhealthy = FakeDaemon::start(|method_name, _request| match method_name {
+            method::DOCTOR => Reply::result(json!({"lines": ["✗ broken"], "healthy": false})),
+            other => default_reply(other),
+        });
+        assert_eq!(run_with_daemon(&unhealthy, &["doctor"]).await.unwrap(), 2);
+    }
+
+    /// info 与 windows list 的请求参数必须原样下传（表头渲染不改变参数）。
+    #[tokio::test]
+    async fn info_and_windows_list_forward_arguments() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(run_with_daemon(&daemon, &["info"]).await.unwrap(), 0);
+        assert_eq!(
+            run_with_daemon(
+                &daemon,
+                &["windows", "list", "--filter", "kate", "--match", "exact"]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        assert_eq!(daemon.methods(), vec!["info.show", "windows.list"]);
+        let list = request_for(&daemon, method::WINDOWS_LIST);
+        assert_eq!(list["params"]["filter"], "kate");
+        assert_eq!(list["params"]["match"], "exact");
+    }
+
+    /// table 模式的 windows info 只查列表；json 模式再取单窗详情。
+    #[tokio::test]
+    async fn windows_info_table_and_json_paths() {
+        let table = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&table, &["windows", "info", "0x1"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(table.methods(), vec!["windows.list"]);
+
+        let json = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(
+                &json,
+                &["--output-format", "json", "windows", "info", "0x1"]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(json.methods(), vec!["windows.list", "windows.info"]);
+        assert_eq!(
+            request_for(&json, method::WINDOW_INFO)["params"]["target"],
+            "0x1"
+        );
+    }
+
+    /// 窗口写操作：op 与几何字段按子命令语义分开传递。
+    #[tokio::test]
+    async fn window_write_operations_forward_op_and_geometry() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        let cases: Vec<(Vec<&str>, &str, [i64; 4])> = vec![
+            (vec!["windows", "focus", "0x1"], "focus", [0, 0, 0, 0]),
+            (
+                vec!["windows", "move", "0x1", "10", "20"],
+                "move",
+                [10, 20, 0, 0],
+            ),
+            (
+                vec!["windows", "resize", "0x1", "1024", "768"],
+                "resize",
+                [0, 0, 1024, 768],
+            ),
+            (vec!["windows", "minimize", "0x1"], "minimize", [0, 0, 0, 0]),
+            (vec!["windows", "restore", "0x1"], "restore", [0, 0, 0, 0]),
+            (vec!["windows", "close", "0x1"], "close", [0, 0, 0, 0]),
+        ];
+        for (args, op, geometry) in cases {
+            assert_eq!(run_with_daemon(&daemon, &args).await.unwrap(), 0);
+            let params = daemon.last_request()["params"].clone();
+            assert_eq!(params["op"], op, "{args:?}");
+            assert_eq!(params["target"], "0x1");
+            assert_eq!(params["x"], geometry[0], "{args:?}");
+            assert_eq!(params["y"], geometry[1], "{args:?}");
+            assert_eq!(params["width"], geometry[2], "{args:?}");
+            assert_eq!(params["height"], geometry[3], "{args:?}");
+        }
+    }
+
+    /// windows wait：首个匹配立即返回；空列表按注入的 0ms 预算立即超时。
+    #[tokio::test]
+    async fn windows_wait_returns_first_match_and_times_out() {
+        let matched = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&matched, &["windows", "wait", "kate"])
+                .await
+                .unwrap(),
+            0
+        );
+
+        let empty = FakeDaemon::start(|method_name, _request| match method_name {
+            method::WINDOWS_LIST => Reply::result(json!({"windows": [], "from_cache": false})),
+            other => default_reply(other),
+        });
+        let err = run_with_daemon(&empty, &["windows", "wait", "kate", "--timeout-ms", "0"])
+            .await
+            .unwrap_err();
+        assert!(err.contains("did not appear within 0ms"), "{err}");
+    }
+
+    /// 工作区列表与切换：切换目标作为 `id` 下传。
+    #[tokio::test]
+    async fn workspaces_list_and_switch_forward_target() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["workspaces", "list"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["workspaces", "switch", "2"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            daemon.methods(),
+            vec!["workspaces.list", "workspaces.switch"]
+        );
+        assert_eq!(
+            request_for(&daemon, method::WORKSPACE_SWITCH)["params"]["id"],
+            "2"
+        );
+    }
+
+    /// 输入注入：kind 与 payload 按子命令构造；非法组合键在连接前失败。
+    #[tokio::test]
+    async fn input_commands_forward_kind_and_payload() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        let cases: Vec<(Vec<&str>, &str, Value)> = vec![
+            (
+                vec!["input", "key", "ctrl+c"],
+                "key",
+                json!({"combo": "ctrl+c"}),
+            ),
+            (
+                vec!["input", "type", "hello"],
+                "type_text",
+                json!({"text": "hello"}),
+            ),
+            (
+                vec!["input", "click", "--button", "right", "--at", "100,200"],
+                "click",
+                json!({"button": "right", "at": [100, 200]}),
+            ),
+            (
+                vec!["input", "scroll", "-2", "0"],
+                "scroll",
+                json!({"dx": -2, "dy": 0}),
+            ),
+        ];
+        for (args, kind, payload) in cases {
+            assert_eq!(run_with_daemon(&daemon, &args).await.unwrap(), 0);
+            let params = daemon.last_request()["params"].clone();
+            assert_eq!(params["kind"], kind, "{args:?}");
+            assert_eq!(params["payload"], payload, "{args:?}");
+        }
+
+        let offline = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        let err = run_with_daemon(&offline, &["input", "key", "ctrl+nokey"])
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknown key name"), "{err}");
+        assert!(
+            offline.methods().is_empty(),
+            "syntax validation must precede the daemon call"
+        );
+    }
+
+    /// 截图：区域原样下传，`--wait` 秒数夹到协议上下限。
+    #[tokio::test]
+    async fn screenshot_clamps_wait_and_forwards_area() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(
+                &daemon,
+                &[
+                    "screenshot",
+                    "--area",
+                    "0",
+                    "0",
+                    "100",
+                    "100",
+                    "--wait",
+                    "0",
+                    "--file",
+                    "/tmp/x.ppm"
+                ]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let params = daemon.last_request()["params"].clone();
+        assert_eq!(params["area"], json!([0, 0, 100, 100]));
+        assert_eq!(params["output_path"], "/tmp/x.ppm");
+        assert_eq!(params["wait_ms"], agent_shell_rpc::MIN_CAPTURE_WAIT_MS);
+
+        assert_eq!(
+            run_with_daemon(
+                &daemon,
+                &["screenshot", "--wait", "600", "--file", "/tmp/y.ppm"]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            daemon.last_request()["params"]["wait_ms"],
+            agent_shell_rpc::MAX_CAPTURE_WAIT_MS
+        );
+    }
+
+    /// a11y：status 不可用 → 2；零命中 + `--fail-on-empty` → 2；动作携带 path/bus。
+    #[tokio::test]
+    async fn a11y_commands_apply_exit_codes_and_forward_selectors() {
+        let unavailable = FakeDaemon::start(|method_name, _request| match method_name {
+            method::A11Y_STATUS => Reply::result(json!({
+                "available": false, "detail": "no AT-SPI bus"
+            })),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&unavailable, &["a11y", "status"])
+                .await
+                .unwrap(),
+            2
+        );
+
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["a11y", "status"]).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["a11y", "query", "--role", "button"])
+                .await
+                .unwrap(),
+            0
+        );
+
+        let empty = FakeDaemon::start(|method_name, _request| match method_name {
+            method::A11Y_QUERY => Reply::result(json!({"count": 0, "elements": []})),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(
+                &empty,
+                &["a11y", "query", "--name", "missing", "--fail-on-empty"]
+            )
+            .await
+            .unwrap(),
+            2
+        );
+
+        assert_eq!(
+            run_with_daemon(
+                &daemon,
+                &[
+                    "a11y",
+                    "click",
+                    "/org/a11y/atspi/accessible/1",
+                    "--bus",
+                    "org.kde.kate"
+                ]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let action = request_for(&daemon, method::A11Y_ACTION);
+        assert_eq!(action["params"]["path"], "/org/a11y/atspi/accessible/1");
+        assert_eq!(action["params"]["bus"], "org.kde.kate");
+    }
+
+    /// 事件：subscribe 在响应后 EOF 正常结束；unsubscribe/replay 参数原样下传。
+    #[tokio::test]
+    async fn events_commands_forward_arguments() {
+        let daemon = FakeDaemon::start(|method_name, _request| match method_name {
+            method::EVENTS_SUBSCRIBE => Reply::ResultThenClose(json!({"subscriber_id": "s1"})),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&daemon, &["events", "subscribe", "--filter", "window"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["events", "unsubscribe", "--id", "s1"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["events", "replay", "--filter", "window"])
+                .await
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(
+            request_for(&daemon, method::EVENTS_SUBSCRIBE)["params"]["filter"],
+            "window"
+        );
+        assert_eq!(
+            request_for(&daemon, method::EVENTS_UNSUBSCRIBE)["params"]["subscriber_id"],
+            "s1"
+        );
+        assert_eq!(
+            request_for(&daemon, method::EVENTS_REPLAY)["params"]["filter"],
+            "window"
+        );
+    }
+
+    /// daemon status/sessions 直接透传并输出 JSON。
+    #[tokio::test]
+    async fn daemon_status_and_sessions_forward_calls() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["daemon", "status"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["daemon", "sessions"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(daemon.methods(), vec!["daemon.status", "daemon.sessions"]);
+    }
+
+    /// security.*：status 无参；grant/revoke/audit 的参数形状固定。
+    #[tokio::test]
+    async fn security_commands_map_to_rpc_contract() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["security", "status"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            daemon.last_request().get("params").is_none(),
+            "security status is a params-free call"
+        );
+
+        assert_eq!(
+            run_with_daemon(&daemon, &["security", "grant", "agent-a", "L2"])
+                .await
+                .unwrap(),
+            0
+        );
+        let grant = request_for(&daemon, method::SECURITY_GRANT);
+        assert_eq!(grant["params"]["agent_id"], "agent-a");
+        assert_eq!(grant["params"]["level"], "L2");
+
+        assert_eq!(
+            run_with_daemon(&daemon, &["security", "revoke", "agent-a"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::SECURITY_REVOKE)["params"]["agent_id"],
+            "agent-a"
+        );
+
+        assert_eq!(
+            run_with_daemon(
+                &daemon,
+                &[
+                    "security",
+                    "audit",
+                    "--agent-id",
+                    "agent-a",
+                    "--op",
+                    "screenshot.capture",
+                    "--decision",
+                    "allow",
+                    "--result",
+                    "true"
+                ]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let audit = request_for(&daemon, method::SECURITY_AUDIT);
+        assert_eq!(audit["params"]["agent_id"], "agent-a");
+        assert_eq!(audit["params"]["op"], "screenshot.capture");
+        assert_eq!(audit["params"]["decision"], "allow");
+        assert_eq!(audit["params"]["result"], true);
+    }
+
+    /// IME 四个入口的方法名与参数必须与 daemon 契约一致。
+    #[tokio::test]
+    async fn ime_commands_forward_arguments() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["ime", "engine", "list"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["ime", "engine", "set", "pinyin"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["ime", "engine", "current"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["ime", "type", "你好"])
+                .await
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(
+            request_for(&daemon, method::IME_ENGINE_SET)["params"]["engine"],
+            "pinyin"
+        );
+        assert_eq!(
+            request_for(&daemon, method::IME_TYPE)["params"]["text"],
+            "你好"
+        );
+        assert_eq!(
+            daemon.methods(),
+            vec![
+                "ime.engine.list",
+                "ime.engine.set",
+                "ime.engine.current",
+                "ime.type"
+            ]
+        );
+    }
+
+    /// 亮度：设置值原样下传；后端不可用 → 2，执行失败 → 错误上抛（exit 1）。
+    #[tokio::test]
+    async fn brightness_paths_and_error_mapping() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(run_with_daemon(&daemon, &["brightness"]).await.unwrap(), 0);
+        assert_eq!(
+            run_with_daemon(&daemon, &["brightness", "42"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::BRIGHTNESS_SET)["params"]["value"],
+            42
+        );
+
+        let unavailable = FakeDaemon::start(|method_name, _request| match method_name {
+            method::BRIGHTNESS_GET => Reply::error(
+                RpcErrorCode::BackendUnavailable as i32,
+                "no backlight device",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&unavailable, &["brightness"])
+                .await
+                .unwrap(),
+            2
+        );
+
+        let failing = FakeDaemon::start(|method_name, _request| match method_name {
+            method::BRIGHTNESS_SET => {
+                Reply::error(RpcErrorCode::BackendError as i32, "write failed")
+            }
+            other => default_reply(other),
+        });
+        let err = run_with_daemon(&failing, &["brightness", "50"])
+            .await
+            .unwrap_err();
+        assert_eq!(err, "rpc error 1005: write failed");
+    }
+
+    /// file/mime/bluetooth/software：命令透传的方法名与参数逐项核对。
+    #[tokio::test]
+    async fn file_mime_bluetooth_software_forward_arguments() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        for args in [
+            vec!["file", "pick"],
+            vec!["file", "trash", "/tmp/a"],
+            vec!["file", "open-directory", "/tmp"],
+            vec!["mime", "get", "text/plain"],
+            vec!["mime", "set", "text/plain", "kate"],
+            vec!["mime", "default-browser"],
+            vec!["bluetooth", "scan"],
+            vec!["bluetooth", "connect", "AA:BB:CC:DD:EE:FF"],
+            vec!["bluetooth", "disconnect", "AA:BB:CC:DD:EE:FF"],
+            vec!["bluetooth", "list"],
+            vec!["software", "flatpak", "list"],
+            vec!["software", "flatpak", "install", "org.mozilla.firefox"],
+            vec!["software", "updates"],
+        ] {
+            assert_eq!(
+                run_with_daemon(&daemon, &args).await.unwrap(),
+                0,
+                "{args:?}"
+            );
+        }
+
+        assert_eq!(
+            request_for(&daemon, method::FILE_TRASH)["params"]["path"],
+            "/tmp/a"
+        );
+        assert_eq!(
+            request_for(&daemon, method::FILE_OPEN_DIR)["params"]["path"],
+            "/tmp"
+        );
+        assert_eq!(
+            request_for(&daemon, method::MIME_GET)["params"]["mime"],
+            "text/plain"
+        );
+        let set = request_for(&daemon, method::MIME_SET);
+        assert_eq!(set["params"]["mime"], "text/plain");
+        assert_eq!(set["params"]["app"], "kate");
+        assert_eq!(
+            request_for(&daemon, method::BLUETOOTH_CONNECT)["params"]["address"],
+            "AA:BB:CC:DD:EE:FF"
+        );
+        assert_eq!(
+            request_for(&daemon, method::FLATPAK_INSTALL)["params"]["app_id"],
+            "org.mozilla.firefox"
+        );
+    }
+
+    /// 触控板自然滚动：on/off 映射为布尔；未知取值在连接前报错。
+    #[tokio::test]
+    async fn touchpad_natural_scroll_maps_state_and_rejects_unknown() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["touchpad", "on"]).await.unwrap(),
+            0
+        );
+        assert_eq!(daemon.last_request()["params"]["enabled"], true);
+        assert_eq!(
+            run_with_daemon(&daemon, &["touchpad", "off"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(daemon.last_request()["params"]["enabled"], false);
+        assert_eq!(
+            run_with_daemon(&daemon, &["touchpad", "natural-scroll", "on"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(daemon.last_request()["params"]["natural_scroll"], true);
+
+        let offline = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        let err = run_with_daemon(&offline, &["touchpad", "natural-scroll", "sometimes"])
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid natural-scroll state"), "{err}");
+        assert!(offline.methods().is_empty());
+
+        assert_eq!(
+            run_with_daemon(&daemon, &["touchpad", "status"])
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// kbd/secret/shortcut/timer：参数透传。
+    #[tokio::test]
+    async fn kbd_secret_shortcut_timer_forward_arguments() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        for args in [
+            vec!["kbd", "layout", "list"],
+            vec!["kbd", "layout", "set", "us"],
+            vec!["secret", "set", "token", "s3cr3t"],
+            vec!["secret", "get", "token"],
+            vec!["shortcut", "bind", "ctrl+k", "launch"],
+            vec!["shortcut", "trigger", "ctrl+k"],
+            vec!["timer", "list"],
+            vec!["timer", "next", "daily"],
+        ] {
+            assert_eq!(
+                run_with_daemon(&daemon, &args).await.unwrap(),
+                0,
+                "{args:?}"
+            );
+        }
+
+        assert_eq!(
+            request_for(&daemon, method::KBD_LAYOUT_SET)["params"]["layout"],
+            "us"
+        );
+        let secret = request_for(&daemon, method::SECRET_SET);
+        assert_eq!(secret["params"]["key"], "token");
+        assert_eq!(secret["params"]["value"], "s3cr3t");
+        assert_eq!(
+            request_for(&daemon, method::SHORTCUT_BIND)["params"]["combo"],
+            "ctrl+k"
+        );
+        assert_eq!(
+            request_for(&daemon, method::TIMER_NEXT)["params"]["name"],
+            "daily"
+        );
+    }
+
+    /// 扩展 readiness：status/enable 未就绪 → 2；install 成功即 0。
+    #[tokio::test]
+    async fn extension_readiness_controls_exit_code() {
+        let ready = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        for args in [
+            vec!["extension", "status"],
+            vec!["extension", "install"],
+            vec!["extension", "enable"],
+            vec!["extension", "uninstall"],
+        ] {
+            assert_eq!(run_with_daemon(&ready, &args).await.unwrap(), 0, "{args:?}");
+        }
+
+        let not_ready = FakeDaemon::start(|method_name, _request| match method_name {
+            method::EXTENSION_STATUS | method::EXTENSION_ENABLE => Reply::result(json!({
+                "id": "agent-shell-bridge@tsic.top",
+                "installed": true,
+                "enabled": false,
+                "dir": "/home/u/.local/share/gnome-shell/extensions/agent-shell-bridge@tsic.top",
+                "note": "enable failed"
+            })),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&not_ready, &["extension", "status"])
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            run_with_daemon(&not_ready, &["extension", "enable"])
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    /// service：成功动作打印 accepted；rootd 链路错误按 exit 1/2 分派。
+    #[tokio::test]
+    async fn service_commands_and_rootd_error_mapping() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        for args in [
+            vec!["service", "start", "sshd"],
+            vec!["service", "stop", "sshd"],
+            vec!["service", "restart", "sshd"],
+            vec!["service", "enable", "sshd"],
+            vec!["service", "disable", "sshd"],
+            vec!["service", "reload", "sshd"],
+            vec!["service", "daemon-reload"],
+        ] {
+            assert_eq!(
+                run_with_daemon(&daemon, &args).await.unwrap(),
+                0,
+                "{args:?}"
+            );
+        }
+        let start = request_for(&daemon, method::SERVICE_CONTROL);
+        assert_eq!(start["params"]["action"], "start");
+        assert_eq!(start["params"]["unit"], "sshd");
+
+        let failing = FakeDaemon::start(|method_name, _request| match method_name {
+            method::SERVICE_CONTROL => Reply::error(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.Failed: Unit sshd.service not found",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&failing, &["service", "enable", "sshd"])
+                .await
+                .unwrap(),
+            1
+        );
+
+        let denied = FakeDaemon::start(|method_name, _request| match method_name {
+            method::SERVICE_CONTROL => Reply::error(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.AuthFailed: \
+                 polkit denied action: com.agentshell.service.control",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&denied, &["service", "enable", "sshd"])
+                .await
+                .unwrap(),
+            2
+        );
+
+        let reload_failing = FakeDaemon::start(|method_name, _request| match method_name {
+            method::DAEMON_RELOAD => Reply::error(
+                RpcErrorCode::BackendUnavailable as i32,
+                "rootd not installed — privileged operation unavailable",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&reload_failing, &["service", "daemon-reload"])
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    /// kill：接受回执与 rootd 错误映射。
+    #[tokio::test]
+    async fn kill_reports_acceptance_and_maps_errors() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["kill", "123", "--signal", "9"])
+                .await
+                .unwrap(),
+            0
+        );
+        let request = request_for(&daemon, method::PROCESS_KILL);
+        assert_eq!(request["params"]["pid"], 123);
+        assert_eq!(request["params"]["signal"], 9);
+
+        let failing = FakeDaemon::start(|method_name, _request| match method_name {
+            method::PROCESS_KILL => Reply::error(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.Failed: no such process",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&failing, &["kill", "999"]).await.unwrap(),
+            1
+        );
+    }
+
+    /// pkg：排队、等待成功、等待失败与缺 job_id 的畸形响应。
+    #[tokio::test]
+    async fn pkg_queue_wait_and_failure_paths() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["pkg", "install", "vim"])
+                .await
+                .unwrap(),
+            0
+        );
+        let install = request_for(&daemon, method::PACKAGE_INSTALL);
+        assert_eq!(install["params"]["packages"], json!(["vim"]));
+        assert_eq!(
+            run_with_daemon(&daemon, &["pkg", "refresh"]).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::PACKAGE_REFRESH)["params"],
+            json!({})
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["pkg", "install", "vim", "--wait"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::JOB_STATUS)["params"]["job_id"],
+            "job-1"
+        );
+
+        let failed = FakeDaemon::start(|method_name, _request| match method_name {
+            method::JOB_STATUS => Reply::result(json!({
+                "found": true,
+                "done": true,
+                "success": false,
+                "exit_code": 100,
+                "stderr": "boom"
+            })),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&failed, &["pkg", "install", "vim", "--wait"])
+                .await
+                .unwrap(),
+            1
+        );
+
+        let malformed = FakeDaemon::start(|method_name, _request| match method_name {
+            method::PACKAGE_INSTALL => Reply::result(json!({"pm": "apt"})),
+            other => default_reply(other),
+        });
+        let err = run_with_daemon(&malformed, &["pkg", "install", "vim"])
+            .await
+            .unwrap_err();
+        assert!(err.contains("missing job_id"), "{err}");
+    }
+
+    /// log：`--filter` 必须是 JSON 对象；合法对象原样嵌入 RPC 参数。
+    #[tokio::test]
+    async fn log_rejects_non_object_filter_and_forwards_object() {
+        let offline = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        let err = run_with_daemon(&offline, &["log", "--filter", "[1,2]"])
+            .await
+            .unwrap_err();
+        assert!(err.contains("--filter must be a JSON object"), "{err}");
+        assert!(offline.methods().is_empty());
+
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(&daemon, &["log", "--filter", "{\"unit\":\"sshd\"}"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::SYSTEM_LOG_VIEW)["params"]["filter"],
+            json!({"unit": "sshd"})
+        );
+    }
+
+    /// fs：挂载参数形状与 polkit 拒绝映射（exit 2）。
+    #[tokio::test]
+    async fn fs_mount_unmount_and_auth_mapping() {
+        let daemon = FakeDaemon::start(|method_name, _request| default_reply(method_name));
+        assert_eq!(
+            run_with_daemon(
+                &daemon,
+                &[
+                    "fs",
+                    "mount",
+                    "/dev/sda1",
+                    "/mnt",
+                    "--fstype",
+                    "ext4",
+                    "--options",
+                    "rw,noatime"
+                ]
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let mount = request_for(&daemon, method::MOUNT);
+        assert_eq!(mount["params"]["device"], "/dev/sda1");
+        assert_eq!(mount["params"]["target"], "/mnt");
+        assert_eq!(mount["params"]["fstype"], "ext4");
+        assert_eq!(mount["params"]["options"], json!(["rw", "noatime"]));
+
+        assert_eq!(
+            run_with_daemon(&daemon, &["fs", "unmount", "/mnt"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::UNMOUNT)["params"]["target"],
+            "/mnt"
+        );
+
+        let denied = FakeDaemon::start(|method_name, _request| match method_name {
+            method::MOUNT => Reply::error(
+                RpcErrorCode::BackendError as i32,
+                format!("polkit denied action: {}", MOUNT_POLKIT_ACTION),
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(
+                &denied,
+                &["fs", "mount", "/dev/sda1", "/mnt", "--fstype", "ext4"]
+            )
+            .await
+            .unwrap(),
+            2
+        );
+    }
+
+    /// hostname/sysctl/job：rootd 错误映射与成功路径。
+    #[tokio::test]
+    async fn hostname_sysctl_and_job_paths() {
+        let daemon = FakeDaemon::start(|method_name, _request| match method_name {
+            method::SYSCTL_GET => Reply::result(json!("myhost")),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&daemon, &["hostname", "set", "myhost"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::HOSTNAME_SET)["params"]["hostname"],
+            "myhost"
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["sysctl", "get", "kernel.hostname"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["sysctl", "set", "kernel.hostname", "box"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::SYSCTL_SET)["params"]["value"],
+            "box"
+        );
+        assert_eq!(
+            run_with_daemon(&daemon, &["job", "status", "job-1"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            request_for(&daemon, method::JOB_STATUS)["params"]["job_id"],
+            "job-1"
+        );
+
+        let auth_required = FakeDaemon::start(|method_name, _request| match method_name {
+            method::SYSCTL_SET => Reply::error(
+                RpcErrorCode::AuthenticationRequired as i32,
+                "polkit denied action: com.agentshell.sysctl.set",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&auth_required, &["sysctl", "set", "a.b", "1"])
+                .await
+                .unwrap(),
+            2
+        );
+
+        let rootd_failure = FakeDaemon::start(|method_name, _request| match method_name {
+            method::HOSTNAME_SET => Reply::error(
+                RpcErrorCode::BackendError as i32,
+                "rootd: org.freedesktop.DBus.Error.Failed: hostnamectl failed: invalid name",
+            ),
+            other => default_reply(other),
+        });
+        assert_eq!(
+            run_with_daemon(&rootd_failure, &["hostname", "set", "bad name"])
+                .await
+                .unwrap(),
+            1
+        );
+    }
 
     /// 空白 `--socket`/`AGENT_SHELL_SOCKET` 视为未设置（与 `AGENT_SHELL_LOCK` 同一
     /// `trim()` 判据）；真实路径原样保留（含两侧空格的路径不 trim）。

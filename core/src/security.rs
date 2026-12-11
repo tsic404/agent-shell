@@ -751,4 +751,186 @@ mod tests {
 
         restore_config_writes(old, &blocker);
     }
+
+    #[test]
+    fn permission_level_below_chain_and_display() {
+        assert_eq!(PermissionLevel::L1.below(), Some(PermissionLevel::L0));
+        assert_eq!(PermissionLevel::L2.below(), Some(PermissionLevel::L1));
+        assert_eq!(PermissionLevel::L3.below(), Some(PermissionLevel::L2));
+        assert_eq!(PermissionLevel::L4.below(), Some(PermissionLevel::L3));
+        assert_eq!(PermissionLevel::L0.below(), None);
+
+        // from_u8(4) 仅在 L4.up_to() 时可达。
+        let all = PermissionLevel::L4.up_to();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[4], PermissionLevel::L4);
+
+        assert_eq!(PermissionLevel::L0.to_string(), "L0");
+        assert_eq!(PermissionLevel::L4.to_string(), "L4");
+        assert_eq!(" l2 ".parse::<PermissionLevel>(), Ok(PermissionLevel::L2));
+        let err = "L9".parse::<PermissionLevel>().unwrap_err();
+        assert!(err.contains("unknown permission level"), "{err}");
+    }
+
+    #[test]
+    fn confirm_mode_parses_timeout_and_rejects_malformed() {
+        assert_eq!(
+            "timeout:30s".parse::<ConfirmMode>().unwrap(),
+            ConfirmMode::Timeout(Duration::from_secs(30))
+        );
+        assert_eq!("ONCE".parse::<ConfirmMode>().unwrap(), ConfirmMode::Once);
+        let unknown = "sometimes".parse::<ConfirmMode>().unwrap_err();
+        assert!(unknown.contains("unknown confirm mode"), "{unknown}");
+        let bad = "timeout:not-a-number".parse::<ConfirmMode>().unwrap_err();
+        assert!(bad.contains("bad timeout"), "{bad}");
+        assert_eq!(
+            ConfirmMode::Timeout(Duration::from_secs(5)).to_string(),
+            "timeout:5"
+        );
+    }
+
+    /// XDG_CONFIG_HOME 指向一次性目录；返回旧值供恢复。
+    fn point_config_home_at(dir: &std::path::Path) -> Option<String> {
+        let old = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("XDG_CONFIG_HOME", dir);
+        old
+    }
+
+    fn restore_config_home(old: Option<String>) {
+        match old {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+
+    #[test]
+    fn config_load_missing_file_returns_default() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = point_config_home_at(dir.path());
+        assert_eq!(
+            AgentShellConfig::load().unwrap(),
+            AgentShellConfig::default()
+        );
+        restore_config_home(old);
+    }
+
+    #[test]
+    fn config_save_then_load_round_trips_and_read_error_is_reported() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = point_config_home_at(dir.path());
+        let cfg = AgentShellConfig {
+            security: SecuritySection {
+                default_confirm_level: PermissionLevel::L2,
+                audit_log: true,
+                audit_log_path: Some("/tmp/audit.jsonl".into()),
+            },
+            permissions: PermissionsSection {
+                allow: BTreeMap::from([("agent".into(), vec![PermissionLevel::L0])]),
+                deny: BTreeMap::from([("input.*".into(), true)]),
+            },
+            operations: OperationsSection {
+                confirm: BTreeMap::from([("poweroff".into(), ConfirmMode::Once)]),
+            },
+        };
+        cfg.save().expect("save");
+        assert_eq!(AgentShellConfig::load().unwrap(), cfg);
+
+        // 把配置文件替换成目录，read_to_string 失败必须上抛而非静默默认。
+        let path = config_dir().join("config.toml");
+        std::fs::remove_file(&path).expect("remove config");
+        std::fs::create_dir(&path).expect("replace with dir");
+        let err = AgentShellConfig::load().unwrap_err();
+        assert!(err.contains("read"), "{err}");
+        restore_config_home(old);
+    }
+
+    #[test]
+    fn expand_home_covers_tilde_forms() {
+        let cfg = |path: &str| AgentShellConfig {
+            security: SecuritySection {
+                audit_log_path: Some(path.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(
+                SecurityManager::with_config(cfg("~/logs/audit.jsonl"))
+                    .audit
+                    .path(),
+                home.join("logs/audit.jsonl")
+            );
+            assert_eq!(SecurityManager::with_config(cfg("~")).audit.path(), home);
+        }
+        assert_eq!(
+            SecurityManager::with_config(cfg("relative/audit.jsonl"))
+                .audit
+                .path(),
+            std::path::Path::new("relative/audit.jsonl")
+        );
+    }
+
+    #[test]
+    fn audit_disabled_skips_gate_and_execution_records() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = point_config_home_at(dir.path());
+        let cfg = AgentShellConfig {
+            security: SecuritySection {
+                audit_log: false,
+                audit_log_path: Some(dir.path().join("audit.jsonl").display().to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let m = SecurityManager::with_config(cfg);
+        let op = op("windows.list", PermissionLevel::L0);
+        assert_eq!(m.check_permission("any", &op), PermissionDecision::Allow);
+        m.record_execution("any", &op, true);
+        assert!(m.audit.read_all().is_empty());
+        restore_config_home(old);
+    }
+
+    #[test]
+    fn grant_and_revoke_persist_and_update_in_memory_policy() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = point_config_home_at(dir.path());
+        let m = default_manager();
+
+        m.grant("agent-z", PermissionLevel::L2).expect("grant");
+        assert_eq!(
+            m.write_config().permissions.allow.get("agent-z"),
+            Some(&vec![
+                PermissionLevel::L0,
+                PermissionLevel::L1,
+                PermissionLevel::L2
+            ])
+        );
+        assert_eq!(m.agent_level("agent-z"), PermissionLevel::L2);
+        // 持久化后重新加载同样携带授权。
+        assert_eq!(
+            AgentShellConfig::load()
+                .unwrap()
+                .permissions
+                .allow
+                .get("agent-z"),
+            Some(&vec![
+                PermissionLevel::L0,
+                PermissionLevel::L1,
+                PermissionLevel::L2
+            ])
+        );
+
+        m.revoke("agent-z").expect("revoke");
+        assert!(!m.write_config().permissions.allow.contains_key("agent-z"));
+        assert!(!AgentShellConfig::load()
+            .unwrap()
+            .permissions
+            .allow
+            .contains_key("agent-z"));
+        restore_config_home(old);
+    }
 }

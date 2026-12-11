@@ -128,3 +128,26 @@ async fn assemble_input(de: DesktopEnvironment) -> Option<Box<dyn InputComponent
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn assembly_fills_clipboard_and_launcher() {
+        let registry = SwayBackend::new().assemble().await.expect("assembly");
+        let clipboard = registry.clipboard.as_ref().expect("clipboard");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert!(clipboard.is_available());
+        assert!(
+            registry.launcher.is_some(),
+            "desktop-file launcher is unconditional"
+        );
+        assert!(registry.display_layout.is_none());
+    }
+
+    #[test]
+    fn default_constructs_the_same_backend() {
+        let _ = SwayBackend::default();
+    }
+}

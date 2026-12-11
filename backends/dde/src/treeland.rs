@@ -372,3 +372,31 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_state_converts_to_protocol_values() {
+        assert_eq!(u32::from(DesktopState::Normal), 0);
+        assert_eq!(u32::from(DesktopState::Show), 1);
+        assert_eq!(u32::from(DesktopState::PreviewShow), 2);
+    }
+
+    #[test]
+    fn toplevel_lookup_is_explicitly_not_implemented() {
+        let err = ToplevelRegistry::default()
+            .lookup(7)
+            .expect_err("event aggregation lands with T3b");
+        assert!(matches!(err, AgentShellError::NotImplemented(_)), "{err:?}");
+        assert!(err.to_string().contains("T3b"), "{err}");
+    }
+
+    #[test]
+    fn empty_bindings_report_zero_bound_and_no_failures() {
+        let bindings = TreelandBindings::for_doctor_test(vec![]);
+        assert_eq!(bindings.bound_count(), 0);
+        assert!(bindings.bind_failures().is_empty());
+    }
+}

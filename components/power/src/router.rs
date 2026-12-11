@@ -40,3 +40,112 @@ pub async fn probe_first_existing(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("bus");
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address=unix:path={}", socket.display()))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for router tests");
+            let mut stdout = child.stdout.take().expect("piped stdout");
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 1];
+            while let Ok(1) = stdout.read(&mut buf) {
+                if buf[0] == b'\n' {
+                    break;
+                }
+                bytes.push(buf[0]);
+            }
+            let addr = String::from_utf8(bytes).expect("UTF-8 address");
+            assert!(addr.starts_with("unix:"), "{addr:?}");
+            Self {
+                addr,
+                child,
+                _dir: dir,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    async fn claim(conn: &zbus::Connection, name: &str) {
+        conn.request_name(zbus::names::WellKnownName::try_from(name).unwrap())
+            .await
+            .expect("claim bus name");
+    }
+
+    #[test]
+    fn dde_power_candidates_list_new_name_first() {
+        assert_eq!(
+            DDE_POWER_NAMES,
+            ["org.deepin.dde.Power1", "com.deepin.daemon.Power"]
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_prefers_first_registered_candidate() {
+        let bus = TestBus::start();
+        let conn = bus.connect().await;
+        assert_eq!(
+            service_exists(&conn, DDE_POWER_NAMES[0]).await.unwrap(),
+            false
+        );
+        assert_eq!(
+            probe_first_existing(&conn, &DDE_POWER_NAMES).await.unwrap(),
+            None
+        );
+
+        claim(&conn, DDE_POWER_NAMES[1]).await;
+        assert_eq!(
+            probe_first_existing(&conn, &DDE_POWER_NAMES).await.unwrap(),
+            Some(DDE_POWER_NAMES[1].to_string()),
+            "legacy name alone must still be found"
+        );
+
+        claim(&conn, DDE_POWER_NAMES[0]).await;
+        assert_eq!(
+            probe_first_existing(&conn, &DDE_POWER_NAMES).await.unwrap(),
+            Some(DDE_POWER_NAMES[0].to_string()),
+            "new name wins when both exist"
+        );
+        assert!(service_exists(&conn, DDE_POWER_NAMES[0]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn invalid_bus_name_is_reported_as_dbus_error() {
+        let bus = TestBus::start();
+        let conn = bus.connect().await;
+        let err = service_exists(&conn, "not a bus name").await.unwrap_err();
+        assert!(matches!(err, AgentShellError::DBus(_)), "{err:?}");
+        assert!(err.to_string().contains("bad bus name"), "{err}");
+    }
+}

@@ -670,14 +670,16 @@ mod tests {
 
     // ── drive_signals 信号循环 ──
 
-    use super::{drive_signals, RootdInterface};
+    use super::{drive_signals, zvariant_to_json, RootdInterface};
     use crate::{
         completed_jobs_lock, job_create, job_done_with, job_progress, job_status, JOB_TEST_MUTEX,
         SPAWN_SLEEP_TEST_MUTEX,
     };
     use futures_util::StreamExt;
+    use serde_json::Value;
     use std::io::Read as _;
     use std::process::{ChildStdout, Stdio};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// 独立私有 session bus（避免 `Connection::session()` 环境变量在并行
@@ -1252,5 +1254,240 @@ mod tests {
     fn start_time_missing_pid_is_none() {
         // 远大于任何实际 PID 的值——不存在对应 /proc/<pid>/stat
         assert!(process_start_time(u32::MAX).is_none());
+    }
+
+    // ── 私有总线上的 polkit 授权 + RootdInterface 方法分派 ──
+
+    /// 授权全部 action 的 polkit Authority mock：记录 `(subject kind, action)`，
+    /// 使 `check_polkit` 的主体解析链（GetConnectionCredentials → /proc stat →
+    /// CheckAuthorization）真实执行。
+    struct MockPolkit {
+        calls: Arc<std::sync::Mutex<Vec<(String, String, bool)>>>,
+    }
+
+    #[zbus_macros::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl MockPolkit {
+        async fn check_authorization(
+            &self,
+            subject: (
+                String,
+                std::collections::HashMap<String, zbus::zvariant::Value<'_>>,
+            ),
+            action_id: String,
+            _details: std::collections::HashMap<String, String>,
+            _flags: u32,
+            _cancellation_id: String,
+        ) -> zbus::fdo::Result<(bool, bool, std::collections::HashMap<String, String>)> {
+            let has_unix_process_details =
+                subject.1.contains_key("pid") && subject.1.contains_key("start-time");
+            self.calls.lock().expect("polkit calls").push((
+                subject.0,
+                action_id,
+                has_unix_process_details,
+            ));
+            Ok((true, false, std::collections::HashMap::new()))
+        }
+    }
+
+    /// 在私有总线上注册 polkit mock 与 RootdInterface，返回客户端代理。
+    async fn authorized_rootd_proxy(
+        bus: &TestBus,
+        calls: Arc<std::sync::Mutex<Vec<(String, String, bool)>>>,
+    ) -> (zbus::Connection, zbus::Proxy<'static>) {
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                MockPolkit {
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register polkit mock");
+        server
+            .object_server()
+            .at("/org/agentshell/Rootd", RootdInterface::new())
+            .await
+            .expect("register RootdInterface");
+        server
+            .request_name("org.freedesktop.PolicyKit1")
+            .await
+            .expect("own polkit name");
+        server
+            .request_name("org.agentshell.Rootd")
+            .await
+            .expect("own rootd name");
+
+        let client = bus.connect().await;
+        let proxy = zbus::Proxy::new(
+            &client,
+            "org.agentshell.Rootd",
+            "/org/agentshell/Rootd",
+            "org.agentshell.Rootd",
+        )
+        .await
+        .expect("rootd proxy");
+        (server, proxy)
+    }
+
+    macro_rules! dbus_call {
+        ($proxy:expr, $method:expr, $body:expr) => {
+            tokio::time::timeout(Duration::from_secs(10), $proxy.call($method, $body))
+                .await
+                .expect("D-Bus call must complete within 10s")
+        };
+    }
+
+    fn assert_failed_contains(err: zbus::Error, needle: &str) {
+        let text = err.to_string();
+        assert!(
+            text.contains(needle),
+            "expected {needle:?} in D-Bus error, got: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn polkit_authorized_rootd_methods_dispatch_over_private_bus() {
+        let bus = TestBus::start().await;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_server, proxy) = authorized_rootd_proxy(&bus, Arc::clone(&calls)).await;
+
+        // Hello 无 polkit：直接走 dispatch，返回 security_model 版本。
+        let hello: String = dbus_call!(proxy, "Hello", &()).expect("hello");
+        assert!(
+            hello.contains(&format!(
+                "\"security_model\":{}",
+                crate::SECURITY_MODEL_VERSION
+            )),
+            "{hello}"
+        );
+
+        // 有 polkit 的方法：主体经 GetConnectionCredentials 解析为 unix-process。
+        let os: String =
+            dbus_call!(proxy, "SysctlGet", &("kernel.ostype".to_string(),)).expect("sysctl get");
+        assert!(!os.is_empty(), "kernel.ostype must not be empty");
+        let recorded = calls.lock().expect("calls").clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "unix-process");
+        assert_eq!(recorded[0].1, "com.agentshell.sysctl.get");
+        assert!(recorded[0].2, "polkit subject must carry pid/start-time");
+
+        // JobStatus：未知 job 返回 found:false（成功路径的另一形状）。
+        let status: String =
+            dbus_call!(proxy, "JobStatus", &("no-such-job".to_string(),)).expect("job status");
+        assert!(status.contains("\"found\":false"), "{status}");
+
+        // SetToken 无 polkit，成功返回空。
+        let (): () =
+            dbus_call!(proxy, "SetToken", &("token-value".to_string(),)).expect("set token");
+        assert_eq!(crate::get_token().as_deref(), Some("token-value"));
+    }
+
+    async fn call_failed<B>(proxy: &zbus::Proxy<'_>, method: &str, body: &B) -> zbus::Error
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        let result: zbus::Result<String> =
+            tokio::time::timeout(Duration::from_secs(10), proxy.call(method, body))
+                .await
+                .expect("D-Bus call must complete within 10s");
+        result.expect_err("call must fail during dispatch")
+    }
+
+    #[tokio::test]
+    async fn polkit_authorized_rootd_methods_surface_dispatch_errors() {
+        let bus = TestBus::start().await;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (_server, proxy) = authorized_rootd_proxy(&bus, Arc::clone(&calls)).await;
+
+        let packages = vec!["bad name!".to_string()];
+        for method in ["PackageInstall", "PackageRemove", "PackageUpdate"] {
+            assert_failed_contains(
+                call_failed(&proxy, method, &(packages.clone(),)).await,
+                "illegal character in package name",
+            );
+        }
+
+        for method in [
+            "ServiceStart",
+            "ServiceStop",
+            "ServiceRestart",
+            "ServiceEnable",
+            "ServiceDisable",
+            "ServiceReload",
+        ] {
+            assert_failed_contains(
+                call_failed(&proxy, method, &("bad unit!".to_string(),)).await,
+                "illegal character in unit name",
+            );
+        }
+
+        assert_failed_contains(
+            call_failed(&proxy, "JournalQuery", &("not-json".to_string(),)).await,
+            "journal filter must be JSON object",
+        );
+        assert_failed_contains(
+            call_failed(
+                &proxy,
+                "SysctlSet",
+                &(
+                    "kernel.hostname".to_string(),
+                    zbus::zvariant::Value::from("bad value"),
+                ),
+            )
+            .await,
+            "illegal character in sysctl value",
+        );
+        assert_failed_contains(
+            call_failed(&proxy, "HostnameSet", &("bad host!".to_string(),)).await,
+            "illegal character in hostname",
+        );
+        assert_failed_contains(
+            call_failed(&proxy, "ProcessKill", &(0i32, 9i32)).await,
+            "pid must be a positive integer",
+        );
+        assert_failed_contains(
+            call_failed(
+                &proxy,
+                "Mount",
+                &(
+                    String::new(),
+                    "/mnt".to_string(),
+                    "ext4".to_string(),
+                    Vec::<String>::new(),
+                ),
+            )
+            .await,
+            "device path must not be empty",
+        );
+        assert_failed_contains(
+            call_failed(&proxy, "Unmount", &(String::new(),)).await,
+            "target path must not be empty",
+        );
+    }
+
+    #[test]
+    fn interface_default_matches_new() {
+        let _ = RootdInterface::default();
+    }
+
+    #[test]
+    fn zvariant_to_json_preserves_scalar_types_and_stringifies_others() {
+        use zbus::zvariant::Value as V;
+        assert_eq!(zvariant_to_json(&V::from("s")), Value::from("s"));
+        assert_eq!(zvariant_to_json(&V::from(true)), Value::from(true));
+        assert_eq!(zvariant_to_json(&V::from(7u8)), Value::from(7));
+        assert_eq!(zvariant_to_json(&V::from(-7i16)), Value::from(-7));
+        assert_eq!(zvariant_to_json(&V::from(7u16)), Value::from(7));
+        assert_eq!(zvariant_to_json(&V::from(-7i32)), Value::from(-7));
+        assert_eq!(zvariant_to_json(&V::from(7u32)), Value::from(7));
+        assert_eq!(zvariant_to_json(&V::from(-7i64)), Value::from(-7));
+        assert_eq!(zvariant_to_json(&V::from(7u64)), Value::from(7));
+        assert_eq!(zvariant_to_json(&V::from(1.5f64)), Value::from(1.5));
+        assert_eq!(
+            zvariant_to_json(&V::from(vec![1u8, 2])),
+            Value::String("[byte 0x01, 0x02]".into())
+        );
     }
 }

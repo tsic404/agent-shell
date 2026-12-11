@@ -505,4 +505,74 @@ mod tests {
         let cfg: Option<MonitorConfig> = None;
         assert!(cfg.is_none());
     }
+
+    #[tokio::test]
+    async fn fake_compositor_exercises_all_contract_methods() {
+        let c = FakeCompositor;
+        let d: &dyn DesktopComponent = &c;
+        assert!(d.is_available());
+
+        let comp: Box<dyn CompositorComponent> = Box::new(FakeCompositor);
+        assert!(comp.lazy_capabilities().is_empty());
+        assert!(comp.get_active_window().await.expect("active").is_none());
+
+        let window = WindowId {
+            native_id: "w1".into(),
+            de_type: crate::types::DesktopEnvironment::KDE,
+        };
+        assert!(matches!(
+            comp.focus_window(&window).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.move_window(&window, 1, 2).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.resize_window(&window, 3, 4).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.minimize_window(&window).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.unminimize_window(&window).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.maximize_window(&window).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.close_window(&window).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.set_window_geometry(&window, Rect::default()).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.get_window_info(&window).await,
+            Err(AgentShellError::WindowNotFound(_))
+        ));
+        assert!(comp.list_workspaces().await.expect("workspaces").is_empty());
+        let workspace = WorkspaceId {
+            native_id: "1".into(),
+            de_type: crate::types::DesktopEnvironment::KDE,
+        };
+        assert!(matches!(
+            comp.activate_workspace(&workspace).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.move_window_to_workspace(&window, &workspace).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(comp.list_monitors().await.expect("monitors").is_empty());
+        assert!(matches!(
+            comp.subscribe().await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+    }
 }

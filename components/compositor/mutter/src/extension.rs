@@ -386,6 +386,7 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     /// 挂死的对端不得让调用无限等待：预算耗尽即返回可读的超时错误。
     #[tokio::test]
@@ -707,12 +708,14 @@ echo "gjs: unrecognized option '--check-syntax'" >&2
 exit 1
 "#;
 
-    /// 写入可执行的替身程序。
+    /// 写入可执行的替身程序（先写临时文件再 rename，避免并行 fork 导致 ETXTBSY）。
     fn write_executable(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, body).expect("write stub program");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        let tmp = path.with_extension("tmp-stub");
+        std::fs::write(&tmp, body).expect("write stub program");
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
             .expect("chmod stub program");
+        std::fs::rename(&tmp, path).expect("install stub program");
     }
 
     /// 两路校验都必须真的解析脚本：注入 `function {` 的夹具裁决为 Rejected，
@@ -934,5 +937,418 @@ exit 1
             iface.as_ref().expect("static interface").as_str(),
             AGENTSHELL_IFACE
         );
+    }
+
+    /// 独立私有 session bus（并行测试互不争用 `DBUS_SESSION_BUS_ADDRESS`）。
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for extension tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(addr.starts_with("unix:"), "unexpected address: {addr:?}");
+            Self { addr, child }
+        }
+
+        async fn connect(&self) -> Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: 存活子进程 PID；SIGTERM 让 dbus-daemon 自行清理 socket。
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let _ = self.child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => bytes.push(buf[0]),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("address UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// mock `org.gnome.Shell.AgentShell`：记录方法调用参数，回放固定载荷。
+    struct FakeAgentShell {
+        windows: String,
+        workspaces: String,
+        active: String,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.gnome.Shell.AgentShell")]
+    impl FakeAgentShell {
+        fn list_windows(&self) -> String {
+            self.windows.clone()
+        }
+        fn list_workspaces(&self) -> String {
+            self.workspaces.clone()
+        }
+        fn get_active_window(&self) -> String {
+            self.active.clone()
+        }
+        fn focus_window(&self, window_id: u32) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("focus:{window_id}"));
+        }
+        fn move_window(&self, window_id: u32, x: i32, y: i32) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("move:{window_id}:{x}:{y}"));
+        }
+        fn close_window(&self, window_id: u32) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("close:{window_id}"));
+        }
+        fn minimize_window(&self, window_id: u32, minimize: bool) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("minimize:{window_id}:{minimize}"));
+        }
+        fn maximize_window(&self, window_id: u32, maximize: bool) {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("maximize:{window_id}:{maximize}"));
+        }
+    }
+
+    async fn spawn_agent_shell(
+        bus: &TestBus,
+        windows: &str,
+        workspaces: &str,
+        active: &str,
+    ) -> (Connection, Arc<std::sync::Mutex<Vec<String>>>) {
+        let conn = bus.connect().await;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        conn.object_server()
+            .at(
+                AGENTSHELL_PATH,
+                FakeAgentShell {
+                    windows: windows.to_string(),
+                    workspaces: workspaces.to_string(),
+                    active: active.to_string(),
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register AgentShell object");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.gnome.Shell.AgentShell".to_string()).expect("bus name");
+        conn.request_name(name).await.expect("claim service name");
+        (conn, calls)
+    }
+
+    /// 仅注册一个不同接口的对象——introspect 存在但未声明 AgentShell 接口。
+    struct FakeOtherObject;
+    #[zbus::interface(name = "org.example.Unrelated")]
+    impl FakeOtherObject {
+        fn noop(&self) {}
+    }
+
+    #[tokio::test]
+    async fn probe_succeeds_when_object_advertises_agentshell() {
+        let bus = TestBus::start().await;
+        let (service, _calls) = spawn_agent_shell(&bus, "[]", "[]", "").await;
+        let client = bus.connect().await;
+        ExtensionRunner::new(client)
+            .probe()
+            .await
+            .expect("introspect advertises the interface");
+        std::mem::forget(service);
+    }
+
+    #[tokio::test]
+    async fn probe_fails_when_object_absent_or_interface_not_advertised() {
+        let bus = TestBus::start().await;
+        let client = bus.connect().await;
+        let err = ExtensionRunner::new(client)
+            .probe()
+            .await
+            .expect_err("missing object path");
+        let text = err.to_string();
+        assert!(text.contains(AGENTSHELL_IFACE), "{text}");
+        assert!(text.contains("not registered"), "{text}");
+
+        let bus2 = TestBus::start().await;
+        let service = bus2.connect().await;
+        service
+            .object_server()
+            .at(AGENTSHELL_PATH, FakeOtherObject)
+            .await
+            .expect("register unrelated object");
+        use zbus::names::WellKnownName;
+        let name =
+            WellKnownName::try_from("org.gnome.Shell.AgentShell".to_string()).expect("bus name");
+        service.request_name(name).await.expect("claim name");
+        let client2 = bus2.connect().await;
+        let err = ExtensionRunner::new(client2)
+            .probe()
+            .await
+            .expect_err("interface not advertised");
+        assert!(
+            matches!(&err, MutterError::Extension(m) if m.contains("not advertised")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_windows_and_workspaces_parse_and_reject_invalid_json() {
+        let bus = TestBus::start().await;
+        let (service, _calls) = spawn_agent_shell(
+            &bus,
+            r#"[{"id":1,"title":"a"},{"title":"no id"}]"#,
+            r#"[{"id":0,"name":"W1","number":1,"isActive":true}]"#,
+            "",
+        )
+        .await;
+        let client = bus.connect().await;
+        let runner = ExtensionRunner::new(client);
+        let windows = runner.list_windows().await.expect("windows");
+        assert_eq!(windows.len(), 1, "incomplete entries are skipped");
+        let workspaces = runner.list_workspaces().await.expect("workspaces");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].number, 1);
+        std::mem::forget(service);
+
+        let bus2 = TestBus::start().await;
+        let (bad_windows, _calls) = spawn_agent_shell(&bus2, "not-json", "[]", "").await;
+        let client2 = bus2.connect().await;
+        let err = ExtensionRunner::new(client2)
+            .list_windows()
+            .await
+            .expect_err("invalid JSON");
+        assert!(
+            matches!(&err, MutterError::Extension(m) if m.contains("ListWindows returned invalid JSON")),
+            "{err:?}"
+        );
+        std::mem::forget(bad_windows);
+
+        let bus3 = TestBus::start().await;
+        let (bad_workspaces, _calls) = spawn_agent_shell(&bus3, "[]", "not-json", "").await;
+        let client3 = bus3.connect().await;
+        let err = ExtensionRunner::new(client3)
+            .list_workspaces()
+            .await
+            .expect_err("invalid workspaces JSON");
+        assert!(
+            matches!(&err, MutterError::Extension(m) if m.contains("ListWorkspaces invalid JSON")),
+            "{err:?}"
+        );
+        std::mem::forget(bad_workspaces);
+    }
+
+    #[tokio::test]
+    async fn get_active_window_handles_empty_payload_and_missing_id() {
+        let bus = TestBus::start().await;
+        let (service, _calls) =
+            spawn_agent_shell(&bus, "[]", "[]", r#"{"id":5,"title":"fg"}"#).await;
+        let client = bus.connect().await;
+        let runner = ExtensionRunner::new(client);
+        let active = runner
+            .get_active_window()
+            .await
+            .expect("active")
+            .expect("window");
+        assert_eq!(active.id.native_id, "5");
+        std::mem::forget(service);
+
+        let bus2 = TestBus::start().await;
+        let (service2, _calls) = spawn_agent_shell(&bus2, "[]", "[]", "").await;
+        let client2 = bus2.connect().await;
+        let runner2 = ExtensionRunner::new(client2);
+        assert!(runner2.get_active_window().await.expect("empty").is_none());
+
+        let bus3 = TestBus::start().await;
+        let (service3, _calls) = spawn_agent_shell(&bus3, "[]", "[]", r#"{"title":"no id"}"#).await;
+        let client3 = bus3.connect().await;
+        let err = ExtensionRunner::new(client3)
+            .get_active_window()
+            .await
+            .expect_err("missing id");
+        assert!(
+            matches!(&err, MutterError::Extension(m) if m.contains("missing window id")),
+            "{err:?}"
+        );
+        std::mem::forget(service2);
+        std::mem::forget(service3);
+    }
+
+    #[tokio::test]
+    async fn window_methods_validate_ids_and_forward_calls() {
+        let bus = TestBus::start().await;
+        let (service, calls) = spawn_agent_shell(&bus, "[]", "[]", "").await;
+        let client = bus.connect().await;
+        let runner = ExtensionRunner::new(client);
+
+        runner.focus_window("7").await.expect("focus");
+        runner.move_window("7", 1, 2).await.expect("move");
+        runner.close_window("7").await.expect("close");
+        runner.minimize_window("7", true).await.expect("minimize");
+        runner
+            .minimize_window("7", false)
+            .await
+            .expect("unminimize");
+        runner.maximize_window("7", true).await.expect("maximize");
+
+        assert_eq!(
+            calls.lock().unwrap().clone(),
+            vec![
+                "focus:7",
+                "move:7:1:2",
+                "close:7",
+                "minimize:7:true",
+                "minimize:7:false",
+                "maximize:7:true"
+            ]
+        );
+        std::mem::forget(service);
+
+        // 非数字窗口 id 必须在进入 D-Bus 前被拒收。
+        let err = runner.focus_window("abc").await.expect_err("non-numeric");
+        assert!(
+            matches!(&err, MutterError::Extension(m) if m.contains("non-numeric window id")),
+            "{err:?}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            6,
+            "invalid id must not reach the service"
+        );
+    }
+
+    #[tokio::test]
+    async fn signal_stream_maps_signals_and_skips_noise() {
+        use agent_shell_core::EventStream as _;
+        let bus = TestBus::start().await;
+        let (service, _calls) = spawn_agent_shell(&bus, "[]", "[]", "").await;
+        let client = bus.connect().await;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface(AGENTSHELL_IFACE)
+            .expect("interface")
+            .path(AGENTSHELL_PATH)
+            .expect("path")
+            .build();
+        let inner = zbus::MessageStream::for_match_rule(rule, &client, None)
+            .await
+            .expect("match rule stream");
+        let stream = ExtensionEventStream {
+            inner: tokio::sync::Mutex::new(inner),
+        };
+
+        service
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "WindowOpened",
+                &r#"{"id":1,"title":"a"}"#.to_string(),
+            )
+            .await
+            .expect("emit opened");
+        let opened = tokio::time::timeout(Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("event in time")
+            .expect("opened event");
+        match opened {
+            agent_shell_core::event::DesktopEvent::WindowOpened { info, .. } => {
+                assert_eq!(info.id.native_id, "1");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        service
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "ActiveWindowChanged",
+                &String::new(),
+            )
+            .await
+            .expect("emit empty focus");
+        match tokio::time::timeout(Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("event in time")
+            .expect("focus event")
+        {
+            agent_shell_core::event::DesktopEvent::WindowFocused { info, .. } => {
+                assert_eq!(info.id.native_id, "");
+                assert_eq!(
+                    info.window_type,
+                    agent_shell_core::types::WindowType::Unknown
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 无效 JSON 载荷被跳过，不中断流。
+        service
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "WindowOpened",
+                &"not-json".to_string(),
+            )
+            .await
+            .expect("emit bad json");
+        service
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "WindowClosed",
+                &7u32,
+            )
+            .await
+            .expect("emit closed");
+        match tokio::time::timeout(Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("event in time")
+            .expect("closed event")
+        {
+            agent_shell_core::event::DesktopEvent::WindowClosed { id, .. } => {
+                assert_eq!(id.native_id, "7");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        std::mem::forget(service);
     }
 }

@@ -233,3 +233,32 @@ fn assemble_clipboard(session: SessionType) -> Option<Box<dyn ClipboardComponent
     };
     Some(Box::new(WlClipboard::with_session(kind)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_slot_follows_the_session_kind() {
+        for session in [SessionType::Wayland, SessionType::X11] {
+            let clipboard = assemble_clipboard(session).expect("clipboard is unconditional");
+            assert_eq!(clipboard.name(), "wl-x-clipboard");
+            assert!(clipboard.is_available());
+        }
+    }
+
+    #[tokio::test]
+    async fn assembly_keeps_deterministic_slots() {
+        let backend = DdeBackend::new(SessionType::X11);
+        let registry = backend.assemble().await.expect("assembly");
+        // 剪贴板与启动器由装配矩阵无条件填充；显示布局固定 None
+        // （DDE 无 display_layout 专有实现）。
+        assert!(registry.clipboard.is_some());
+        assert_eq!(
+            registry.clipboard.as_ref().expect("clipboard").name(),
+            "wl-x-clipboard"
+        );
+        assert!(registry.launcher.is_some());
+        assert!(registry.display_layout.is_none());
+    }
+}

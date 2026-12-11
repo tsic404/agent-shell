@@ -124,3 +124,23 @@ fn run_pkexec(args: &[String]) -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pkexec_without_command_rejects_with_usage_exit_code() {
+        assert_eq!(run_pkexec(&[]), ExitCode::from(2));
+    }
+
+    #[test]
+    fn pkexec_rejects_non_package_manager_binaries() {
+        for cmd in ["sh", "rm", "/usr/bin/pacman", "apt-get.exe"] {
+            assert_eq!(
+                run_pkexec(&[cmd.to_string()]),
+                ExitCode::from(126),
+                "{cmd} must be rejected"
+            );
+        }
+    }
+}

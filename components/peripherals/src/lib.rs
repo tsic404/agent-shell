@@ -454,4 +454,166 @@ mod tests {
         assert!(msg.contains("No such schema"), "got {msg}");
         assert!(msg.contains("x11-setxkbmap"), "got {msg}");
     }
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(String, Option<std::ffi::OsString>)> = vars
+            .iter()
+            .map(|(key, _)| ((*key).to_string(), std::env::var_os(key)))
+            .collect();
+        for (key, value) in vars {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let out = f();
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(&key, value),
+                None => std::env::remove_var(&key),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn session_detection_honors_xdg_session_type_first() {
+        with_env(
+            &[
+                ("XDG_SESSION_TYPE", Some("wayland")),
+                ("WAYLAND_DISPLAY", None),
+                ("DISPLAY", None),
+            ],
+            || assert_eq!(detect_session_kind(), SessionKind::Wayland),
+        );
+        with_env(
+            &[
+                ("XDG_SESSION_TYPE", Some("x11")),
+                ("WAYLAND_DISPLAY", Some("wayland-0")),
+            ],
+            || assert_eq!(detect_session_kind(), SessionKind::X11),
+        );
+        with_env(
+            &[
+                ("XDG_SESSION_TYPE", Some("tty")),
+                ("WAYLAND_DISPLAY", Some("wayland-1")),
+                ("DISPLAY", None),
+            ],
+            || assert_eq!(detect_session_kind(), SessionKind::Wayland),
+        );
+        with_env(
+            &[
+                ("XDG_SESSION_TYPE", None),
+                ("WAYLAND_DISPLAY", None),
+                ("DISPLAY", Some(":0")),
+            ],
+            || assert_eq!(detect_session_kind(), SessionKind::X11),
+        );
+        with_env(
+            &[
+                ("XDG_SESSION_TYPE", None),
+                ("WAYLAND_DISPLAY", None),
+                ("DISPLAY", None),
+            ],
+            || assert_eq!(detect_session_kind(), SessionKind::Unknown),
+        );
+    }
+
+    #[test]
+    fn config_home_prefers_xdg_then_home_then_empty() {
+        with_env(
+            &[
+                ("XDG_CONFIG_HOME", Some("/tmp/cfg")),
+                ("HOME", Some("/home/tester")),
+            ],
+            || assert_eq!(config_home_from_env(), PathBuf::from("/tmp/cfg")),
+        );
+        with_env(
+            &[("XDG_CONFIG_HOME", None), ("HOME", Some("/home/tester"))],
+            || {
+                assert_eq!(
+                    config_home_from_env(),
+                    PathBuf::from("/home/tester/.config")
+                )
+            },
+        );
+        with_env(&[("XDG_CONFIG_HOME", Some("")), ("HOME", None)], || {
+            assert_eq!(config_home_from_env(), PathBuf::new())
+        });
+    }
+
+    #[test]
+    fn touchpad_backend_order_follows_detected_de() {
+        let gnome = touchpad_backends(DesktopEnvironment::GNOME);
+        assert_eq!(gnome[0].name(), SOURCE_GNOME_GSETTINGS);
+        assert_eq!(gnome[1].name(), SOURCE_KDE_TOUCHPAD);
+
+        let kde = touchpad_backends(DesktopEnvironment::KDE);
+        assert_eq!(kde[0].name(), SOURCE_KDE_TOUCHPAD);
+        assert_eq!(kde[1].name(), SOURCE_GNOME_GSETTINGS);
+    }
+
+    #[tokio::test]
+    async fn run_command_classifies_exit_status_and_missing_binary() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let out = run_command(Path::new("sh"), &["-c", "printf hi"])
+            .await
+            .expect("success");
+        assert_eq!(out, "hi");
+
+        let err = run_command(Path::new("sh"), &["-c", "echo broken >&2; exit 3"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "{err:?}");
+        assert!(err.to_string().contains("broken"), "{err}");
+
+        let err = run_command(Path::new("/nonexistent/agent-shell-peripherals-tool"), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("not installed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn new_assembles_environment_driven_state() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "XDG_SESSION_TYPE",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_CONFIG_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("XDG_SESSION_TYPE", "x11");
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::set_var("DISPLAY", ":0");
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/peripherals-cfg");
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agent-shell-peripherals-test-bus",
+        );
+        let svc = DesktopPeripherals::new().await;
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert_eq!(svc.session, SessionKind::X11);
+        assert_eq!(svc.config_home, PathBuf::from("/tmp/peripherals-cfg"));
+        assert_eq!(svc.gsettings, PathBuf::from("gsettings"));
+        assert_eq!(svc.setxkbmap, PathBuf::from("setxkbmap"));
+        assert!(svc.conn.is_none(), "unreachable session bus must degrade");
+    }
 }

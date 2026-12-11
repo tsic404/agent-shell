@@ -1523,4 +1523,1137 @@ mod tests {
             "worker must close its EIS socket so the peer observes EOF"
         );
     }
+
+    // ─── portal / EIS mock harness ────────────────────────────────────────
+
+    use std::os::fd::OwnedFd as StdOwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    const MOCK_SESSION_PATH: &str = "/org/freedesktop/portal/desktop/session/1_0/mock_session";
+
+    /// 独立私有 session bus：避免并行测试间 `Connection::session()` 环境竞争。
+    struct TestBus {
+        addr: String,
+        _child: std::process::Child,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            use std::process::Stdio;
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for libei portal tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(
+                addr.starts_with("unix:"),
+                "unexpected bus address: {addr:?}"
+            );
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("bus address parses")
+                .build()
+                .await
+                .expect("connect to private session bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: `_child.id()` 是存活子进程的 PID；发 SIGTERM 无内存安全风险。
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            bytes.push(buf[0]);
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        String::from_utf8(bytes)
+            .expect("dbus-daemon address is UTF-8")
+            .trim_end_matches('\n')
+            .to_string()
+    }
+
+    struct PortalState {
+        create_calls: AtomicUsize,
+        select_calls: AtomicUsize,
+        start_calls: AtomicUsize,
+        connect_calls: AtomicUsize,
+        close_session_calls: AtomicUsize,
+        close_request_calls: AtomicUsize,
+        /// `Start` 尚未确认时保留的请求路径（供测试模拟用户确认）。
+        held_start: std::sync::Mutex<Option<String>>,
+        /// `ConnectToEIS` 返回的 EIS socket 客户端端。
+        eis_fd: std::sync::Mutex<Option<StdOwnedFd>>,
+        connect_fails: std::sync::atomic::AtomicBool,
+        refuse_start: std::sync::atomic::AtomicBool,
+        mismatch_create: std::sync::atomic::AtomicBool,
+    }
+
+    impl PortalState {
+        fn new() -> Self {
+            Self {
+                create_calls: AtomicUsize::new(0),
+                select_calls: AtomicUsize::new(0),
+                start_calls: AtomicUsize::new(0),
+                connect_calls: AtomicUsize::new(0),
+                close_session_calls: AtomicUsize::new(0),
+                close_request_calls: AtomicUsize::new(0),
+                held_start: std::sync::Mutex::new(None),
+                eis_fd: std::sync::Mutex::new(None),
+                connect_fails: std::sync::atomic::AtomicBool::new(false),
+                refuse_start: std::sync::atomic::AtomicBool::new(false),
+                mismatch_create: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    struct MockPortal {
+        state: std::sync::Arc<PortalState>,
+    }
+
+    fn option_str(options: &HashMap<String, OwnedValue>, key: &str) -> String {
+        options
+            .get(key)
+            .and_then(|v| v.downcast_ref::<&str>().ok())
+            .map(str::to_owned)
+            .unwrap_or_default()
+    }
+
+    fn response_path(
+        hdr: &zbus::message::Header<'_>,
+        options: &HashMap<String, OwnedValue>,
+    ) -> zbus::zvariant::ObjectPath<'static> {
+        let sender = hdr
+            .sender()
+            .map(|s| encode_sender_part(s.as_str()))
+            .unwrap_or_default();
+        let token = option_str(options, "handle_token");
+        request_path("/org/freedesktop/portal/desktop/request/", &sender, &token)
+            .expect("mock portal request path is valid")
+    }
+
+    async fn emit_response(
+        conn: &zbus::Connection,
+        path: &str,
+        code: u32,
+        results: HashMap<&str, Value<'_>>,
+    ) {
+        conn.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(code, results),
+        )
+        .await
+        .expect("emit Request.Response");
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+    impl MockPortal {
+        #[zbus(name = "CreateSession")]
+        async fn create_session(
+            &self,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] hdr: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            self.state.create_calls.fetch_add(1, Ordering::SeqCst);
+            let path = response_path(&hdr, &options);
+            let mut results = HashMap::new();
+            results.insert("session_handle", Value::from(MOCK_SESSION_PATH));
+            let path = if self.state.mismatch_create.load(Ordering::SeqCst) {
+                // portal 返回了与预算不同的 Request 路径：客户端必须改订阅
+                // 实际返回路径，否则 Response 丢失。延后发送避开订阅竞态。
+                let sender = hdr
+                    .sender()
+                    .map(|s| encode_sender_part(s.as_str()))
+                    .unwrap_or_default();
+                let alternate = request_path(
+                    "/org/freedesktop/portal/desktop/request/",
+                    &sender,
+                    "agent_shell_input_create_alternate",
+                )
+                .expect("alternate create path");
+                let conn = conn.clone();
+                let emitted = alternate.as_str().to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    emit_response(&conn, &emitted, 0, results).await;
+                });
+                alternate
+            } else {
+                emit_response(conn, path.as_str(), 0, results).await;
+                path
+            };
+            path.into()
+        }
+
+        #[zbus(name = "SelectDevices")]
+        async fn select_devices(
+            &self,
+            _session: OwnedObjectPath,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] hdr: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            self.state.select_calls.fetch_add(1, Ordering::SeqCst);
+            let path = response_path(&hdr, &options);
+            emit_response(conn, path.as_str(), 0, HashMap::new()).await;
+            path.into()
+        }
+
+        #[zbus(name = "Start")]
+        async fn start(
+            &self,
+            _session: OwnedObjectPath,
+            _parent_window: String,
+            options: HashMap<String, OwnedValue>,
+            #[zbus(header)] hdr: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+        ) -> OwnedObjectPath {
+            self.state.start_calls.fetch_add(1, Ordering::SeqCst);
+            let path = response_path(&hdr, &options);
+            if self.state.held_start.lock().unwrap().is_some() {
+                // 保留路径，由测试在「用户确认」时自行发 Response。
+                *self.state.held_start.lock().unwrap() = Some(path.as_str().to_string());
+            } else if self.state.refuse_start.load(Ordering::SeqCst) {
+                emit_response(conn, path.as_str(), 2, HashMap::new()).await;
+            } else {
+                emit_response(conn, path.as_str(), 0, HashMap::new()).await;
+            }
+            path.into()
+        }
+
+        #[zbus(name = "ConnectToEIS")]
+        async fn connect_to_eis(
+            &self,
+            _session: OwnedObjectPath,
+            _options: HashMap<String, OwnedValue>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+            self.state.connect_calls.fetch_add(1, Ordering::SeqCst);
+            if self.state.connect_fails.load(Ordering::SeqCst) {
+                return Err(zbus::fdo::Error::Failed("mock ConnectToEIS failure".into()));
+            }
+            let fd = self
+                .state
+                .eis_fd
+                .lock()
+                .unwrap()
+                .take()
+                .expect("test queued an EIS socket");
+            Ok(fd.into())
+        }
+    }
+
+    struct MockPortalSession {
+        state: std::sync::Arc<PortalState>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Session")]
+    impl MockPortalSession {
+        async fn close(&self) {
+            self.state
+                .close_session_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct MockPortalRequest {
+        state: std::sync::Arc<PortalState>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Request")]
+    impl MockPortalRequest {
+        async fn close(&self) {
+            self.state
+                .close_request_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 预注册客户端会订阅的 Request 对象（路径由 unique name + token 计算）。
+    async fn register_request_objects(
+        server: &zbus::Connection,
+        client: &zbus::Connection,
+        state: &std::sync::Arc<PortalState>,
+    ) {
+        let sender = client
+            .unique_name()
+            .map(|n| encode_sender_part(n.as_str()))
+            .expect("client has unique name");
+        let pid = std::process::id();
+        for token in [
+            format!("agent_shell_input_create_{pid}_1"),
+            format!("agent_shell_input_select_{pid}_1"),
+            format!("agent_shell_input_start_{pid}_1"),
+        ] {
+            let path = request_path("/org/freedesktop/portal/desktop/request/", &sender, &token)
+                .expect("request path")
+                .into_owned();
+            server
+                .object_server()
+                .at(
+                    path.as_str(),
+                    MockPortalRequest {
+                        state: std::sync::Arc::clone(state),
+                    },
+                )
+                .await
+                .expect("register request object");
+        }
+    }
+
+    async fn portal_fixture() -> (
+        TestBus,
+        zbus::Connection,
+        zbus::Connection,
+        std::sync::Arc<PortalState>,
+    ) {
+        let bus = TestBus::start();
+        let client = bus.connect().await;
+        let server = bus.connect().await;
+        let state = std::sync::Arc::new(PortalState::new());
+        server
+            .object_server()
+            .at(
+                REMOTE_DESKTOP_PATH,
+                MockPortal {
+                    state: std::sync::Arc::clone(&state),
+                },
+            )
+            .await
+            .expect("register RemoteDesktop");
+        server
+            .object_server()
+            .at(
+                MOCK_SESSION_PATH,
+                MockPortalSession {
+                    state: std::sync::Arc::clone(&state),
+                },
+            )
+            .await
+            .expect("register Session");
+        register_request_objects(&server, &client, &state).await;
+        server
+            .request_name(PORTAL_DESTINATION)
+            .await
+            .expect("claim portal name");
+        (bus, client, server, state)
+    }
+
+    // ─── mock EIS server ─────────────────────────────────────────────────
+
+    #[derive(Clone, Copy)]
+    struct EisBehavior {
+        devices: EisDevices,
+        disconnect: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum EisDevices {
+        Full,
+        KeyboardOnly,
+        PointerOnly,
+        None,
+    }
+
+    fn wait_readable(ctx: &reis::eis::Context) -> bool {
+        let mut fds = [rustix::event::PollFd::new(
+            ctx,
+            rustix::event::PollFlags::IN,
+        )];
+        matches!(rustix::event::poll(&mut fds, None), Ok(n) if n > 0)
+    }
+
+    fn take_eis_request(
+        result: reis::PendingRequestResult<reis::eis::Request>,
+    ) -> Option<reis::eis::Request> {
+        match result {
+            reis::PendingRequestResult::Request(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn eis_handshake(ctx: &reis::eis::Context) -> Option<reis::handshake::EisHandshakeResp> {
+        let mut handshaker = reis::handshake::EisHandshaker::new(ctx, 1);
+        loop {
+            if !wait_readable(ctx) {
+                return None;
+            }
+            ctx.read().ok()?;
+            while let Some(result) = ctx.pending_request() {
+                let request = take_eis_request(result)?;
+                match handshaker.handle_request(request) {
+                    Ok(Some(resp)) => return Some(resp),
+                    Ok(None) => {}
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    /// 启动 mock EIS 服务端；返回客户端收到的注入事件（用于断言真实到达）。
+    fn spawn_mock_eis(
+        stream: UnixStream,
+        behavior: EisBehavior,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = std::thread::spawn(move || {
+            let ctx = match reis::eis::Context::new(stream) {
+                Ok(ctx) => ctx,
+                Err(_) => return,
+            };
+            let Some(resp) = eis_handshake(&ctx) else {
+                return;
+            };
+            let mut converter = reis::request::EisRequestConverter::new(&ctx, resp, 2);
+            if behavior.disconnect {
+                converter.handle().disconnected(
+                    reis::eis::connection::DisconnectReason::Error,
+                    Some("mock EIS failure"),
+                );
+                return;
+            }
+            let caps = BitFlags::from(DeviceCapability::Keyboard)
+                | BitFlags::from(DeviceCapability::Pointer)
+                | BitFlags::from(DeviceCapability::PointerAbsolute)
+                | BitFlags::from(DeviceCapability::Button)
+                | BitFlags::from(DeviceCapability::Scroll);
+            let seat = converter.handle().add_seat(Some("mock-seat"), caps);
+            match behavior.devices {
+                EisDevices::Full => {
+                    seat.add_device(
+                        Some("mock-keyboard"),
+                        reis::eis::device::DeviceType::Virtual,
+                        BitFlags::from(DeviceCapability::Keyboard),
+                        |_| {},
+                    );
+                    seat.add_device(
+                        Some("mock-pointer"),
+                        reis::eis::device::DeviceType::Virtual,
+                        BitFlags::from(DeviceCapability::Pointer)
+                            | BitFlags::from(DeviceCapability::PointerAbsolute)
+                            | BitFlags::from(DeviceCapability::Button)
+                            | BitFlags::from(DeviceCapability::Scroll),
+                        |_| {},
+                    );
+                }
+                EisDevices::KeyboardOnly => {
+                    seat.add_device(
+                        Some("mock-keyboard"),
+                        reis::eis::device::DeviceType::Virtual,
+                        BitFlags::from(DeviceCapability::Keyboard),
+                        |_| {},
+                    );
+                }
+                EisDevices::PointerOnly => {
+                    seat.add_device(
+                        Some("mock-pointer"),
+                        reis::eis::device::DeviceType::Virtual,
+                        BitFlags::from(DeviceCapability::Pointer)
+                            | BitFlags::from(DeviceCapability::PointerAbsolute),
+                        |_| {},
+                    );
+                }
+                EisDevices::None => {}
+            }
+            converter.handle().flush().ok();
+            loop {
+                if !wait_readable(&ctx) {
+                    return;
+                }
+                if ctx.read().is_err() {
+                    return;
+                }
+                while let Some(result) = ctx.pending_request() {
+                    let Some(request) = take_eis_request(result) else {
+                        return;
+                    };
+                    if converter.handle_request(request).is_err() {
+                        return;
+                    }
+                    while let Some(event) = converter.next_request() {
+                        let line = match &event {
+                            reis::request::EisRequest::KeyboardKey(k) => {
+                                format!("key {} {}", k.key, u32::from(k.state))
+                            }
+                            reis::request::EisRequest::Button(b) => {
+                                format!("button {} {}", b.button, u32::from(b.state))
+                            }
+                            reis::request::EisRequest::ScrollDelta(s) => {
+                                format!("scroll {} {}", s.dx, s.dy)
+                            }
+                            reis::request::EisRequest::PointerMotionAbsolute(p) => {
+                                format!("motion {} {}", p.dx_absolute, p.dy_absolute)
+                            }
+                            reis::request::EisRequest::DeviceStartEmulating(_) => {
+                                "start-emulating".to_string()
+                            }
+                            reis::request::EisRequest::Frame(_) => "frame".to_string(),
+                            other => format!("{other:?}"),
+                        };
+                        let _ = tx.send(line);
+                        if matches!(event, reis::request::EisRequest::Frame(_)) {
+                            converter.handle().flush().ok();
+                        }
+                    }
+                }
+                converter.handle().flush().ok();
+            }
+        });
+        (rx, handle)
+    }
+
+    fn combo(ctrl: bool) -> KeyCombo {
+        KeyCombo {
+            keys: vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            modifiers: if ctrl {
+                agent_shell_core::types::ModifierMask::CTRL
+            } else {
+                agent_shell_core::types::ModifierMask::NONE
+            },
+        }
+    }
+
+    /// 等到 mock EIS 记录到指定事件（带 2s 上限，不靠固定 sleep 断言）。
+    async fn expect_eis_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, needle: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match rx.recv().await {
+                    Some(line) if line.contains(needle) => return,
+                    Some(_) => {}
+                    None => panic!("mock EIS channel closed before {needle:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("mock EIS never observed {needle:?}"));
+    }
+
+    async fn expect_setup_failure(result: std::result::Result<(), SetupFailure>) -> SetupFailure {
+        match result {
+            Err(e) => e,
+            Ok(()) => panic!("setup unexpectedly succeeded"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_reports_missing_portal_and_missing_connect_to_eis() {
+        let bus = TestBus::start();
+        let client = bus.connect().await;
+        let err = LibeiInput::from_bus(client.clone())
+            .await
+            .err()
+            .expect("no portal → unavailable");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("not running")),
+            "got: {err:?}"
+        );
+
+        // portal 在场但接口缺 ConnectToEIS（老 portal）：必须给出可诊断根因。
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(REMOTE_DESKTOP_PATH, MockRemoteDesktopNoEis)
+            .await
+            .expect("register old portal interface");
+        server
+            .request_name(PORTAL_DESTINATION)
+            .await
+            .expect("claim portal name");
+        let err = LibeiInput::from_bus(client)
+            .await
+            .err()
+            .expect("missing ConnectToEIS → unavailable");
+        assert_eq!(
+            missing_connect_to_eis_reason(&err),
+            Some(MISSING_CONNECT_TO_EIS)
+        );
+    }
+
+    struct MockRemoteDesktopNoEis;
+
+    #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+    impl MockRemoteDesktopNoEis {
+        async fn create_session(&self) -> OwnedObjectPath {
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/x")
+                .expect("static path")
+        }
+    }
+
+    #[tokio::test]
+    async fn full_portal_handshake_negotiates_devices_and_injects() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        let (client_socket, server_socket) = UnixStream::pair().expect("socketpair");
+        *state.eis_fd.lock().unwrap() = Some(StdOwnedFd::from(client_socket));
+        let (mut events, _server_thread) = spawn_mock_eis(
+            server_socket,
+            EisBehavior {
+                devices: EisDevices::Full,
+                disconnect: false,
+            },
+        );
+
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("portal with ConnectToEIS passes probe");
+        assert!(input.is_available().await);
+        // 会话尚未建立：健康状态是惰性降级，不是就绪。
+        assert_eq!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Degraded(
+                "portal present but EIS session not yet established (lazy)".into()
+            )
+        );
+
+        input
+            .ensure_ready(Op::Key(&combo(true)))
+            .await
+            .expect("portal + EIS session established");
+        assert_eq!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Healthy
+        );
+        assert_eq!(state.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.select_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.connect_calls.load(Ordering::SeqCst), 1);
+
+        input
+            .send_key(&combo(true))
+            .await
+            .expect("key injects through EI keyboard");
+        expect_eis_event(&mut events, "key 29 1").await;
+        expect_eis_event(&mut events, "key 28 1").await;
+        expect_eis_event(&mut events, "frame").await;
+
+        input
+            .type_text("aA", 1)
+            .await
+            .expect("text injects per character");
+        expect_eis_event(&mut events, "key 30 1").await;
+        expect_eis_event(&mut events, "key 30 0").await;
+        // 大写 A 需要临时 shift（42）。
+        expect_eis_event(&mut events, "key 42 1").await;
+
+        input.mouse_move(100, 200).await.expect("absolute move");
+        expect_eis_event(&mut events, "motion 100 200").await;
+
+        input
+            .mouse_click(agent_shell_core::types::MouseButton::Left)
+            .await
+            .expect("button click");
+        expect_eis_event(&mut events, "button 272 1").await;
+        expect_eis_event(&mut events, "button 272 0").await;
+
+        input.mouse_scroll(0, 1).await.expect("vertical scroll");
+        expect_eis_event(&mut events, "scroll 0 1").await;
+        input.mouse_scroll(1, 0).await.expect("horizontal scroll");
+        expect_eis_event(&mut events, "scroll 1 0").await;
+
+        // 会话跨调用复用：再次 ensure_ready 不得重新 CreateSession/弹窗。
+        input
+            .ensure_ready(Op::Click(agent_shell_core::types::MouseButton::Left))
+            .await
+            .expect("reuses established session");
+        assert_eq!(state.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.connect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_device_set_reports_capability_gaps_without_demoting() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        let (client_socket, server_socket) = UnixStream::pair().expect("socketpair");
+        *state.eis_fd.lock().unwrap() = Some(StdOwnedFd::from(client_socket));
+        let (_events, _server_thread) = spawn_mock_eis(
+            server_socket,
+            EisBehavior {
+                devices: EisDevices::KeyboardOnly,
+                disconnect: false,
+            },
+        );
+
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("probe passes");
+        input
+            .ensure_ready(Op::Key(&combo(false)))
+            .await
+            .expect("keyboard capability present");
+        assert_eq!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Degraded(
+                "portal session missing EI capabilities: absolute-pointer, button, scroll".into()
+            )
+        );
+        let failure = expect_setup_failure(input.ensure_ready(Op::Move(1, 1)).await).await;
+        assert!(
+            matches!(&failure, SetupFailure::CapabilityGap(m) if m.contains("absolute-pointer")),
+            "got: {failure:?}"
+        );
+        let failure = expect_setup_failure(input.ensure_ready(Op::Scroll(1, 1)).await).await;
+        assert!(
+            matches!(&failure, SetupFailure::CapabilityGap(m) if m.contains("scroll")),
+            "got: {failure:?}"
+        );
+        // 能力缺口不摘除会话：键盘操作仍可用。
+        input
+            .send_key(&combo(false))
+            .await
+            .expect("keyboard still works");
+    }
+
+    #[tokio::test]
+    async fn pending_start_keeps_session_and_resumes_after_confirmation() {
+        let (_bus, client, server, state) = portal_fixture().await;
+        *state.held_start.lock().unwrap() = Some(String::new());
+        let (client_socket, server_socket) = UnixStream::pair().expect("socketpair");
+        *state.eis_fd.lock().unwrap() = Some(StdOwnedFd::from(client_socket));
+        let (_events, _server_thread) = spawn_mock_eis(
+            server_socket,
+            EisBehavior {
+                devices: EisDevices::Full,
+                disconnect: false,
+            },
+        );
+
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(120),
+        )
+        .await
+        .expect("probe passes");
+        let failure = expect_setup_failure(input.ensure_ready(Op::Key(&combo(false))).await).await;
+        assert!(
+            matches!(&failure, SetupFailure::Pending(_)),
+            "unconfirmed portal must be Pending, got: {failure:?}"
+        );
+        // 待确认是保留会话的降级态，而不是不可用。
+        match input.health().await {
+            agent_shell_core::component::ComponentHealth::Degraded(m) => {
+                assert!(m.contains("授权待确认"), "got: {m}")
+            }
+            other => panic!("pending session must be Degraded, got {other:?}"),
+        }
+        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
+        let start_path = state
+            .held_start
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("Start path recorded");
+        assert!(!start_path.is_empty(), "Start path must be retained");
+        emit_response(&server, &start_path, 0, HashMap::new()).await;
+
+        input
+            .ensure_ready(Op::Key(&combo(false)))
+            .await
+            .expect("late confirmation resumes the same session");
+        assert_eq!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Healthy
+        );
+        assert_eq!(
+            state.start_calls.load(Ordering::SeqCst),
+            1,
+            "resume must not re-send Start (no second dialog)"
+        );
+        assert_eq!(state.connect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.close_request_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_pending_window_is_withdrawn_before_reuse() {
+        let (_bus, client, server, state) = portal_fixture().await;
+        const HELD_START: &str = "/org/freedesktop/portal/desktop/request/1_0/held_start";
+        server
+            .object_server()
+            .at(
+                HELD_START,
+                MockPortalRequest {
+                    state: std::sync::Arc::clone(&state),
+                },
+            )
+            .await
+            .expect("register held Start request");
+        // 构造一条「会话预算已到期、但后台清理任务尚未跑到」的 pending：
+        // 下一次建立必须先撤下请求，绝不沿用过期会话。
+        let mut libei_state = LibeiState {
+            session: None,
+            pending: Some(PendingPortalSession {
+                session_path: zbus::zvariant::ObjectPath::try_from(MOCK_SESSION_PATH)
+                    .expect("session path")
+                    .into_owned(),
+                start_request_path: HELD_START.to_string(),
+                phase: PendingPhase::Authorized,
+                budget_deadline: tokio::time::Instant::now() - std::time::Duration::from_millis(1),
+            }),
+            attempt: 1,
+        };
+        let failure = portal_connect_to_eis(
+            &client,
+            &mut libei_state,
+            std::time::Duration::from_secs(1),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect_err("expired pending must not be reused");
+        match failure {
+            SetupFailure::Unavailable(AgentShellError::Timeout(m)) => {
+                assert!(m.contains("expired"), "got: {m}")
+            }
+            other => panic!("expired window must be reported as Timeout, got {other:?}"),
+        }
+        assert!(
+            libei_state.pending.is_none(),
+            "expired session must be dropped"
+        );
+        assert_eq!(state.close_request_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.close_session_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refused_authorization_withdraws_session_and_reports_permission() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        state.refuse_start.store(true, Ordering::SeqCst);
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("probe passes");
+        let failure = expect_setup_failure(input.ensure_ready(Op::Key(&combo(false))).await).await;
+        match failure {
+            SetupFailure::Unavailable(AgentShellError::Permission(m)) => {
+                assert!(m.contains("authorization refused"), "got: {m}")
+            }
+            other => panic!("refusal must be Permission, got {other:?}"),
+        }
+        assert_eq!(state.close_request_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.close_session_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_to_eis_failure_closes_the_authorized_session() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        state.connect_fails.store(true, Ordering::SeqCst);
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("probe passes");
+        let failure = expect_setup_failure(input.ensure_ready(Op::Key(&combo(false))).await).await;
+        assert!(
+            matches!(
+                &failure,
+                SetupFailure::Unavailable(AgentShellError::DBus(_))
+            ),
+            "got: {failure:?}"
+        );
+        assert_eq!(state.connect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.close_session_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn eis_disconnect_during_setup_is_reported_as_backend_unavailable() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        let (client_socket, server_socket) = UnixStream::pair().expect("socketpair");
+        *state.eis_fd.lock().unwrap() = Some(StdOwnedFd::from(client_socket));
+        let (_events, _server_thread) = spawn_mock_eis(
+            server_socket,
+            EisBehavior {
+                devices: EisDevices::Full,
+                disconnect: true,
+            },
+        );
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("probe passes");
+        let failure = expect_setup_failure(input.ensure_ready(Op::Key(&combo(false))).await).await;
+        match failure {
+            SetupFailure::Unavailable(AgentShellError::BackendUnavailable(m)) => {
+                assert!(m.contains("disconnected during setup"), "got: {m}")
+            }
+            other => panic!("EIS disconnect must surface, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_path_rejects_invalid_token() {
+        let err = request_path(
+            "/org/freedesktop/portal/desktop/request/",
+            "1_42",
+            "bad token",
+        )
+        .expect_err("slash is not a valid object-path character");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("request path")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn encode_sender_part_accepts_names_without_colon() {
+        assert_eq!(encode_sender_part("1.42"), "1_42");
+        assert_eq!(encode_sender_part(":1.2.3"), "1_2_3");
+    }
+
+    #[test]
+    fn parse_response_body_rejects_non_portal_signature() {
+        let msg = zbus::Message::signal(
+            "/org/freedesktop/portal/desktop/request/1_42/tok",
+            "org.freedesktop.portal.Request",
+            "Response",
+        )
+        .expect("signal builder")
+        .build(&(0u32, 7u32))
+        .expect("build (uu) message");
+        let err = parse_response_body(&msg).expect_err("(uu) is not a{sv}");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("Response body")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn authorization_window_outlives_per_command_setup_budget() {
+        // 会话自身预算覆盖一次人工确认；单条命令预算只决定何时返回「待确认」。
+        assert!(PORTAL_SESSION_BUDGET > LIBEI_SETUP_BUDGET);
+        assert!(LIBEI_SETUP_BUDGET + WORKER_JOIN_GRACE < PORTAL_SESSION_BUDGET);
+        assert!(!EI_DEVICE_SETTLE.is_zero());
+    }
+
+    #[tokio::test]
+    async fn session_budget_constructor_probes_without_opening_a_session() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        let input =
+            LibeiInput::from_bus_with_session_budget(client, std::time::Duration::from_secs(1))
+                .await
+                .expect("portal probe passes");
+        assert_eq!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Degraded(
+                "portal present but EIS session not yet established (lazy)".into()
+            )
+        );
+        assert_eq!(
+            state.create_calls.load(Ordering::SeqCst),
+            0,
+            "probing must not open a portal session"
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_create_session_path_is_resubscribed() {
+        let (_bus, client, _server, state) = portal_fixture().await;
+        state.mismatch_create.store(true, Ordering::SeqCst);
+        let (client_socket, server_socket) = UnixStream::pair().expect("socketpair");
+        *state.eis_fd.lock().unwrap() = Some(StdOwnedFd::from(client_socket));
+        let (_events, _server_thread) = spawn_mock_eis(
+            server_socket,
+            EisBehavior {
+                devices: EisDevices::Full,
+                disconnect: false,
+            },
+        );
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .expect("probe passes");
+        input
+            .ensure_ready(Op::Key(&combo(false)))
+            .await
+            .expect("re-subscribes on the returned CreateSession path");
+        assert_eq!(state.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.connect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn session_expiry_task_withdraws_unconfirmed_request() {
+        let (_bus, client, server, state) = portal_fixture().await;
+        const HELD_START: &str = "/org/freedesktop/portal/desktop/request/1_0/expiry";
+        server
+            .object_server()
+            .at(
+                HELD_START,
+                MockPortalRequest {
+                    state: std::sync::Arc::clone(&state),
+                },
+            )
+            .await
+            .expect("register held request");
+        let shared = std::sync::Arc::new(Mutex::new(LibeiState {
+            session: None,
+            pending: Some(PendingPortalSession {
+                session_path: zbus::zvariant::ObjectPath::try_from(MOCK_SESSION_PATH)
+                    .expect("session path")
+                    .into_owned(),
+                start_request_path: HELD_START.to_string(),
+                phase: PendingPhase::Authorized,
+                budget_deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(10),
+            }),
+            attempt: 1,
+        }));
+        LibeiInput::spawn_session_expiry(client, std::sync::Arc::downgrade(&shared));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if shared.lock().await.pending.is_none()
+                    && state.close_session_calls.load(Ordering::SeqCst) > 0
+                {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("expiry task must withdraw the pending session");
+        assert_eq!(state.close_request_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.close_session_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn new_connects_to_the_session_bus_from_environment() {
+        let (bus, _client, _server, _state) = portal_fixture().await;
+        let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &bus.addr);
+        let result = LibeiInput::new().await;
+        match previous {
+            Some(value) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value),
+            None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+        }
+        let input = result.expect("session bus from environment must be probed");
+        assert_eq!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Degraded(
+                "portal present but EIS session not yet established (lazy)".into()
+            )
+        );
+    }
+
+    async fn session_with_devices(
+        devices: EisDevices,
+    ) -> (
+        LibeiInput,
+        TestBus,
+        zbus::Connection,
+        std::sync::Arc<PortalState>,
+    ) {
+        let (bus, client, server, state) = portal_fixture().await;
+        let (client_socket, server_socket) = UnixStream::pair().expect("socketpair");
+        *state.eis_fd.lock().unwrap() = Some(StdOwnedFd::from(client_socket));
+        let (_events, _server_thread) = spawn_mock_eis(
+            server_socket,
+            EisBehavior {
+                devices,
+                disconnect: false,
+            },
+        );
+        let input = LibeiInput::from_bus_with_budgets(
+            client,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(300),
+        )
+        .await
+        .expect("probe passes");
+        (input, bus, server, state)
+    }
+
+    #[tokio::test]
+    async fn pointer_only_session_reports_missing_keyboard() {
+        let (input, _bus, _server, _state) = session_with_devices(EisDevices::PointerOnly).await;
+        input
+            .mouse_move(1, 2)
+            .await
+            .expect("absolute pointer interface establishes the session");
+        let err = input
+            .send_key(&combo(false))
+            .await
+            .expect_err("no keyboard interface");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no keyboard capability")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keyboard_only_session_reports_missing_button() {
+        let (input, _bus, _server, _state) = session_with_devices(EisDevices::KeyboardOnly).await;
+        input
+            .ensure_ready(Op::Key(&combo(false)))
+            .await
+            .expect("keyboard session establishes");
+        let err = input
+            .mouse_click(agent_shell_core::types::MouseButton::Left)
+            .await
+            .expect_err("no button interface");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no pointer/button capability")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_without_devices_times_out_negotiation() {
+        let (input, _bus, _server, _state) = session_with_devices(EisDevices::None).await;
+        let failure = expect_setup_failure(input.ensure_ready(Op::Key(&combo(false))).await).await;
+        match failure {
+            SetupFailure::Unavailable(AgentShellError::Timeout(m)) => {
+                assert!(m.contains("negotiation timed out"), "got: {m}")
+            }
+            other => panic!("device-less EIS must time out, got {other:?}"),
+        }
+    }
 }

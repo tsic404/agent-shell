@@ -644,3 +644,69 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod geometry_and_environment_tests {
+    use super::*;
+
+    #[test]
+    fn rect_contains_is_half_open_on_right_and_bottom() {
+        let rect = Rect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 50,
+        };
+        assert!(rect.contains(10, 20));
+        assert!(rect.contains(109, 69));
+        assert!(!rect.contains(110, 20));
+        assert!(!rect.contains(10, 70));
+        assert!(!rect.contains(9, 20));
+        assert!(!rect.contains(10, 19));
+        assert_eq!(rect.center(), (60, 45));
+    }
+
+    #[test]
+    fn desktop_environment_capability_predicates() {
+        assert!(DesktopEnvironment::Hyprland.is_wayland_only());
+        assert!(DesktopEnvironment::Sway.is_wayland_only());
+        assert!(DesktopEnvironment::WLRWayland.is_wayland_only());
+        assert!(!DesktopEnvironment::KDE.is_wayland_only());
+        assert!(!DesktopEnvironment::Tty.is_wayland_only());
+
+        assert!(DesktopEnvironment::KDE.supports_x11());
+        assert!(DesktopEnvironment::XFCE.supports_x11());
+        assert!(DesktopEnvironment::X11Generic.supports_x11());
+        assert!(DesktopEnvironment::Tty.is_tty());
+        assert!(!DesktopEnvironment::KDE.is_tty());
+        assert_eq!(DesktopEnvironment::KDE.to_string(), "KDE");
+    }
+
+    #[test]
+    fn modifier_mask_empty_tracks_all_bits() {
+        assert!(ModifierMask::NONE.is_empty());
+        assert!(!ModifierMask::CTRL.is_empty());
+        assert!(!ModifierMask::ALT.is_empty());
+        assert!(!ModifierMask::SHIFT.is_empty());
+        assert!(!ModifierMask::META.is_empty());
+        assert!(!ModifierMask {
+            ctrl: true,
+            ..ModifierMask::NONE
+        }
+        .is_empty());
+    }
+
+    #[test]
+    fn title_matcher_matches_app_id_by_mode() {
+        let exact = TitleMatcher::new(TitleMatchMode::Exact, "org.kde.kate");
+        assert!(exact.matches_app_id("org.kde.kate"));
+        assert!(!exact.matches_app_id("org.kde.kate2"));
+        let substring = TitleMatcher::new(TitleMatchMode::Substring, "kate");
+        assert!(substring.matches_app_id("kate"));
+        assert!(!substring.matches_app_id("org.kde.kate"));
+        let glob = TitleMatcher::new(TitleMatchMode::Glob, "org.kde.*");
+        assert!(glob.matches_app_id("org.kde.kate"));
+        let regex = TitleMatcher::new(TitleMatchMode::Regex, "^org\\.kde\\.");
+        assert!(regex.matches_app_id("org.kde.konsole"));
+    }
+}

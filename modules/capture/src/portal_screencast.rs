@@ -145,6 +145,13 @@ impl ScreenCastCapture {
         opts: &ScreenCastOptions,
         deadline: tokio::time::Instant,
     ) -> Result<ScreenCastSession> {
+        // 截止已过：不得再触碰 portal。请求一旦发出就必须有对应的取消/关闭，
+        // 而过期预算不留给清理；文档承诺过期截止以 Timeout 结束。
+        if deadline <= tokio::time::Instant::now() {
+            return Err(AgentShellError::Timeout(
+                "portal ScreenCast deadline expired before session establishment".into(),
+            ));
+        }
         let proxy = match tokio::time::timeout(
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             portal_proxy(&conn, "org.freedesktop.portal.ScreenCast"),
@@ -1106,5 +1113,1461 @@ mod tests {
             SCREENCAST_WORKER_SHUTDOWN_BUDGET + SCREENCAST_PORTAL_CLOSE_BUDGET,
             SCREENCAST_CLEANUP_BUDGET
         );
+    }
+
+    // ---- portal ScreenCast 五步流程（私有 session bus + mock portal）----
+
+    use std::collections::HashMap as StdHashMap;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+
+    /// 独立私有 session bus；`Drop` 发 SIGTERM 让 dbus-daemon 清理 socket。
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for ScreenCast tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_bus_address(stdout);
+            assert!(
+                addr.starts_with("unix:"),
+                "dbus-daemon printed unexpected address: {addr:?}"
+            );
+            Self { addr, child }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("dbus-daemon address must parse")
+                .build()
+                .await
+                .expect("connect to private session bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SAFETY: `id()` 是存活子进程 PID，发 SIGTERM 无内存安全风险。
+            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+            let _ = self.child.wait();
+        }
+    }
+
+    /// 逐字节读 `dbus-daemon --print-address=1` 的地址行（恰好一行）。
+    fn read_bus_address(stdout: std::process::ChildStdout) -> String {
+        use std::io::Read as _;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            let mut buf = [0u8; 1];
+            match reader.read_exact(&mut buf) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("read dbus-daemon address: {e}"),
+            }
+            bytes.push(buf[0]);
+            if buf[0] == b'\n' {
+                break;
+            }
+        }
+        let line = String::from_utf8(bytes).expect("dbus-daemon address must be UTF-8");
+        assert!(!line.is_empty(), "dbus-daemon printed no address line");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// portal 请求对象：记录 `Close` 调用。
+    struct RequestMock {
+        closes: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Request")]
+    impl RequestMock {
+        fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// portal 会话对象：记录 `Close` 调用。
+    struct SessionMock {
+        closes: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Session")]
+    impl SessionMock {
+        fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 各步骤响应行为。
+    #[derive(Clone, Default)]
+    struct Behaviour {
+        deny_create: bool,
+        deny_select: bool,
+        deny_start: bool,
+        missing_session: bool,
+        bad_session: bool,
+        no_streams: bool,
+        mismatch_paths: bool,
+        /// 方法本身返回 D-Bus 错误（非 Response code）。
+        error_create: bool,
+        error_select: bool,
+        error_start: bool,
+        error_pipewire: bool,
+        /// 方法挂住不返回：调用方的单步超时兜底。
+        hang_create: bool,
+        hang_select: bool,
+        hang_start: bool,
+        hang_pipewire: bool,
+        /// 不发出 Response 信号：drain/wait_for_response 等待截止。
+        silent_create: bool,
+        silent_select: bool,
+        silent_start: bool,
+        /// 只让某一步返回非规范路径（单独触发回退路径等待）。
+        mismatch_create: bool,
+        mismatch_select: bool,
+        mismatch_start: bool,
+    }
+
+    /// mock `org.freedesktop.portal.ScreenCast`；每步返回按 handle_token 预算的
+    /// Request 路径，并在返回前（或延迟后）发出 `Response`。
+    #[derive(Clone, Default)]
+    struct MockPortal {
+        behaviour: Arc<Mutex<Behaviour>>,
+        create_calls: Arc<AtomicUsize>,
+        select_calls: Arc<AtomicUsize>,
+        start_calls: Arc<AtomicUsize>,
+        pipewire_calls: Arc<AtomicUsize>,
+        request_closes: Arc<AtomicUsize>,
+        session_closes: Arc<AtomicUsize>,
+        select_options: Arc<Mutex<Option<StdHashMap<String, OwnedValue>>>>,
+    }
+
+    impl MockPortal {
+        fn set(&self, behaviour: Behaviour) -> Self {
+            *self.behaviour.lock().expect("behaviour") = behaviour;
+            self.clone()
+        }
+    }
+
+    fn header_sender(header: &zbus::message::Header<'_>) -> String {
+        header
+            .sender()
+            .map(|s| s.as_str().trim_start_matches(':').replace('.', "_"))
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    fn request_path(
+        header: &zbus::message::Header<'_>,
+        options: &StdHashMap<String, OwnedValue>,
+        fallback: &str,
+    ) -> String {
+        let token = options
+            .get("handle_token")
+            .and_then(|v| String::try_from(v.clone()).ok())
+            .unwrap_or_else(|| fallback.to_owned());
+        format!(
+            "/org/freedesktop/portal/desktop/request/{}/{}",
+            header_sender(header),
+            token
+        )
+    }
+
+    async fn register_request(conn: &zbus::Connection, path: &str, closes: Arc<AtomicUsize>) {
+        let _ = conn.object_server().at(path, RequestMock { closes }).await;
+    }
+
+    async fn register_session(conn: &zbus::Connection, path: &str, closes: Arc<AtomicUsize>) {
+        let _ = conn.object_server().at(path, SessionMock { closes }).await;
+    }
+
+    async fn emit_response(
+        conn: &zbus::Connection,
+        path: &str,
+        code: u32,
+        results: StdHashMap<String, OwnedValue>,
+    ) {
+        let _ = conn
+            .emit_signal(
+                None::<&str>,
+                path,
+                "org.freedesktop.portal.Request",
+                "Response",
+                &(code, results),
+            )
+            .await;
+    }
+
+    /// 路径失配回退在方法返回后才订阅信号，故延迟发出，避免信号早于订阅被丢弃。
+    async fn emit_response_maybe_late(
+        conn: &zbus::Connection,
+        path: &str,
+        code: u32,
+        results: StdHashMap<String, OwnedValue>,
+        late: bool,
+    ) {
+        if late {
+            let conn = conn.clone();
+            let path = path.to_owned();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                emit_response(&conn, &path, code, results).await;
+            });
+        } else {
+            emit_response(conn, path, code, results).await;
+        }
+    }
+
+    /// 挂住的方法调用睡眠时长：远大于测试截止，确保调用方超时先行。
+    const HANG: Duration = Duration::from_secs(5);
+
+    #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
+    impl MockPortal {
+        async fn create_session(
+            &self,
+            options: StdHashMap<String, OwnedValue>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.create_calls.fetch_add(1, Ordering::SeqCst);
+            let behaviour = self.behaviour.lock().expect("behaviour").clone();
+            let path = request_path(&header, &options, "agent_shell_sc_create");
+            register_request(conn, &path, Arc::clone(&self.request_closes)).await;
+            if behaviour.hang_create {
+                tokio::time::sleep(HANG).await;
+            }
+            if behaviour.error_create {
+                return Err(zbus::fdo::Error::Failed("create boom".into()));
+            }
+            let mismatch = behaviour.mismatch_paths || behaviour.mismatch_create;
+            let reply = if mismatch {
+                format!("{path}/portal")
+            } else {
+                path
+            };
+            register_request(conn, &reply, Arc::clone(&self.request_closes)).await;
+            let session = format!(
+                "/org/freedesktop/portal/desktop/session/{}/s1",
+                header_sender(&header)
+            );
+            register_session(conn, &session, Arc::clone(&self.session_closes)).await;
+            let mut results = StdHashMap::new();
+            if behaviour.bad_session {
+                results.insert(
+                    "session_handle".to_owned(),
+                    OwnedValue::try_from(zvariant::Value::from("not-an-object-path"))
+                        .expect("bad session handle value"),
+                );
+            } else if !behaviour.missing_session {
+                results.insert(
+                    "session_handle".to_owned(),
+                    OwnedValue::try_from(zvariant::Value::from(session.clone()))
+                        .expect("session handle value"),
+                );
+            }
+            let code = if behaviour.deny_create { 1 } else { 0 };
+            if !behaviour.silent_create {
+                emit_response_maybe_late(conn, &reply, code, results, mismatch).await;
+            }
+            OwnedObjectPath::try_from(reply)
+                .map_err(|e| zbus::fdo::Error::Failed(format!("request path: {e}")))
+        }
+
+        async fn select_sources(
+            &self,
+            _session: OwnedObjectPath,
+            options: StdHashMap<String, OwnedValue>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.select_calls.fetch_add(1, Ordering::SeqCst);
+            *self.select_options.lock().expect("select options") = Some(options.clone());
+            let behaviour = self.behaviour.lock().expect("behaviour").clone();
+            let path = request_path(&header, &options, "agent_shell_sc_select");
+            register_request(conn, &path, Arc::clone(&self.request_closes)).await;
+            if behaviour.hang_select {
+                tokio::time::sleep(HANG).await;
+            }
+            if behaviour.error_select {
+                return Err(zbus::fdo::Error::Failed("select boom".into()));
+            }
+            let mismatch = behaviour.mismatch_paths || behaviour.mismatch_select;
+            let reply = if mismatch {
+                format!("{path}/portal")
+            } else {
+                path
+            };
+            register_request(conn, &reply, Arc::clone(&self.request_closes)).await;
+            let code = if behaviour.deny_select { 1 } else { 0 };
+            if !behaviour.silent_select {
+                emit_response_maybe_late(conn, &reply, code, StdHashMap::new(), mismatch).await;
+            }
+            OwnedObjectPath::try_from(reply)
+                .map_err(|e| zbus::fdo::Error::Failed(format!("request path: {e}")))
+        }
+
+        async fn start(
+            &self,
+            _session: OwnedObjectPath,
+            _parent_window: String,
+            options: StdHashMap<String, OwnedValue>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            let behaviour = self.behaviour.lock().expect("behaviour").clone();
+            let path = request_path(&header, &options, "agent_shell_sc_start");
+            register_request(conn, &path, Arc::clone(&self.request_closes)).await;
+            if behaviour.hang_start {
+                tokio::time::sleep(HANG).await;
+            }
+            if behaviour.error_start {
+                return Err(zbus::fdo::Error::Failed("start boom".into()));
+            }
+            let mismatch = behaviour.mismatch_paths || behaviour.mismatch_start;
+            let reply = if mismatch {
+                format!("{path}/portal")
+            } else {
+                path
+            };
+            register_request(conn, &reply, Arc::clone(&self.request_closes)).await;
+            let mut results = StdHashMap::new();
+            if !behaviour.no_streams {
+                let streams: Vec<(u32, StdHashMap<String, OwnedValue>)> =
+                    vec![(7u32, StdHashMap::new())];
+                results.insert(
+                    "streams".to_owned(),
+                    OwnedValue::try_from(zvariant::Value::from(streams)).expect("streams value"),
+                );
+            }
+            results.insert(
+                "restore_token".to_owned(),
+                OwnedValue::try_from(zvariant::Value::from("new-token".to_owned()))
+                    .expect("restore token value"),
+            );
+            let code = if behaviour.deny_start { 1 } else { 0 };
+            if !behaviour.silent_start {
+                emit_response_maybe_late(conn, &reply, code, results, mismatch).await;
+            }
+            OwnedObjectPath::try_from(reply)
+                .map_err(|e| zbus::fdo::Error::Failed(format!("request path: {e}")))
+        }
+
+        #[zbus(name = "OpenPipeWireRemote")]
+        async fn open_pipewire_remote(
+            &self,
+            _session: OwnedObjectPath,
+            _options: StdHashMap<String, OwnedValue>,
+        ) -> zbus::fdo::Result<zvariant::OwnedFd> {
+            self.pipewire_calls.fetch_add(1, Ordering::SeqCst);
+            let behaviour = self.behaviour.lock().expect("behaviour").clone();
+            if behaviour.hang_pipewire {
+                tokio::time::sleep(HANG).await;
+            }
+            if behaviour.error_pipewire {
+                return Err(zbus::fdo::Error::Failed("pipewire boom".into()));
+            }
+            // 对端随即关闭：PipeWire worker 连不上远端 graph，立即退出，
+            // 建会话本身仍应成功返回。
+            let (stream, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+            drop(peer);
+            let fd: std::os::fd::OwnedFd = stream.into();
+            Ok(fd.into())
+        }
+    }
+
+    /// 在私有 bus 上占用 portal 服务名并注册 ScreenCast mock。
+    async fn serve_portal(bus: &TestBus, mock: MockPortal) -> zbus::Connection {
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at("/org/freedesktop/portal/desktop", mock)
+            .await
+            .expect("register ScreenCast mock");
+        let name = zbus::names::WellKnownName::try_from(PORTAL_SERVICE.to_owned())
+            .expect("valid portal bus name");
+        conn.request_name(name).await.expect("claim portal name");
+        conn
+    }
+
+    /// 完整五步成功：会话、restore_token、SelectSources 参数与 Close 幂等。
+    #[tokio::test]
+    async fn screencast_start_passes_options_and_returns_restore_token() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let opts = ScreenCastOptions {
+            restore_token: Some("old-token".into()),
+            persist_mode: Some(PersistMode::UntilRevoked),
+        };
+        let session =
+            ScreenCastCapture::start_with_options(client.clone(), CaptureTarget::Monitor, &opts)
+                .await
+                .expect("ScreenCast session");
+
+        assert_eq!(mock.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            session.restore_token.as_deref(),
+            Some("new-token"),
+            "Start 响应携带的新 token 必须交回调用方持久化"
+        );
+        assert!(session
+            .capture
+            .session_path()
+            .as_str()
+            .contains("/session/"));
+        let selected = mock
+            .select_options
+            .lock()
+            .expect("select options")
+            .clone()
+            .expect("SelectSources options captured");
+        assert_eq!(
+            u32::try_from(selected["persist_mode"].clone()).ok(),
+            Some(2),
+            "persist_mode=UntilRevoked must reach SelectSources"
+        );
+        assert_eq!(
+            String::try_from(selected["restore_token"].clone())
+                .ok()
+                .as_deref(),
+            Some("old-token")
+        );
+        assert_eq!(
+            u32::try_from(selected["types"].clone()).ok(),
+            Some(1),
+            "monitor target requests MONITOR source type"
+        );
+
+        session
+            .capture
+            .close_session()
+            .await
+            .expect("close session");
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "explicit close must reach Session.Close exactly once"
+        );
+        session
+            .capture
+            .close_session()
+            .await
+            .expect("close is idempotent");
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "second close must not re-issue Session.Close"
+        );
+    }
+
+    /// CreateSession 被拒（code 1）归一到 Permission，并取消该 Request。
+    #[tokio::test]
+    async fn screencast_create_denied_is_permission_and_closes_request() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            deny_create: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("denied CreateSession must fail");
+        assert!(
+            matches!(err, AgentShellError::Permission(_)),
+            "response code 1 must map to Permission, got {err:?}"
+        );
+        assert!(
+            mock.request_closes.load(Ordering::SeqCst) >= 1,
+            "the pending CreateSession request must be cancelled"
+        );
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// CreateSession 响应缺 session_handle → Capture 错误。
+    #[tokio::test]
+    async fn screencast_missing_session_handle_is_capture_error() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            missing_session: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("missing session_handle must fail");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(
+                    msg.contains("session_handle"),
+                    "diagnostic must name the field: {msg}"
+                )
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+    }
+
+    /// session_handle 不是对象路径 → Capture 错误。
+    #[tokio::test]
+    async fn screencast_bad_session_handle_is_capture_error() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            bad_session: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("non-path session_handle must fail");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(msg.contains("bad session_handle"), "got {msg}")
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+    }
+
+    /// SelectSources 被拒时已创建的会话必须关闭。
+    #[tokio::test]
+    async fn screencast_select_denied_closes_created_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            deny_select: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("denied SelectSources must fail");
+        assert!(
+            matches!(err, AgentShellError::Permission(_)),
+            "response code 1 must map to Permission, got {err:?}"
+        );
+        assert_eq!(
+            mock.create_calls.load(Ordering::SeqCst),
+            1,
+            "CreateSession ran before the denial"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "an already-created portal session must be closed on later failure"
+        );
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Start 被拒 → Permission。
+    #[tokio::test]
+    async fn screencast_start_denied_is_permission() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            deny_start: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("denied Start must fail");
+        assert!(
+            matches!(err, AgentShellError::Permission(_)),
+            "response code 1 must map to Permission, got {err:?}"
+        );
+        assert_eq!(mock.session_closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// Start 响应无 streams → Capture 错误（不能拿 0 个流去开 PipeWire）。
+    #[tokio::test]
+    async fn screencast_missing_streams_is_capture_error() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            no_streams: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("missing streams must fail");
+        match err {
+            AgentShellError::Capture(msg) => {
+                assert!(msg.contains("no stream node"), "got {msg}")
+            }
+            other => panic!("expected Capture error, got {other:?}"),
+        }
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.session_closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// 后端不按规范返回 Request 路径时，回退到「方法返回后才订阅」路径仍成功。
+    #[tokio::test]
+    async fn screencast_path_mismatch_uses_returned_request_path() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            mismatch_paths: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let session = ScreenCastCapture::start_with_options(
+            client,
+            CaptureTarget::Window,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .expect("path-mismatch fallback must still establish the session");
+        assert_eq!(
+            mock.create_calls.load(Ordering::SeqCst),
+            1,
+            "fallback path is exercised once per step"
+        );
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 1);
+        assert!(session
+            .capture
+            .session_path()
+            .as_str()
+            .contains("/session/"));
+    }
+
+    /// `available()` 跟随 portal 服务名占用状态。
+    #[tokio::test]
+    async fn screencast_available_follows_portal_owner() {
+        let bus = TestBus::start().await;
+        let client = bus.connect().await;
+        assert!(
+            !ScreenCastCapture::available(&client).await,
+            "no owner before the mock claims the name"
+        );
+        let _portal = serve_portal(&bus, MockPortal::default()).await;
+        assert!(
+            ScreenCastCapture::available(&client).await,
+            "owner present after the mock claims the name"
+        );
+    }
+
+    /// 已过期的截止必须先于任何方法调用返回 Timeout。
+    #[tokio::test]
+    async fn screencast_expired_deadline_times_out() {
+        let bus = TestBus::start().await;
+        let client = bus.connect().await;
+        let deadline =
+            tokio::time::Instant::from_std(std::time::Instant::now() - Duration::from_secs(1));
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline,
+        )
+        .await
+        .map(|_| ())
+        .expect_err("expired deadline must fail");
+        assert!(
+            matches!(err, AgentShellError::Timeout(_)),
+            "expected Timeout, got {err:?}"
+        );
+    }
+
+    /// 过期截止的 `shutdown_until` 不发 Close、不阻塞。
+    #[tokio::test]
+    async fn screencast_shutdown_past_deadline_skips_portal_close() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+        let session = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .expect("session");
+        let deadline =
+            tokio::time::Instant::from_std(std::time::Instant::now() - Duration::from_secs(1));
+        session.shutdown_until(deadline).await;
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            0,
+            "no budget left — Session.Close must not be attempted"
+        );
+    }
+
+    /// `extract_node_id`：取第一个流的 node id。
+    #[test]
+    fn extract_node_id_reads_first_stream_node() {
+        let mut results = StdHashMap::new();
+        let streams: Vec<(u32, StdHashMap<String, OwnedValue>)> =
+            vec![(11u32, StdHashMap::new()), (12u32, StdHashMap::new())];
+        results.insert(
+            "streams".to_owned(),
+            OwnedValue::try_from(zvariant::Value::from(streams)).expect("streams"),
+        );
+        assert_eq!(extract_node_id(&results), Some(11));
+    }
+
+    /// `extract_node_id`：缺字段 / 空数组 / 形状不符都返回 None。
+    #[test]
+    fn extract_node_id_rejects_missing_or_malformed_streams() {
+        assert_eq!(extract_node_id(&StdHashMap::new()), None);
+
+        let mut empty = StdHashMap::new();
+        let streams: Vec<(u32, StdHashMap<String, OwnedValue>)> = Vec::new();
+        empty.insert(
+            "streams".to_owned(),
+            OwnedValue::try_from(zvariant::Value::from(streams)).expect("empty streams"),
+        );
+        assert_eq!(extract_node_id(&empty), None);
+
+        let mut wrong = StdHashMap::new();
+        wrong.insert(
+            "streams".to_owned(),
+            OwnedValue::try_from(zvariant::Value::from(7u32)).expect("scalar"),
+        );
+        assert_eq!(extract_node_id(&wrong), None);
+    }
+
+    /// `PortalSessionCleanup`：请求/会话跟踪与提取。
+    #[tokio::test]
+    async fn portal_session_cleanup_tracks_and_takes_resources() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let mut cleanup = PortalSessionCleanup::new(conn);
+        assert!(cleanup.pending_request.is_none());
+        assert!(cleanup.session_path.is_none());
+        cleanup.track_request("/org/freedesktop/portal/desktop/request/1_1/t".into());
+        assert_eq!(
+            cleanup.pending_request.as_deref(),
+            Some("/org/freedesktop/portal/desktop/request/1_1/t")
+        );
+        cleanup.clear_request();
+        assert!(cleanup.pending_request.is_none());
+        let path = ObjectPath::try_from("/org/freedesktop/portal/desktop/session/1_1/s")
+            .expect("session path")
+            .into_owned();
+        cleanup.track_session(path.clone());
+        assert_eq!(cleanup.take_session(), path);
+        assert!(cleanup.session_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn portal_session_cleanup_release_closes_request_and_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let server = serve_portal(&bus, mock.clone()).await;
+        let request_path = "/org/freedesktop/portal/desktop/request/1_1/create";
+        let session_path = "/org/freedesktop/portal/desktop/session/1_1/s";
+        register_request(&server, request_path, Arc::clone(&mock.request_closes)).await;
+        register_session(&server, session_path, Arc::clone(&mock.session_closes)).await;
+
+        let mut cleanup = PortalSessionCleanup::new(bus.connect().await);
+        cleanup.track_request(request_path.to_owned());
+        cleanup.track_session(
+            ObjectPath::try_from(session_path.to_owned())
+                .expect("session path")
+                .into_owned(),
+        );
+        cleanup.release(Duration::from_secs(5)).await;
+
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending Request must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "created Session must be closed"
+        );
+        assert!(cleanup.pending_request.is_none());
+        assert!(cleanup.session_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn portal_session_cleanup_drop_spawns_bounded_cleanup() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let server = serve_portal(&bus, mock.clone()).await;
+        let request_path = "/org/freedesktop/portal/desktop/request/1_1/drop";
+        let session_path = "/org/freedesktop/portal/desktop/session/1_1/drop";
+        register_request(&server, request_path, Arc::clone(&mock.request_closes)).await;
+        register_session(&server, session_path, Arc::clone(&mock.session_closes)).await;
+
+        let mut cleanup = PortalSessionCleanup::new(bus.connect().await);
+        cleanup.track_request(request_path.to_owned());
+        cleanup.track_session(
+            ObjectPath::try_from(session_path.to_owned())
+                .expect("session path")
+                .into_owned(),
+        );
+        drop(cleanup);
+
+        for _ in 0..50 {
+            if mock.request_closes.load(Ordering::SeqCst) == 1
+                && mock.session_closes.load(Ordering::SeqCst) == 1
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "drop cleanup did not close resources: request={} session={}",
+            mock.request_closes.load(Ordering::SeqCst),
+            mock.session_closes.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn screencast_shutdown_until_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+        let session = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .expect("session");
+        session
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "shutdown with budget must close the portal session"
+        );
+    }
+
+    fn deadline_in(ms: u64) -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_millis(ms)
+    }
+
+    /// 构造不启动 PipeWire worker 的捕获器：清理路径可单独驱动。
+    fn capture_without_worker(
+        conn: zbus::Connection,
+        session_path: &str,
+        closed: bool,
+        shutdown_handled: bool,
+        worker_finished: bool,
+        worker: Option<std::thread::JoinHandle<()>>,
+    ) -> ScreenCastCapture {
+        let (shutdown, _shutdown_rx) = std::sync::mpsc::channel::<()>();
+        ScreenCastCapture {
+            conn,
+            session_path: ObjectPath::try_from(session_path)
+                .expect("valid session path")
+                .into_owned(),
+            closed: std::sync::atomic::AtomicBool::new(closed),
+            shutdown,
+            worker_done: std::sync::Mutex::new(None),
+            shutdown_handled: std::sync::atomic::AtomicBool::new(shutdown_handled),
+            worker_finished: std::sync::atomic::AtomicBool::new(worker_finished),
+            latest: std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new())),
+            worker,
+        }
+    }
+
+    /// 单步方法返回 D-Bus 错误：归一为 DBus 错误，且已发出的 Request 被取消。
+    #[tokio::test]
+    async fn screencast_create_method_error_is_dbus_and_cancels_request() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            error_create: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("CreateSession D-Bus error must fail");
+        match err {
+            AgentShellError::DBus(msg) => assert!(
+                msg.contains("CreateSession:") && msg.contains("create boom"),
+                "diagnostic must name the failing method and cause: {msg}"
+            ),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(mock.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending CreateSession Request must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            0,
+            "no portal session was created"
+        );
+    }
+
+    /// CreateSession 方法挂住：单步超时返回 Timeout 并取消 Request。
+    #[tokio::test]
+    async fn screencast_create_method_timeout_cancels_request() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            hang_create: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("hung CreateSession must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.contains("portal CreateSession method timed out"),
+                "timeout must name the step: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending CreateSession Request must be cancelled"
+        );
+        assert_eq!(mock.session_closes.load(Ordering::SeqCst), 0);
+    }
+
+    /// SelectSources 方法返回 D-Bus 错误：关闭已创建的 Session 并取消 Request。
+    #[tokio::test]
+    async fn screencast_select_method_error_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            error_select: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("SelectSources D-Bus error must fail");
+        match err {
+            AgentShellError::DBus(msg) => assert!(
+                msg.contains("SelectSources:") && msg.contains("select boom"),
+                "diagnostic must name the failing method and cause: {msg}"
+            ),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(mock.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending SelectSources Request must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// SelectSources 方法挂住：单步超时返回 Timeout，Session 仍被关闭。
+    #[tokio::test]
+    async fn screencast_select_method_timeout_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            hang_select: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("hung SelectSources must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.contains("portal SelectSources method timed out"),
+                "timeout must name the step: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending SelectSources Request must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// Start 方法返回 D-Bus 错误：关闭 Session 并取消 Request。
+    #[tokio::test]
+    async fn screencast_start_method_error_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            error_start: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("Start D-Bus error must fail");
+        match err {
+            AgentShellError::DBus(msg) => assert!(
+                msg.contains("Start:") && msg.contains("start boom"),
+                "diagnostic must name the failing method and cause: {msg}"
+            ),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending Start Request must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// Start 方法挂住：单步超时返回 Timeout，Session 仍被关闭。
+    #[tokio::test]
+    async fn screencast_start_method_timeout_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            hang_start: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("hung Start must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.contains("portal Start method timed out"),
+                "timeout must name the step: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "pending Start Request must be cancelled"
+        );
+        assert_eq!(mock.session_closes.load(Ordering::SeqCst), 1);
+    }
+
+    /// OpenPipeWireRemote 返回 D-Bus 错误：关闭 Session，不启动 worker。
+    #[tokio::test]
+    async fn screencast_pipewire_method_error_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            error_pipewire: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .map(|_| ())
+            .expect_err("OpenPipeWireRemote D-Bus error must fail");
+        match err {
+            AgentShellError::DBus(msg) => assert!(
+                msg.contains("OpenPipeWireRemote:") && msg.contains("pipewire boom"),
+                "diagnostic must name the failing method and cause: {msg}"
+            ),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// OpenPipeWireRemote 挂住：单步超时返回 Timeout，Session 被关闭。
+    #[tokio::test]
+    async fn screencast_pipewire_method_timeout_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            hang_pipewire: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("hung OpenPipeWireRemote must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.contains("portal OpenPipeWireRemote timed out"),
+                "timeout must name the step: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// CreateSession 路径失配且无 Response：回退等待在截止内超时并取消 Request。
+    #[tokio::test]
+    async fn screencast_create_mismatch_response_timeout_cancels_request() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            mismatch_paths: true,
+            silent_create: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing Response on the fallback path must time out");
+        match err {
+            // 回退等待的内层超时与建立截止同刻，内层先于 wait_within 报错；
+            // 无论哪一层先到，失败都必须指名缺失的 Response。
+            AgentShellError::Timeout(msg) => assert!(
+                msg.to_lowercase().contains("response"),
+                "timeout must identify the missing Request Response: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "the returned Request path must be cancelled"
+        );
+        assert_eq!(mock.session_closes.load(Ordering::SeqCst), 0);
+    }
+
+    /// SelectSources 路径失配且无 Response：超时后关闭已创建的 Session。
+    #[tokio::test]
+    async fn screencast_select_mismatch_response_timeout_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            mismatch_select: true,
+            silent_select: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing Response on the fallback path must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.to_lowercase().contains("response"),
+                "timeout must identify the missing Request Response: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.select_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "the returned Request path must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// Start 路径失配且无 Response：超时后关闭 Session，不启动 worker。
+    #[tokio::test]
+    async fn screencast_start_mismatch_response_timeout_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            mismatch_start: true,
+            silent_start: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing Response on the fallback path must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.to_lowercase().contains("response"),
+                "timeout must identify the missing Request Response: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "the returned Request path must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// Start 的 Response 始终不到（KDE 解析失败场景）：超时兜底并清理资源。
+    #[tokio::test]
+    async fn screencast_start_response_missing_times_out_and_cleans_up() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default().set(Behaviour {
+            silent_start: true,
+            ..Behaviour::default()
+        });
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(80),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing Start Response must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.contains("Start Response timed out"),
+                "timeout must name the missing Response: {msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.pipewire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            mock.request_closes.load(Ordering::SeqCst),
+            1,
+            "the pending Start Request must be cancelled"
+        );
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the created portal session must be closed"
+        );
+    }
+
+    /// 客户端连接已关闭：Response 订阅失败即返回 DBus 错误，不触碰 portal。
+    #[tokio::test]
+    async fn screencast_closed_connection_fails_subscription_setup() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+        client
+            .clone()
+            .close()
+            .await
+            .expect("close the client connection");
+
+        let err = ScreenCastCapture::start_with_deadline(
+            client,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(500),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("a closed connection must fail before any portal call");
+        match err {
+            AgentShellError::DBus(msg) => assert!(
+                msg.contains("signal stream"),
+                "subscription failure must surface the AddMatch error: {msg}"
+            ),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(mock.create_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.request_closes.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.session_closes.load(Ordering::SeqCst), 0);
+    }
+
+    /// `shutdown_until` 重复调用：第二次直接返回，不再发 Session.Close。
+    #[tokio::test]
+    async fn screencast_shutdown_until_is_idempotent() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let _portal = serve_portal(&bus, mock.clone()).await;
+        let client = bus.connect().await;
+        let session = ScreenCastCapture::start(client, CaptureTarget::Monitor)
+            .await
+            .expect("session");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        session.shutdown_until(deadline).await;
+        session.shutdown_until(deadline).await;
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "the second shutdown_until must be a no-op"
+        );
+    }
+
+    /// worker 退出通知已被取走：`shutdown_until` 跳过等待但仍关闭 Session。
+    #[tokio::test]
+    async fn screencast_shutdown_until_without_worker_receiver_closes_session() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let server = serve_portal(&bus, mock.clone()).await;
+        let session_path = "/org/freedesktop/portal/desktop/session/1_1/no_worker";
+        register_session(&server, session_path, Arc::clone(&mock.session_closes)).await;
+
+        let capture =
+            capture_without_worker(bus.connect().await, session_path, false, false, false, None);
+        capture
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            1,
+            "missing worker receiver must not skip the portal close"
+        );
+    }
+
+    /// 已显式关闭的捕获器：`shutdown_until` 不再重复 Session.Close。
+    #[tokio::test]
+    async fn screencast_shutdown_until_skips_close_when_already_closed() {
+        let bus = TestBus::start().await;
+        let mock = MockPortal::default();
+        let server = serve_portal(&bus, mock.clone()).await;
+        let session_path = "/org/freedesktop/portal/desktop/session/1_1/already_closed";
+        register_session(&server, session_path, Arc::clone(&mock.session_closes)).await;
+
+        let capture =
+            capture_without_worker(bus.connect().await, session_path, true, false, false, None);
+        capture
+            .shutdown_until(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            mock.session_closes.load(Ordering::SeqCst),
+            0,
+            "an already closed session must not be closed again"
+        );
+    }
+
+    /// Drop 在确认 worker 已退出后同步 join 其线程。
+    #[tokio::test]
+    async fn screencast_drop_joins_finished_worker() {
+        let bus = TestBus::start().await;
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_in_thread = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            finished_in_thread.store(true, Ordering::SeqCst);
+        });
+        let capture = capture_without_worker(
+            bus.connect().await,
+            "/org/freedesktop/portal/desktop/session/1_1/drop_join",
+            true,
+            true,
+            true,
+            Some(worker),
+        );
+        drop(capture);
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "Drop must join the finished worker thread"
+        );
+    }
+
+    /// 无测试钩子时，无帧等待上限就是 ScreenCast 默认超时。
+    #[test]
+    fn frame_wait_timeout_defaults_to_screencast_timeout() {
+        assert_eq!(frame_wait_timeout(), SCREENCAST_TIMEOUT);
     }
 }

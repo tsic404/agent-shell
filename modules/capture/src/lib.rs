@@ -1360,6 +1360,26 @@ mod tests {
         assert!(store.get_restore_token().is_none());
     }
 
+    #[test]
+    fn captured_frame_pixels_returns_frame_only_for_pixel_variant() {
+        let frame = Frame {
+            data: vec![0, 0, 0, 0],
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: PixelFormat::Bgrx,
+        };
+        let pixels = CapturedFrame::Pixels(frame);
+        assert!(
+            pixels.pixels().is_some(),
+            "pixel variant must expose its frame"
+        );
+
+        // PNG 落盘路径不内联像素：由调用方按需解码，pixels() 返回 None。
+        let png = CapturedFrame::Png(std::path::PathBuf::from("/tmp/x.png"));
+        assert!(png.pixels().is_none(), "png variant must not expose pixels");
+    }
+
     /// portal 探测预算 = 3s、端到端截止 = 4s：两者都必须小于 C-154 的 5s
     /// 单条命令默认预算，并为进程启动与 RPC 往返留余量；也远小于旧行为叠加的
     /// 2×SCREENSHOT_TIMEOUT + SCREENCAST_TIMEOUT（≈27.8s）与旧的 15s 交互预算。

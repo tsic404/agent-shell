@@ -176,3 +176,22 @@ mod tests {
         assert_eq!(DdeMajor::Unknown.label(), "unknown");
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_family_resolves_to_none() {
+        let version = DdeVersion::from_probes([(
+            "display".to_string(),
+            "org.deepin.dde.Display1".to_string(),
+        )]);
+        assert_eq!(
+            version.resolved_name("display"),
+            Some("org.deepin.dde.Display1")
+        );
+        assert_eq!(version.resolved_name("audio"), None);
+        assert_eq!(DdeVersion::default().resolved_count(), 0);
+    }
+}

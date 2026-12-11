@@ -337,4 +337,41 @@ mod tests {
             "持闸门时同一 stub 路径的并发写与执行仍命中 ETXTBSY"
         );
     }
+
+    #[test]
+    fn path_lookup_constructors_use_the_flatpak_binary() {
+        assert_eq!(FlatpakClient::new().bin, PathBuf::from("flatpak"));
+        assert_eq!(FlatpakClient::default().bin, PathBuf::from("flatpak"));
+        assert_eq!(
+            FlatpakClient::with_bin(PathBuf::from("/tmp/fake-flatpak")).bin,
+            PathBuf::from("/tmp/fake-flatpak")
+        );
+    }
+
+    #[tokio::test]
+    async fn non_executable_binary_is_a_spawn_error_not_backend_unavailable() {
+        // 文件存在但不可执行：后端「在位执行失败」，不得报成缺后端（exit 2）。
+        let sandbox = Sandbox::new().await;
+        let bin = sandbox.path().join("flatpak");
+        std::fs::write(&bin, "not a script").expect("write plain file");
+        let err = FlatpakClient::with_bin(bin)
+            .list_flatpaks()
+            .await
+            .expect_err("non-executable binary must fail");
+        assert!(
+            !matches!(err, AgentShellError::BackendUnavailable(_)),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("flatpak spawn"), "{err}");
+    }
+
+    #[test]
+    fn text_file_busy_is_detected_by_error_kind_only() {
+        assert!(is_text_file_busy(&std::io::Error::from(
+            ErrorKind::ExecutableFileBusy
+        )));
+        assert!(!is_text_file_busy(&std::io::Error::from(
+            ErrorKind::PermissionDenied
+        )));
+    }
 }

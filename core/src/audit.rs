@@ -1159,4 +1159,251 @@ mod tests {
             "新记录不得与旧分段混写或重复"
         );
     }
+
+    /// `at` 只保存路径，不创建父目录；`new` 才负责建目录。
+    #[test]
+    fn at_keeps_given_path_and_defers_directory_creation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let anchor = dir.path().join("state").join("audit.jsonl");
+        let logger = AuditLogger::at(&anchor);
+        assert_eq!(logger.path(), anchor.as_path());
+        assert!(
+            !anchor.parent().expect("parent").exists(),
+            "at 不得创建父目录"
+        );
+
+        AuditLogger::new(&anchor);
+        assert!(
+            anchor.parent().expect("parent").is_dir(),
+            "new 必须创建审计目录"
+        );
+    }
+
+    /// 父路径是普通文件时分段创建必然失败：只告警、不 panic、不落任何文件。
+    #[test]
+    fn log_under_uncreatable_directory_is_silent_and_leaves_no_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker");
+        let logger = AuditLogger::at(blocker.join("audit.jsonl"));
+
+        logger.log("agent-a", "op.lost", "allow", false);
+
+        assert!(logger.files().is_empty(), "创建失败不得留下分段");
+        assert!(logger.read_all().is_empty(), "创建失败后没有可读记录");
+        assert_eq!(
+            std::fs::read(&blocker).expect("read blocker"),
+            b"not a directory",
+            "创建失败不得改写阻塞文件"
+        );
+    }
+
+    /// 分段被外部删除后不复用脱离路径的 inode：下一条记录落到新分段。
+    #[test]
+    fn externally_removed_segment_is_replaced_instead_of_reused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logger = AuditLogger::new(dir.path().join("audit.jsonl"));
+        logger.log("agent-a", "op.before", "allow", false);
+        let removed = logger.files().remove(0);
+        std::fs::remove_file(&removed).expect("remove segment");
+
+        logger.log("agent-a", "op.after", "deny", true);
+
+        let files = logger.files();
+        assert_eq!(files.len(), 1, "应另起一个新分段: {files:?}");
+        assert_ne!(files[0], removed, "不得复用已删除路径的 inode");
+        let entries = logger.read_all();
+        assert_eq!(entries.len(), 1, "旧分段已删除，只剩新记录");
+        assert_eq!(entries[0].op, "op.after");
+        assert!(entries[0].result);
+    }
+
+    /// 不可读的分段被跳过，同目录内其他分段照常读出。
+    #[test]
+    fn read_all_skips_unreadable_segment_but_keeps_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let anchor = dir.path().join("audit.jsonl");
+        let readable = dir
+            .path()
+            .join(format!("audit.jsonl.p1-{}", "1".repeat(32)));
+        let blocked = dir
+            .path()
+            .join(format!("audit.jsonl.p2-{}", "2".repeat(32)));
+        std::fs::write(&readable, sample_record("agent-a", "op.readable")).expect("seed readable");
+        std::fs::write(&blocked, sample_record("agent-b", "op.blocked")).expect("seed blocked");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let logger = AuditLogger::at(&anchor);
+        assert_eq!(logger.files().len(), 2, "不可读分段仍会被枚举");
+        let entries = logger.read_all();
+        assert_eq!(entries.len(), 1, "不可读分段只丢自己");
+        assert_eq!(entries[0].op, "op.readable");
+
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+    }
+
+    /// 没有文件名的锚点无法匹配分段名：不枚举目录，直接返回已收集的主日志。
+    #[test]
+    fn audit_files_returns_nothing_for_anchor_without_file_name() {
+        assert!(audit_files(Path::new("/")).is_empty());
+        assert!(audit_files(Path::new("..")).is_empty());
+    }
+
+    /// 只有 `<锚点名>.p<pid>-<32 位十六进制>` 才被认作分段。
+    #[test]
+    fn is_process_file_accepts_only_pid_and_hex_token_shape() {
+        let token = "0".repeat(32);
+        let good = format!("audit.jsonl.p42-{token}");
+        assert!(is_process_file(&good, "audit.jsonl"));
+        assert!(!is_process_file(&good, "other.jsonl"), "锚点名必须匹配");
+        assert!(
+            !is_process_file("audit.jsonl.p42", "audit.jsonl"),
+            "缺少随机量"
+        );
+        assert!(
+            !is_process_file(&format!("audit.jsonl.p-{token}"), "audit.jsonl"),
+            "pid 为空"
+        );
+        assert!(
+            !is_process_file(&format!("audit.jsonl.p4x-{token}"), "audit.jsonl"),
+            "pid 非数字"
+        );
+        assert!(
+            !is_process_file(
+                &format!("audit.jsonl.p42-{}", "0".repeat(31)),
+                "audit.jsonl"
+            ),
+            "随机量长度不对"
+        );
+        assert!(
+            !is_process_file(
+                &format!("audit.jsonl.p42-{}", "g".repeat(32)),
+                "audit.jsonl"
+            ),
+            "随机量非十六进制"
+        );
+    }
+
+    /// 空白行与无换行的末行都不产生记录。
+    #[test]
+    fn parse_complete_lines_skips_blank_and_unterminated_lines() {
+        let mut blob = b"\n   \n".to_vec();
+        blob.extend_from_slice(&sample_record("agent-a", "op.one"));
+        blob.extend_from_slice(b"{\"agent_id\":\"torn");
+
+        let entries = parse_complete_lines(&blob);
+
+        assert_eq!(entries.len(), 1, "只解析完整且非空的行");
+        assert_eq!(entries[0].op, "op.one");
+    }
+
+    /// 审计目录存在但不可写：分段创建失败只告警，不 panic、不落文件。
+    #[test]
+    fn log_into_read_only_directory_is_silent_and_leaves_no_segment() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).expect("create state dir");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod 500");
+        let logger = AuditLogger::at(state.join("audit.jsonl"));
+
+        logger.log("agent-a", "op.lost", "allow", false);
+
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
+            .expect("restore permissions");
+        assert!(logger.files().is_empty(), "创建失败不得留下分段");
+        assert!(logger.read_all().is_empty());
+    }
+
+    /// 环境变量用例共享进程环境，串行化避免互相污染。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 临时设置（`None` = 清除）环境变量，返回旧值供恢复。
+    fn swap_env(key: &str, value: Option<&Path>) -> Option<std::ffi::OsString> {
+        let old = std::env::var_os(key);
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+        old
+    }
+
+    fn restore_env(key: &str, old: Option<std::ffi::OsString>) {
+        match old {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+    }
+
+    /// `XDG_STATE_HOME` 非空时状态目录落在其下。
+    #[test]
+    fn state_dir_prefers_non_empty_xdg_state_home() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = swap_env("XDG_STATE_HOME", Some(dir.path()));
+        let resolved = state_dir();
+        restore_env("XDG_STATE_HOME", old);
+
+        assert_eq!(resolved, dir.path().join("agent-shell"));
+    }
+
+    /// `XDG_STATE_HOME` 为空或未设置时落到 `~/.local/state/agent-shell`。
+    #[test]
+    fn state_dir_falls_back_to_home_when_xdg_state_home_is_unset_or_empty() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = swap_env("XDG_STATE_HOME", Some(Path::new("")));
+        let empty = state_dir();
+        std::env::remove_var("XDG_STATE_HOME");
+        let unset = state_dir();
+        restore_env("XDG_STATE_HOME", old);
+
+        let expected = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local")
+            .join("state")
+            .join("agent-shell");
+        assert_eq!(empty, expected, "空值按未设置处理");
+        assert_eq!(unset, expected);
+    }
+
+    /// 默认审计锚点位于状态目录下。
+    #[test]
+    fn default_path_is_state_dir_audit_jsonl() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(AuditLogger::default_path(), state_dir().join("audit.jsonl"));
+    }
+
+    /// `XDG_CONFIG_HOME` 非空时配置目录落在其下。
+    #[test]
+    fn config_dir_prefers_non_empty_xdg_config_home() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = swap_env("XDG_CONFIG_HOME", Some(dir.path()));
+        let resolved = config_dir();
+        restore_env("XDG_CONFIG_HOME", old);
+
+        assert_eq!(resolved, dir.path().join("agent-shell"));
+    }
+
+    /// `XDG_CONFIG_HOME` 为空或未设置时落到 `~/.config/agent-shell`。
+    #[test]
+    fn config_dir_falls_back_to_home_when_xdg_config_home_is_unset_or_empty() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = swap_env("XDG_CONFIG_HOME", Some(Path::new("")));
+        let empty = config_dir();
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let unset = config_dir();
+        restore_env("XDG_CONFIG_HOME", old);
+
+        let expected = dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+            .join("agent-shell");
+        assert_eq!(empty, expected, "空值按未设置处理");
+        assert_eq!(unset, expected);
+    }
 }

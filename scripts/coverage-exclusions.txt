@@ -1,0 +1,28 @@
+# AC-123 排除申报：按文件或文件模式列出，类别与理由逐项说明。
+# 排除项同时从分子和分母移除；未被列出的生产文件一律计入分母。
+
+# 测试专用：workspace 验收/集成测试 crate 与各成员 tests/ 目录（非隔离单测）。
+tests/**
+**/tests/**
+
+# 测试专用：仅由 `#[cfg(test)] mod tests;` 装载的用例文件与测试夹具。
+router/src/executor/tests.rs
+router/src/test_support.rs
+
+# 测试专用：仅测试模块引用的夹具（沙箱与 fork 串行化）。
+daemon/src/test_support.rs
+components/shortcut/src/testsupport.rs
+
+# 测试专用：可执行示例（area_smoke 等），不是交付入口。
+**/examples/**
+
+# 构建工具：build/ 下为构建脚本源码，不随交付产物运行。
+build/**
+
+# 生成代码：treeland 私有协议由 wayland-scanner 生成，归属上游协议定义。
+**/protocol_gen.rs
+
+# 测试专用：新增单测夹具（私有 bus / 环境作用域 / 进程内假 daemon），只由
+# `#[cfg(test)]` 模块装载。
+cli/src/test_support.rs
+components/a11y/src/testsupport.rs

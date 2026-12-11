@@ -13,6 +13,9 @@ pub mod component;
 pub mod semantic_locator;
 pub mod tree;
 
+#[cfg(test)]
+mod testsupport;
+
 use agent_shell_core::error::Result;
 use agent_shell_core::types::SemanticTarget;
 use async_trait::async_trait;

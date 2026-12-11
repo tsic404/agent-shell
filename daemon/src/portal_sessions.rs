@@ -217,4 +217,104 @@ mod tests {
         assert!(iso.ends_with('Z'));
         assert_eq!(iso.len(), 20);
     }
+
+    #[test]
+    fn token_store_failure_is_logged_not_panicking() {
+        // 状态目录是普通文件：save 必然失败，TokenStore 包装只记日志。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state-file");
+        std::fs::write(&state, "not a directory").expect("write file");
+        let mgr = PortalSessionManager::new(state);
+        let store: &dyn agent_shell_capture::TokenStore = &mgr;
+        // 持久化失败只记日志（TokenStore 无返回通道）；内存态仍按 set 更新。
+        store.save_restore_token(Some("token".into()));
+        store.save_restore_token(None);
+        assert!(mgr.set_token("screencast", "x".into(), 2).is_err());
+        assert_eq!(mgr.get_token(SCREENCAST_SESSION_KIND).as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn load_reads_back_sessions_from_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = PortalSessionManager::new(dir.path().to_path_buf());
+        mgr.set_token("screencast", "persisted".into(), 2)
+            .expect("persist token");
+        let reloaded = PortalSessionManager::new(dir.path().to_path_buf());
+        assert_eq!(
+            reloaded.get_token("screencast").as_deref(),
+            Some("persisted")
+        );
+        let sessions = reloaded.list_sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].persist_mode, 2);
+    }
+
+    #[test]
+    fn load_ignores_corrupt_sessions_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sessions.json"), "{not json").expect("write corrupt file");
+        let mgr = PortalSessionManager::new(dir.path().to_path_buf());
+
+        assert!(
+            mgr.list_sessions().is_empty(),
+            "损坏的 sessions.json 不得阻止启动"
+        );
+        assert_eq!(mgr.get_token("screencast"), None);
+    }
+
+    #[test]
+    fn token_store_reads_back_only_the_screencast_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = PortalSessionManager::new(dir.path().to_path_buf());
+        let store: &dyn agent_shell_capture::TokenStore = &mgr;
+
+        assert_eq!(store.get_restore_token(), None, "初始没有 restore_token");
+        store.save_restore_token(Some("sc-token".into()));
+        assert_eq!(store.get_restore_token().as_deref(), Some("sc-token"));
+
+        mgr.set_token("remotedesktop", "rd-token".into(), 2)
+            .expect("persist other kind");
+        assert_eq!(
+            store.get_restore_token().as_deref(),
+            Some("sc-token"),
+            "其他会话种类不得串到 ScreenCast"
+        );
+
+        let raw = std::fs::read_to_string(dir.path().join("sessions.json")).expect("read sessions");
+        let file: SessionsFile = serde_json::from_str(&raw).expect("parse sessions.json");
+        assert_eq!(file.sessions["screencast"].restore_token, "sc-token");
+        assert_eq!(file.sessions["screencast"].persist_mode, 2);
+    }
+
+    #[test]
+    fn token_store_clear_removes_the_screencast_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = PortalSessionManager::new(dir.path().to_path_buf());
+        let store: &dyn agent_shell_capture::TokenStore = &mgr;
+
+        store.save_restore_token(Some("tok".into()));
+        store.save_restore_token(None);
+
+        assert_eq!(store.get_restore_token(), None, "清除后不得再读到 token");
+        assert!(mgr.list_sessions().is_empty(), "不得残留会话条目");
+    }
+
+    #[test]
+    fn token_store_clear_failure_still_clears_memory_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = dir.path().join("state-file");
+        std::fs::write(&state, "not a directory").expect("write file");
+        let mgr = PortalSessionManager::new(state);
+        let store: &dyn agent_shell_capture::TokenStore = &mgr;
+
+        store.save_restore_token(Some("tok".into()));
+        assert_eq!(store.get_restore_token().as_deref(), Some("tok"));
+        store.save_restore_token(None);
+
+        assert_eq!(
+            store.get_restore_token(),
+            None,
+            "持久化失败也必须清除内存态，避免继续使用失效 token"
+        );
+    }
 }

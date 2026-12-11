@@ -207,3 +207,400 @@ impl<T> MapErrDbus<T> for zbus::Result<T> {
         self.map_err(|e| AgentShellError::DBus(format!("UPower {what}: {e}")))
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_shell_core::component::ComponentHealth;
+    use std::sync::{Arc, Mutex};
+
+    /// 进程环境在测试间共享：改动 env 的用例串行并恢复。
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct EnvScope {
+        _guard: tokio::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvScope {
+        async fn new(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let guard = ENV_LOCK.lock().await;
+            let saved: Vec<(&'static str, Option<std::ffi::OsString>)> = vars
+                .iter()
+                .map(|(key, _)| (*key, std::env::var_os(key)))
+                .collect();
+            for (key, value) in vars {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self {
+                _guard: guard,
+                saved,
+            }
+        }
+    }
+
+    impl Drop for EnvScope {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("bus");
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address=unix:path={}", socket.display()))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for power tests");
+            let mut stdout = child.stdout.take().expect("piped stdout");
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 1];
+            while let Ok(1) = stdout.read(&mut buf) {
+                if buf[0] == b'\n' {
+                    break;
+                }
+                bytes.push(buf[0]);
+            }
+            let addr = String::from_utf8(bytes).expect("UTF-8 address");
+            assert!(addr.starts_with("unix:"), "{addr:?}");
+            Self {
+                addr,
+                child,
+                _dir: dir,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    async fn claim(conn: &zbus::Connection, name: &str) {
+        conn.request_name(zbus::names::WellKnownName::try_from(name).unwrap())
+            .await
+            .expect("claim bus name");
+    }
+
+    const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+    const UPOWER_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+
+    #[derive(Default)]
+    struct Login1Record {
+        suspend: usize,
+        hibernate: usize,
+        power_off: usize,
+        interactive: Vec<bool>,
+    }
+
+    struct MockLogin1 {
+        record: Arc<Mutex<Login1Record>>,
+        can_suspend: bool,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl MockLogin1 {
+        fn suspend(&self, interactive: bool) -> zbus::fdo::Result<()> {
+            let mut record = self.record.lock().unwrap();
+            record.suspend += 1;
+            record.interactive.push(interactive);
+            Ok(())
+        }
+
+        fn hibernate(&self, interactive: bool) -> zbus::fdo::Result<()> {
+            let mut record = self.record.lock().unwrap();
+            record.hibernate += 1;
+            record.interactive.push(interactive);
+            Ok(())
+        }
+
+        fn power_off(&self, interactive: bool) -> zbus::fdo::Result<()> {
+            let mut record = self.record.lock().unwrap();
+            record.power_off += 1;
+            record.interactive.push(interactive);
+            Ok(())
+        }
+
+        fn can_suspend(&self) -> zbus::fdo::Result<String> {
+            if self.can_suspend {
+                Ok("yes".into())
+            } else {
+                Err(zbus::fdo::Error::Failed("cannot suspend".into()))
+            }
+        }
+
+        fn can_hibernate(&self) -> zbus::fdo::Result<String> {
+            Ok("yes".into())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct UpowerProps {
+        percentage: f64,
+        state: u32,
+        is_present: bool,
+        time_to_empty: i64,
+        time_to_full: i64,
+    }
+
+    struct MockUpower {
+        props: Arc<Mutex<UpowerProps>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.UPower.Device")]
+    impl MockUpower {
+        #[zbus(property)]
+        fn percentage(&self) -> f64 {
+            self.props.lock().unwrap().percentage
+        }
+
+        #[zbus(property)]
+        fn state(&self) -> u32 {
+            self.props.lock().unwrap().state
+        }
+
+        #[zbus(property)]
+        fn is_present(&self) -> bool {
+            self.props.lock().unwrap().is_present
+        }
+
+        #[zbus(property)]
+        fn time_to_empty(&self) -> i64 {
+            self.props.lock().unwrap().time_to_empty
+        }
+
+        #[zbus(property)]
+        fn time_to_full(&self) -> i64 {
+            self.props.lock().unwrap().time_to_full
+        }
+    }
+
+    async fn component_on(bus: &TestBus) -> UPowerComponent {
+        UPowerComponent {
+            conn: bus.connect().await,
+            available: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_connects_to_configured_system_bus() {
+        let bus = TestBus::start();
+        let _env = EnvScope::new(&[("DBUS_SYSTEM_BUS_ADDRESS", Some(bus.addr.as_str()))]).await;
+        let power = UPowerComponent::new().await.expect("connect");
+        assert_eq!(power.name(), "upower-power");
+        assert_eq!(power.component_type(), ComponentType::Power);
+        assert!(power.is_available());
+    }
+
+    #[tokio::test]
+    async fn health_is_healthy_when_upower_reports_a_battery() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                UPOWER_PATH,
+                MockUpower {
+                    props: Arc::new(Mutex::new(UpowerProps {
+                        percentage: 55.5,
+                        state: 2,
+                        is_present: true,
+                        time_to_empty: 3_600,
+                        time_to_full: 0,
+                    })),
+                },
+            )
+            .await
+            .expect("register upower");
+        claim(&server, "org.freedesktop.UPower").await;
+        let _env = EnvScope::new(&[("DBUS_SYSTEM_BUS_ADDRESS", Some(bus.addr.as_str()))]).await;
+        let power = UPowerComponent::new().await.expect("connect");
+        assert_eq!(power.health().await, ComponentHealth::Healthy);
+    }
+
+    #[tokio::test]
+    async fn health_degrades_with_per_supply_detail() {
+        // UPower 缺失但 login1 可达。
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                LOGIN1_PATH,
+                MockLogin1 {
+                    record: Arc::new(Mutex::new(Login1Record::default())),
+                    can_suspend: true,
+                },
+            )
+            .await
+            .expect("register login1");
+        claim(&server, "org.freedesktop.login1").await;
+        let power = component_on(&bus).await;
+        let health = power.health().await;
+        let ComponentHealth::Degraded(message) = health else {
+            panic!("missing UPower must degrade, got {health:?}");
+        };
+        assert_eq!(message, "UPower unreachable; login1 OK");
+
+        // 两者都缺失。
+        let empty = TestBus::start();
+        let power = component_on(&empty).await;
+        let health = power.health().await;
+        let ComponentHealth::Degraded(message) = health else {
+            panic!("missing both must degrade, got {health:?}");
+        };
+        assert!(message.contains("login1/UPower unreachable"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn session_actions_are_forwarded_interactively() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let record = Arc::new(Mutex::new(Login1Record::default()));
+        server
+            .object_server()
+            .at(
+                LOGIN1_PATH,
+                MockLogin1 {
+                    record: Arc::clone(&record),
+                    can_suspend: true,
+                },
+            )
+            .await
+            .expect("register login1");
+        claim(&server, "org.freedesktop.login1").await;
+        let power = component_on(&bus).await;
+
+        power.suspend().await.expect("suspend");
+        power.hibernate().await.expect("hibernate");
+        power.power_off().await.expect("power off");
+        let record = record.lock().unwrap();
+        assert_eq!(
+            (record.suspend, record.hibernate, record.power_off),
+            (1, 1, 1)
+        );
+        assert_eq!(
+            record.interactive,
+            vec![true, true, true],
+            "L4 actions must request polkit interaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn battery_status_reports_absent_charging_and_discharging() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let props = Arc::new(Mutex::new(UpowerProps {
+            percentage: 0.0,
+            state: 0,
+            is_present: false,
+            time_to_empty: 0,
+            time_to_full: 0,
+        }));
+        server
+            .object_server()
+            .at(
+                UPOWER_PATH,
+                MockUpower {
+                    props: Arc::clone(&props),
+                },
+            )
+            .await
+            .expect("register upower");
+        claim(&server, "org.freedesktop.UPower").await;
+        let power = component_on(&bus).await;
+
+        let absent = power.get_battery_status().await.expect("absent battery");
+        assert_eq!(absent.percentage, 0.0);
+        assert!(!absent.charging);
+        assert!(!absent.is_present);
+        assert_eq!(absent.time_to_empty, None);
+        assert_eq!(absent.time_to_full, None);
+
+        *props.lock().unwrap() = UpowerProps {
+            percentage: 55.5,
+            state: 1,
+            is_present: true,
+            time_to_empty: 3_600,
+            time_to_full: 0,
+        };
+        let charging = power.get_battery_status().await.expect("charging");
+        assert_eq!(charging.percentage, 55.5);
+        assert!(charging.charging);
+        assert!(charging.is_present);
+        assert_eq!(charging.time_to_empty, Some(3_600));
+        assert_eq!(charging.time_to_full, None);
+
+        *props.lock().unwrap() = UpowerProps {
+            percentage: 20.0,
+            state: 2,
+            is_present: true,
+            time_to_empty: 0,
+            time_to_full: 7_200,
+        };
+        let discharging = power.get_battery_status().await.expect("discharging");
+        assert!(!discharging.charging);
+        assert_eq!(discharging.time_to_empty, None);
+        assert_eq!(discharging.time_to_full, Some(7_200));
+    }
+
+    #[tokio::test]
+    async fn generic_component_rejects_lock_and_logout() {
+        let bus = TestBus::start();
+        let power = component_on(&bus).await;
+        let err = power.lock_screen().await.expect_err("no lock interface");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("requires a DE wrapper"), "{err}");
+
+        let err = power.logout().await.expect_err("no logout interface");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("session manager"), "{err}");
+    }
+
+    #[test]
+    fn property_errors_are_prefixed_with_component_and_property() {
+        // 构造完整 zbus 错误成本高于收益；这里只验证 trait 的 message 前缀路径。
+        let io = zbus::Error::InputOutput(Arc::new(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )));
+        let mapped = Err::<i32, _>(io).map_errdbus("Percentage").unwrap_err();
+        let AgentShellError::DBus(message) = mapped else {
+            panic!("expected DBus error, got {mapped:?}");
+        };
+        assert!(message.contains("UPower Percentage"), "{message}");
+    }
+}

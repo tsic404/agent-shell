@@ -580,4 +580,464 @@ mod tests {
             "got: {err:?}"
         );
     }
+
+    /// 构造全部 EWMH 原子值已知的原子集（值即其序号，便于在测试里
+    /// 精确构造 `_NET_WM_STATE` 列表，无需真实 X 连接）。
+    fn atoms() -> EwmhAtoms {
+        EwmhAtoms {
+            _NET_CLIENT_LIST: 1,
+            _NET_CLIENT_LIST_STACKING: 2,
+            _NET_ACTIVE_WINDOW: 3,
+            _NET_CURRENT_DESKTOP: 4,
+            _NET_NUMBER_OF_DESKTOPS: 5,
+            _NET_DESKTOP_NAMES: 6,
+            _NET_DESKTOP_GEOMETRY: 7,
+            _NET_DESKTOP_VIEWPORT: 8,
+            _NET_WORKAREA: 9,
+            _NET_SUPPORTED: 10,
+            _NET_SUPPORTING_WM_CHECK: 11,
+            _NET_CLOSE_WINDOW: 12,
+            _NET_MOVERESIZE_WINDOW: 13,
+            _NET_WM_NAME: 14,
+            _NET_WM_STATE: 15,
+            _NET_WM_STATE_MAXIMIZED_VERT: 16,
+            _NET_WM_STATE_MAXIMIZED_HORZ: 17,
+            _NET_WM_STATE_HIDDEN: 18,
+            _NET_WM_STATE_FULLSCREEN: 19,
+            _NET_WM_STATE_ABOVE: 20,
+            _NET_WM_DESKTOP: 21,
+            _NET_WM_WINDOW_TYPE: 22,
+            _NET_WM_WINDOW_TYPE_NORMAL: 23,
+            _NET_WM_WINDOW_TYPE_DIALOG: 24,
+            _NET_WM_WINDOW_TYPE_DOCK: 25,
+            _NET_WM_WINDOW_TYPE_DESKTOP: 26,
+            _NET_WM_WINDOW_TYPE_MENU: 27,
+            _NET_WM_WINDOW_TYPE_TOOLTIP: 28,
+            _NET_WM_WINDOW_TYPE_SPLASH: 29,
+            _NET_WM_WINDOW_TYPE_UTILITY: 30,
+            _NET_WM_WINDOW_TYPE_NOTIFICATION: 31,
+            _NET_WM_PID: 32,
+            UTF8_STRING: 33,
+            WM_CLASS: 34,
+        }
+    }
+
+    #[test]
+    fn states_from_atoms_maps_each_state_bit() {
+        let a = atoms();
+        assert_eq!(states_from_atoms(&[], &a), vec![WindowState::Normal]);
+        assert_eq!(
+            states_from_atoms(&[a._NET_WM_STATE_HIDDEN], &a),
+            vec![WindowState::Minimized]
+        );
+        assert_eq!(
+            states_from_atoms(&[a._NET_WM_STATE_MAXIMIZED_VERT], &a),
+            vec![WindowState::Maximized]
+        );
+        // 纵向或横向任意一个最大化位即归一化为 Maximized。
+        assert_eq!(
+            states_from_atoms(&[a._NET_WM_STATE_MAXIMIZED_HORZ], &a),
+            vec![WindowState::Maximized]
+        );
+        assert_eq!(
+            states_from_atoms(&[a._NET_WM_STATE_FULLSCREEN], &a),
+            vec![WindowState::FullScreen]
+        );
+    }
+
+    #[test]
+    fn states_from_atoms_keeps_state_order_and_above_is_not_a_state() {
+        let a = atoms();
+        assert_eq!(
+            states_from_atoms(
+                &[
+                    a._NET_WM_STATE_HIDDEN,
+                    a._NET_WM_STATE_FULLSCREEN,
+                    a._NET_WM_STATE_MAXIMIZED_VERT,
+                ],
+                &a
+            ),
+            vec![
+                WindowState::Minimized,
+                WindowState::Maximized,
+                WindowState::FullScreen
+            ]
+        );
+        // _NET_WM_STATE_ABOVE 只影响 keep_above，不产生窗口状态。
+        assert_eq!(
+            states_from_atoms(&[a._NET_WM_STATE_ABOVE], &a),
+            vec![WindowState::Normal]
+        );
+    }
+
+    // ---- EWMH 读写与请求（真实 X server：Xvfb / XWayland）----
+
+    use x11rb::connection::{Connection as _, RequestConnection as _};
+    use x11rb::protocol::xproto::{
+        AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    fn live_compositor() -> Option<X11Compositor> {
+        X11Compositor::new().ok()
+    }
+
+    fn new_window(display: &X11DisplayServer, x: i16, y: i16, width: u16, height: u16) -> u32 {
+        let win = display.connection().generate_id().unwrap();
+        display
+            .connection()
+            .create_window(
+                24,
+                win,
+                display.root_window(),
+                x,
+                y,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().background_pixel(0xffffff),
+            )
+            .unwrap();
+        display.connection().map_window(win).unwrap();
+        let _ = display.connection().flush();
+        display.sync().unwrap();
+        win
+    }
+
+    fn set_cardinals(display: &X11DisplayServer, window: u32, property: u32, values: &[u32]) {
+        display
+            .connection()
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::CARDINAL,
+                values,
+            )
+            .unwrap();
+        let _ = display.connection().flush();
+    }
+
+    fn set_windows(display: &X11DisplayServer, window: u32, property: u32, values: &[u32]) {
+        display
+            .connection()
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::WINDOW,
+                values,
+            )
+            .unwrap();
+        let _ = display.connection().flush();
+    }
+
+    fn set_text(display: &X11DisplayServer, window: u32, property: u32, value: &str) {
+        display
+            .connection()
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                property,
+                AtomEnum::STRING,
+                value.as_bytes(),
+            )
+            .unwrap();
+        let _ = display.connection().flush();
+    }
+
+    fn window_id(native: &str) -> WindowId {
+        WindowId {
+            native_id: native.to_string(),
+            de_type: DesktopEnvironment::X11Generic,
+        }
+    }
+
+    #[tokio::test]
+    async fn list_windows_reads_stacking_order_and_metadata() {
+        let Some(compositor) = live_compositor() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let display = compositor.display.clone();
+        let w1 = new_window(&display, 0, 0, 100, 80);
+        let w2 = new_window(&display, 120, 0, 100, 80);
+        set_text(&display, w1, display.atoms().WM_CLASS, "Firefox\0Firefox\0");
+        display
+            .connection()
+            .change_property8(
+                PropMode::REPLACE,
+                w1,
+                display.atoms()._NET_WM_NAME,
+                display.atoms().UTF8_STRING,
+                "Docs".as_bytes(),
+            )
+            .unwrap();
+        set_cardinals(&display, w1, display.atoms()._NET_WM_PID, &[4242]);
+        set_cardinals(&display, w1, display.atoms()._NET_WM_DESKTOP, &[1]);
+        set_windows(
+            &display,
+            display.root_window(),
+            display.atoms()._NET_CLIENT_LIST_STACKING,
+            &[w2, w1],
+        );
+        display.sync().unwrap();
+
+        let windows = compositor.list_windows().await.expect("windows");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].id.native_id, format!("0x{w2:x}"));
+        assert_eq!(windows[0].stacking_order, 0);
+        assert_eq!(windows[1].id.native_id, format!("0x{w1:x}"));
+        assert_eq!(windows[1].stacking_order, 1);
+        assert_eq!(windows[1].title, "Docs");
+        assert_eq!(windows[1].app_id, "Firefox");
+        assert_eq!(windows[1].pid, 4242);
+        assert_eq!(
+            windows[1]
+                .workspace_id
+                .as_ref()
+                .map(|w| w.native_id.as_str()),
+            Some("1")
+        );
+        assert_eq!(
+            windows[1].geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 80
+            }
+        );
+
+        // 无 stacking 属性时回退 _NET_CLIENT_LIST。
+        display
+            .connection()
+            .delete_property(
+                display.root_window(),
+                display.atoms()._NET_CLIENT_LIST_STACKING,
+            )
+            .unwrap();
+        set_windows(
+            &display,
+            display.root_window(),
+            display.atoms()._NET_CLIENT_LIST,
+            &[w1],
+        );
+        display.sync().unwrap();
+        let fallback = compositor.list_windows().await.expect("fallback windows");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id.native_id, format!("0x{w1:x}"));
+
+        display.connection().destroy_window(w1).unwrap();
+        display.connection().destroy_window(w2).unwrap();
+        let _ = display.connection().flush();
+    }
+
+    #[tokio::test]
+    async fn active_window_and_window_info_lookup() {
+        let Some(compositor) = live_compositor() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let display = compositor.display.clone();
+        let win = new_window(&display, 5, 6, 200, 100);
+        set_text(&display, win, display.atoms().WM_CLASS, "Term\0Term\0");
+        set_windows(
+            &display,
+            display.root_window(),
+            display.atoms()._NET_ACTIVE_WINDOW,
+            &[win],
+        );
+        display.sync().unwrap();
+
+        let active = compositor
+            .get_active_window()
+            .await
+            .expect("active")
+            .expect("some window");
+        assert_eq!(active.id.native_id, format!("0x{win:x}"));
+        assert_eq!(active.app_id, "Term");
+
+        let info = compositor
+            .get_window_info(&window_id(&format!("0x{win:x}")))
+            .await
+            .expect("window info");
+        assert_eq!(info.title, "");
+        assert_eq!(info.app_id, "Term");
+
+        let err = compositor
+            .get_window_info(&window_id("not-hex"))
+            .await
+            .map(|_| ())
+            .expect_err("invalid id");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)));
+
+        set_windows(
+            &display,
+            display.root_window(),
+            display.atoms()._NET_ACTIVE_WINDOW,
+            &[0],
+        );
+        assert!(compositor
+            .get_active_window()
+            .await
+            .expect("none")
+            .is_none());
+
+        display.connection().destroy_window(win).unwrap();
+        let _ = display.connection().flush();
+    }
+
+    #[tokio::test]
+    async fn workspaces_and_monitors_follow_ewmh_and_randr() {
+        let Some(compositor) = live_compositor() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let display = compositor.display.clone();
+        let root = display.root_window();
+        set_cardinals(
+            &display,
+            root,
+            display.atoms()._NET_NUMBER_OF_DESKTOPS,
+            &[3],
+        );
+        set_cardinals(&display, root, display.atoms()._NET_CURRENT_DESKTOP, &[1]);
+        let names = "One\0Two\0Three\0";
+        display
+            .connection()
+            .change_property8(
+                PropMode::REPLACE,
+                root,
+                display.atoms()._NET_DESKTOP_NAMES,
+                display.atoms().UTF8_STRING,
+                names.as_bytes(),
+            )
+            .unwrap();
+        display.sync().unwrap();
+
+        let workspaces = compositor.list_workspaces().await.expect("workspaces");
+        assert_eq!(workspaces.len(), 3);
+        assert_eq!(workspaces[0].name, "One");
+        assert_eq!(workspaces[1].name, "Two");
+        assert!(!workspaces[0].is_active);
+        assert!(workspaces[1].is_active);
+        assert_eq!(workspaces[2].number, 3);
+
+        compositor
+            .activate_workspace(&WorkspaceId {
+                native_id: "2".into(),
+                de_type: DesktopEnvironment::X11Generic,
+            })
+            .await
+            .expect("activate workspace");
+        let err = compositor
+            .activate_workspace(&WorkspaceId {
+                native_id: "not-a-number".into(),
+                de_type: DesktopEnvironment::X11Generic,
+            })
+            .await
+            .map(|_| ())
+            .expect_err("invalid workspace id");
+        assert!(matches!(err, AgentShellError::Other(_)));
+
+        let monitors = compositor.list_monitors().await.expect("monitors");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].name, "PRIMARY");
+        assert!(monitors[0].is_primary);
+        assert!(monitors[0].geometry.width > 0);
+        assert!(monitors[0].geometry.height > 0);
+    }
+
+    #[tokio::test]
+    async fn window_operations_send_requests() {
+        let Some(compositor) = live_compositor() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let display = compositor.display.clone();
+        let win = new_window(&display, 0, 0, 100, 100);
+        let id = window_id(&format!("0x{win:x}"));
+
+        compositor.move_window(&id, 40, 50).await.expect("move");
+        compositor
+            .resize_window(&id, 300, 200)
+            .await
+            .expect("resize");
+        compositor
+            .set_window_geometry(
+                &id,
+                Rect {
+                    x: 7,
+                    y: 8,
+                    width: 320,
+                    height: 240,
+                },
+            )
+            .await
+            .expect("set geometry");
+        compositor.maximize_window(&id).await.expect("maximize");
+        compositor.minimize_window(&id).await.expect("minimize");
+        compositor.close_window(&id).await.expect("close");
+        compositor
+            .move_window_to_workspace(
+                &id,
+                &WorkspaceId {
+                    native_id: "1".into(),
+                    de_type: DesktopEnvironment::X11Generic,
+                },
+            )
+            .await
+            .expect("move to workspace");
+
+        display.connection().destroy_window(win).unwrap();
+        let _ = display.connection().flush();
+    }
+
+    #[tokio::test]
+    async fn focus_times_out_without_window_manager() {
+        let Some(compositor) = live_compositor() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let display = compositor.display.clone();
+        let win = new_window(&display, 0, 0, 100, 100);
+        let id = window_id(&format!("0x{win:x}"));
+        // 无 WM 时 EWMH 聚焦请求无人执行，回读确认必须报超时而不是静默成功。
+        let err = compositor
+            .focus_window(&id)
+            .await
+            .map(|_| ())
+            .expect_err("no WM to confirm focus");
+        assert!(matches!(err, AgentShellError::Timeout(_)), "got {err:?}");
+
+        display.connection().destroy_window(win).unwrap();
+        let _ = display.connection().flush();
+    }
+
+    #[tokio::test]
+    async fn capabilities_reflect_extension_probe() {
+        let Some(compositor) = live_compositor() else {
+            eprintln!("skipped: no X11 display available");
+            return;
+        };
+        let caps = compositor.capabilities();
+        assert!(caps.window_management);
+        assert!(caps.workspace_management);
+        assert!(caps.monitor_layout);
+        assert!(caps.native_capture);
+        assert!(!caps.window_events);
+        assert!(!caps.effects_control);
+        assert_eq!(
+            compositor.health().await,
+            ComponentHealth::Healthy,
+            "EWMH + XTest available under the test X server"
+        );
+        assert!(
+            compositor.subscribe().await.is_err(),
+            "no compositor-level event stream on X11"
+        );
+    }
 }

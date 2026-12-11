@@ -1643,6 +1643,20 @@ mod tests {
         assert!(resolve_target(&json!({"title": "Terminal"}), &windows).is_err());
     }
 
+    /// 模糊档零命中要落空并继续尝试下一档，最终按未命中报错（不静默取首个）。
+    #[test]
+    fn resolve_target_falls_through_unmatched_fuzzy_selectors() {
+        let windows = vec![window_entry("w1", "Terminal", "kitty", 10)];
+        let err = resolve_target(&json!({"title": "zzz", "pid": 9999}), &windows)
+            .expect_err("neither fuzzy selector matches")
+            .render();
+        assert!(
+            err.contains("window not found: title=\"zzz\", pid=9999"),
+            "{err}"
+        );
+        assert!(err.contains("[w1] Terminal"), "{err}");
+    }
+
     /// 错误行只引用 stderr 末段：多行日志折叠为单行，且只保留最后几行。
     #[tokio::test]
     async fn stderr_text_keeps_only_the_tail() {
@@ -1843,6 +1857,1711 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "probe plus fallback must be bounded: {elapsed:?}"
+        );
+    }
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    enum Reply {
+        Result(Value),
+        Error { code: i32, message: String },
+        Lines(Vec<String>),
+        Raw(String),
+        Silent,
+        Close,
+    }
+
+    impl Reply {
+        fn result(value: Value) -> Self {
+            Self::Result(value)
+        }
+
+        fn error(code: i32, message: &str) -> Self {
+            Self::Error {
+                code,
+                message: message.to_string(),
+            }
+        }
+    }
+
+    type Responder = Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>;
+
+    /// 本地假 daemon：逐行读 JSON-RPC、记录请求、按闭包应答。
+    struct FakeDaemon {
+        dir: PathBuf,
+        path: PathBuf,
+        requests: Arc<std::sync::Mutex<Vec<Value>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeDaemon {
+        fn start<F>(tag: &str, responder: F) -> Self
+        where
+            F: Fn(&str, &Value) -> Reply + Send + Sync + 'static,
+        {
+            let dir = probe_dir(tag);
+            let path = dir.join("agent-shell.sock");
+            let listener = UnixListener::bind(&path).expect("bind fake daemon socket");
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let responder: Responder = Arc::new(responder);
+
+            let worker_requests = Arc::clone(&requests);
+            let worker_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || loop {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                };
+                if worker_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                serve_connection(stream, &responder, &worker_requests);
+            });
+
+            Self {
+                dir,
+                path,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.requests.lock().expect("requests").clone()
+        }
+
+        fn methods(&self) -> Vec<String> {
+            self.requests()
+                .iter()
+                .map(|request| request["method"].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+
+        fn last_request(&self) -> Value {
+            self.requests()
+                .pop()
+                .expect("fake daemon received no request")
+        }
+    }
+
+    impl Drop for FakeDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.path);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn serve_connection(
+        stream: UnixStream,
+        responder: &Responder,
+        requests: &std::sync::Mutex<Vec<Value>>,
+    ) {
+        let mut writer = match stream.try_clone() {
+            Ok(writer) => writer,
+            Err(_) => return,
+        };
+        let reader = BufReader::new(stream);
+        for line in reader.lines() {
+            let Ok(line) = line else { return };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let method_name = request["method"].as_str().unwrap_or_default().to_string();
+            requests.lock().expect("requests").push(request.clone());
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            match responder(&method_name, &request) {
+                Reply::Result(result) => {
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id, "result": result})
+                    );
+                }
+                Reply::Error { code, message } => {
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": code, "message": message },
+                        })
+                    );
+                }
+                Reply::Lines(lines) => {
+                    for line in lines {
+                        let _ = writer.write_all(line.as_bytes());
+                        let _ = writer.write_all(b"\n");
+                    }
+                }
+                Reply::Raw(raw) => {
+                    let _ = writer.write_all(raw.as_bytes());
+                    let _ = writer.flush();
+                    return;
+                }
+                Reply::Silent => {}
+                Reply::Close => return,
+            }
+            let _ = writer.flush();
+        }
+    }
+
+    async fn connect(daemon: &FakeDaemon) -> DaemonConnection {
+        DaemonConnection::connect_socket(daemon.path())
+            .await
+            .expect("connect fake daemon")
+    }
+
+    /// 预置连接的 server：绕过按环境变量选端点，直接驱动工具执行层。
+    async fn server_with(daemon: &FakeDaemon) -> AgentShellMcpServer {
+        AgentShellMcpServer {
+            conn: Mutex::new(Some(connect(daemon).await)),
+        }
+    }
+
+    fn window_json() -> Value {
+        json!({
+            "native_id": "0x1",
+            "title": "Editor",
+            "app_id": "kate",
+            "pid": 42,
+            "x": 0, "y": 0, "width": 800, "height": 600,
+            "workspace": "1", "stacking_order": 1,
+            "states": [], "window_type": "Normal", "keep_above": false
+        })
+    }
+
+    fn request_for(daemon: &FakeDaemon, method_name: &str) -> Value {
+        daemon
+            .requests()
+            .into_iter()
+            .find(|request| request["method"] == method_name)
+            .unwrap_or_else(|| panic!("no request for {method_name}"))
+    }
+
+    /// 连接复用：请求帧完整，通知行被跳过，result 原样返回。
+    #[tokio::test]
+    async fn connection_call_skips_notifications_and_returns_result() {
+        let daemon = FakeDaemon::start("call-roundtrip", |_method, request| {
+            let id = request["id"].clone();
+            Reply::Lines(vec![
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "events.notify",
+                    "params": {"event": "WindowOpened"}
+                })
+                .to_string(),
+                json!({"jsonrpc": "2.0", "id": id, "result": {"windows": []}}).to_string(),
+            ])
+        });
+        let mut conn = connect(&daemon).await;
+
+        let value = conn
+            .call(method::WINDOWS_LIST, json!({ "filter": "kate" }))
+            .await
+            .expect("call succeeds after notification");
+        assert_eq!(value, json!({"windows": []}));
+
+        let request = daemon.last_request();
+        assert_eq!(request["jsonrpc"], "2.0");
+        assert_eq!(request["id"], 1);
+        assert_eq!(request["method"], "windows.list");
+        assert_eq!(request["params"]["filter"], "kate");
+    }
+
+    /// 远程方法错误保留 daemon 的 code（C-013 投影不变量）。
+    #[tokio::test]
+    async fn connection_call_maps_remote_error_code() {
+        let daemon = FakeDaemon::start("call-error", |_method, _request| {
+            Reply::error(1003, "window gone")
+        });
+        let mut conn = connect(&daemon).await;
+
+        let error = conn
+            .call(method::WINDOW_OP, json!({}))
+            .await
+            .expect_err("remote error must fail the call");
+        match &error {
+            CallError::Rpc { code, message } => {
+                assert_eq!(*code, 1003);
+                assert_eq!(message, "window gone");
+            }
+            other => panic!("expected rpc error, got {}", other.render()),
+        }
+        assert_eq!(error.render(), "RPC error 1003: window gone");
+    }
+
+    /// 响应 id 不符、畸形行与空结果都必须成为带端点的传输层错误。
+    #[tokio::test]
+    async fn connection_call_rejects_protocol_violations() {
+        let mismatched = FakeDaemon::start("call-mismatch", |_method, _request| {
+            Reply::Lines(vec![
+                json!({"jsonrpc": "2.0", "id": 99, "result": {}}).to_string()
+            ])
+        });
+        let mut conn = connect(&mismatched).await;
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("mismatched id must fail");
+        assert!(
+            error.render().contains("response id mismatch"),
+            "{}",
+            error.render()
+        );
+
+        let garbled = FakeDaemon::start("call-garbled", |_method, _request| {
+            Reply::Lines(vec!["not json".into()])
+        });
+        let mut conn = connect(&garbled).await;
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("garbled line must fail");
+        assert!(
+            error.render().contains("malformed response line"),
+            "{}",
+            error.render()
+        );
+
+        let empty = FakeDaemon::start("call-empty", |_method, request| {
+            let id = request["id"].clone();
+            Reply::Lines(vec![json!({"jsonrpc": "2.0", "id": id}).to_string()])
+        });
+        let mut conn = connect(&empty).await;
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("result-less response must fail");
+        assert!(
+            error.render().contains("empty result"),
+            "{}",
+            error.render()
+        );
+    }
+
+    /// 对端提前关闭：错误指认端点，并带 DaemonUnavailable 码。
+    #[tokio::test]
+    async fn connection_close_reports_endpoint_and_unavailable_code() {
+        let daemon = FakeDaemon::start("call-close", |_method, _request| Reply::Close);
+        let mut conn = connect(&daemon).await;
+
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("closed peer must fail");
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::DaemonUnavailable as i32);
+                assert!(
+                    message.contains(&format!("socket {}", daemon.path().display())),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("closed the connection before responding"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+    }
+
+    /// 半截行（EOF 无换行）同样按传输层错误处理。
+    #[tokio::test]
+    async fn connection_call_reports_truncated_line() {
+        let daemon = FakeDaemon::start("call-truncated", |_method, _request| {
+            Reply::Raw("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":".to_string())
+        });
+        let mut conn = connect(&daemon).await;
+
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("truncated line must fail");
+        assert!(
+            matches!(error, CallError::Transport { .. }),
+            "{}",
+            error.render()
+        );
+    }
+
+    /// 错误应答也证明对端在读在写：probe 视为可应答。
+    #[tokio::test]
+    async fn probe_accepts_rpc_error_response() {
+        let daemon = FakeDaemon::start("probe-error", |_method, _request| {
+            Reply::error(RpcErrorCode::MethodNotFound as i32, "method not found")
+        });
+        let mut conn = connect(&daemon).await;
+        assert!(
+            conn.probe(Duration::from_secs(1)).await,
+            "an error response still proves the peer responds"
+        );
+    }
+
+    /// 错误文本辅助：空 stderr 不追加分隔符；派生形态提示单实例锁根因。
+    #[test]
+    fn error_helpers_keep_messages_single_line_and_actionable() {
+        assert_eq!(with_stderr("base".into(), ""), "base");
+        assert_eq!(
+            with_stderr("base".into(), "boom"),
+            "base; daemon stderr: boom"
+        );
+
+        let spawned = no_response_error("spawned /bin/agent-shell-daemon", true, "daemon.ping");
+        assert_eq!(
+            spawned.render(),
+            format!(
+                "RPC error {}: no response from spawned /bin/agent-shell-daemon within {}s for \
+                 daemon.ping; a spawned daemon waits up to 30s on the session single-instance \
+                 lock when a resident daemon holds it — point AGENT_SHELL_SOCKET at the resident \
+                 endpoint to reuse it",
+                RpcErrorCode::BackendError as i32,
+                RESPONSE_TIMEOUT.as_secs()
+            )
+        );
+        let socket = no_response_error(
+            "socket /run/user/1000/agent-shell.sock",
+            false,
+            "daemon.ping",
+        );
+        assert!(!socket.render().contains("single-instance lock"));
+    }
+
+    /// map_tool：单步工具的 method 与参数逐项核对（含 Null 转发语义）。
+    #[test]
+    fn map_tool_forwards_every_single_step_tool() {
+        let cases: Vec<(&str, Value, &str, Value)> = vec![
+            ("daemon_status", json!({}), "daemon.status", json!({})),
+            (
+                "ime_set_engine",
+                json!({"engine": "pinyin"}),
+                "ime.engine.set",
+                json!({"engine": "pinyin"}),
+            ),
+            (
+                "ime_type",
+                json!({"text": "你好"}),
+                "ime.type",
+                json!({"text": "你好"}),
+            ),
+            (
+                "set_brightness",
+                json!({"value": 42}),
+                "brightness.set",
+                json!({"value": 42}),
+            ),
+            ("file_picker", json!({}), "file.pick", json!({})),
+            (
+                "file_trash",
+                json!({"path": "/tmp/a"}),
+                "file.trash",
+                json!({"path": "/tmp/a"}),
+            ),
+            (
+                "default_app_get",
+                json!({"mime": "text/plain"}),
+                "mime.get",
+                json!({"mime": "text/plain"}),
+            ),
+            (
+                "default_app_set",
+                json!({"mime": "text/plain", "app": "kate"}),
+                "mime.set",
+                json!({"mime": "text/plain", "app": "kate"}),
+            ),
+            ("bluetooth_scan", json!({}), "bluetooth.scan", json!({})),
+            ("list_timers", json!({}), "timer.list", json!({})),
+        ];
+        for (tool, args, expected_method, expected_params) in cases {
+            let (method_name, params) = AgentShellMcpServer::map_tool(tool, &args)
+                .unwrap_or_else(|e| panic!("{tool}: {e}"))
+                .unwrap_or_else(|| panic!("{tool} must map to a single RPC"));
+            assert_eq!(method_name, expected_method, "{tool}");
+            assert_eq!(params, expected_params, "{tool}");
+        }
+
+        let (method_name, params) = AgentShellMcpServer::map_tool("list_windows", &json!({}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(method_name, "windows.list");
+        assert_eq!(params, json!({"filter": null, "workspace": null}));
+    }
+
+    /// 单步工具经 server.rpc 真正到达 daemon，并复用同一条连接。
+    #[tokio::test]
+    async fn execute_tool_dispatches_single_step_tools_over_one_connection() {
+        let daemon = FakeDaemon::start(
+            "execute-single",
+            |method_name, _request| match method_name {
+                "daemon.status" => Reply::result(json!({"running": true})),
+                "timer.list" => Reply::result(json!({"timers": []})),
+                other => panic!("unexpected method {other}"),
+            },
+        );
+        let server = server_with(&daemon).await;
+
+        assert_eq!(
+            server
+                .execute_tool("daemon_status", &json!({}))
+                .await
+                .expect("daemon_status"),
+            json!({"running": true})
+        );
+        assert_eq!(
+            server
+                .execute_tool("list_timers", &json!({}))
+                .await
+                .expect("list_timers"),
+            json!({"timers": []})
+        );
+        assert_eq!(daemon.methods(), vec!["daemon.status", "timer.list"]);
+        assert!(
+            server.conn.lock().await.is_some(),
+            "successful calls keep the connection cached"
+        );
+    }
+
+    /// focus_window：先列表按 app_id 解析，再发 windows.op focus。
+    #[tokio::test]
+    async fn execute_focus_window_resolves_and_sends_focus() {
+        let daemon =
+            FakeDaemon::start("execute-focus", |method_name, _request| match method_name {
+                "windows.list" => Reply::result(json!({"windows": [window_json()]})),
+                "windows.op" => Reply::result(json!({"ok": true})),
+                other => panic!("unexpected method {other}"),
+            });
+        let server = server_with(&daemon).await;
+
+        let result = server
+            .execute_tool("focus_window", &json!({"app_id": "kate"}))
+            .await
+            .expect("focus_window");
+        assert_eq!(result, json!({"ok": true}));
+        let op = request_for(&daemon, "windows.op");
+        assert_eq!(op["params"]["op"], "focus");
+        assert_eq!(op["params"]["target"], "0x1");
+    }
+
+    /// 空选择条件是参数非法：先于任何 RPC 失败。
+    #[tokio::test]
+    async fn execute_focus_window_rejects_empty_selector_before_rpc() {
+        let daemon = FakeDaemon::start("execute-focus-empty", |_method, _request| {
+            Reply::result(json!({}))
+        });
+        let server = server_with(&daemon).await;
+
+        let error = server
+            .execute_tool("focus_window", &json!({}))
+            .await
+            .expect_err("missing selector must fail");
+        assert!(
+            error.render().contains("focus_window requires one of"),
+            "{}",
+            error.render()
+        );
+        assert!(daemon.methods().is_empty());
+    }
+
+    /// wait_for_window：命中即返回窗口；0ms 预算对空列表立即超时。
+    #[tokio::test]
+    async fn execute_wait_for_window_reports_found_and_timeout() {
+        let found = FakeDaemon::start("execute-wait-found", |_method, _request| {
+            Reply::result(json!({"windows": [window_json()]}))
+        });
+        let server = server_with(&found).await;
+        let result = server
+            .execute_tool("wait_for_window", &json!({"app_id": "kate"}))
+            .await
+            .expect("wait_for_window");
+        assert_eq!(result["found"], true);
+        assert_eq!(result["app_id"], "kate");
+        assert_eq!(result["window"]["native_id"], "0x1");
+
+        let empty = FakeDaemon::start("execute-wait-timeout", |_method, _request| {
+            Reply::result(json!({"windows": []}))
+        });
+        let server = server_with(&empty).await;
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kate", "timeout_ms": 0}),
+            )
+            .await
+            .expect("wait_for_window");
+        assert_eq!(result["found"], false);
+        assert_eq!(result["timeout_ms"], 0);
+    }
+
+    /// click_element：唯一命中触发动作；零命中走坐标兜底；多命中报歧义。
+    #[tokio::test]
+    async fn execute_click_element_actions_fallbacks_and_ambiguity() {
+        let single =
+            FakeDaemon::start(
+                "execute-click-single",
+                |method_name, _request| match method_name {
+                    "a11y.query" => Reply::result(json!({
+                        "count": 1,
+                        "elements": [{
+                            "bus_name": "org.kde.kate",
+                            "path": "/org/a11y/atspi/accessible/1",
+                            "name": "Save",
+                            "role": "push button",
+                            "role_code": 43,
+                            "states": 0
+                        }]
+                    })),
+                    "a11y.action" => Reply::result(json!({"dispatched": true})),
+                    other => panic!("unexpected method {other}"),
+                },
+            );
+        let server = server_with(&single).await;
+        let result = server
+            .execute_tool("click_element", &json!({"role": "button", "name": "Save"}))
+            .await
+            .expect("click_element");
+        assert_eq!(result, json!({"dispatched": true}));
+        let action = request_for(&single, "a11y.action");
+        assert_eq!(action["params"]["path"], "/org/a11y/atspi/accessible/1");
+        assert_eq!(action["params"]["bus"], "org.kde.kate");
+
+        let empty =
+            FakeDaemon::start(
+                "execute-click-fallback",
+                |method_name, _request| match method_name {
+                    "a11y.query" => Reply::result(json!({"count": 0, "elements": []})),
+                    "input.send" => Reply::result(json!({"backend": "libei"})),
+                    other => panic!("unexpected method {other}"),
+                },
+            );
+        let server = server_with(&empty).await;
+        server
+            .execute_tool(
+                "click_element",
+                &json!({"name": "Go", "fallback_coordinate": [10, 20]}),
+            )
+            .await
+            .expect("coordinate fallback");
+        let click = request_for(&empty, "input.send");
+        assert_eq!(click["params"]["kind"], "click");
+        assert_eq!(
+            click["params"]["payload"],
+            json!({"button": "left", "at": [10, 20]})
+        );
+
+        let ambiguous = FakeDaemon::start("execute-click-ambiguous", |_method, _request| {
+            Reply::result(json!({
+                "count": 2,
+                "elements": [
+                    {"name": "Save", "role": "push button", "path": "/a"},
+                    {"name": "Save", "role": "push button", "path": "/b"}
+                ]
+            }))
+        });
+        let server = server_with(&ambiguous).await;
+        let error = server
+            .execute_tool("click_element", &json!({"name": "Save"}))
+            .await
+            .expect_err("two matches must be ambiguous");
+        let message = error.render();
+        assert!(message.contains("ambiguous"), "{message}");
+        assert!(
+            message.contains("/a") && message.contains("/b"),
+            "{message}"
+        );
+
+        let missing_selector =
+            FakeDaemon::start("execute-click-noselector", |_method, _request| {
+                Reply::result(json!({}))
+            });
+        let server = server_with(&missing_selector).await;
+        let error = server
+            .execute_tool("click_element", &json!({}))
+            .await
+            .expect_err("role/name are required");
+        assert!(
+            error.render().contains("requires `role` and/or `name`"),
+            "{}",
+            error.render()
+        );
+    }
+
+    /// click_element：无障碍查询失败时，坐标兜底仍可执行。
+    #[tokio::test]
+    async fn execute_click_element_falls_back_when_a11y_unavailable() {
+        let daemon =
+            FakeDaemon::start(
+                "execute-click-a11y-down",
+                |method_name, _request| match method_name {
+                    "a11y.query" => Reply::error(1002, "a11y bus unavailable"),
+                    "input.send" => Reply::result(json!({"backend": "libei"})),
+                    other => panic!("unexpected method {other}"),
+                },
+            );
+        let server = server_with(&daemon).await;
+        server
+            .execute_tool(
+                "click_element",
+                &json!({"role": "button", "fallback_coordinate": [1, 2]}),
+            )
+            .await
+            .expect("fallback click");
+        assert_eq!(
+            request_for(&daemon, "input.send")["params"]["payload"]["at"],
+            json!([1, 2])
+        );
+    }
+
+    /// screenshot 工具按 target 选择器构造截图参数。
+    #[tokio::test]
+    async fn execute_screenshot_forwards_capture_scope() {
+        let daemon =
+            FakeDaemon::start(
+                "execute-screenshot",
+                |method_name, _request| match method_name {
+                    "screenshot.capture" => {
+                        Reply::result(json!({"width": 800, "height": 600, "path": "/tmp/shot.ppm"}))
+                    }
+                    other => panic!("unexpected method {other}"),
+                },
+            );
+        let server = server_with(&daemon).await;
+
+        let result = server
+            .execute_tool("screenshot", &json!({"target": "window", "window": "42"}))
+            .await
+            .expect("screenshot");
+        assert_eq!(result["width"], 800);
+        let capture = request_for(&daemon, "screenshot.capture");
+        assert_eq!(capture["params"]["window"], "42");
+        assert!(capture["params"]["area"].is_null());
+        assert!(
+            capture["params"]["output_path"]
+                .as_str()
+                .is_some_and(|path| path.starts_with("/tmp/agent-shell-mcp-")),
+            "{capture}"
+        );
+    }
+
+    /// 未知工具是本地错误，不触达 daemon。
+    #[tokio::test]
+    async fn execute_tool_rejects_unknown_tool_locally() {
+        let daemon = FakeDaemon::start("execute-unknown", |_method, _request| {
+            Reply::result(json!({}))
+        });
+        let server = server_with(&daemon).await;
+
+        let error = server
+            .execute_tool("frobnicate", &json!({}))
+            .await
+            .expect_err("unknown tool must fail");
+        assert_eq!(error.render(), "unknown tool: frobnicate");
+        assert!(daemon.methods().is_empty());
+    }
+
+    /// 传输层失败后连接槽被清空，下次调用重建连接。
+    #[tokio::test]
+    async fn rpc_drops_transport_failures_from_the_connection_slot() {
+        let daemon = FakeDaemon::start("rpc-drop", |_method, _request| Reply::Close);
+        let server = server_with(&daemon).await;
+
+        let error = server
+            .rpc("daemon.status", json!({}))
+            .await
+            .expect_err("closed peer");
+        assert!(error.is_transport(), "{}", error.render());
+        assert!(
+            server.conn.lock().await.is_none(),
+            "transport failures must drop the cached connection"
+        );
+    }
+
+    /// `AgentShellMcpServer::new` 初始无连接，`Default` 与之一致。
+    #[tokio::test]
+    async fn server_starts_without_a_connection() {
+        let server = AgentShellMcpServer::new();
+        assert!(server.conn.lock().await.is_none());
+        let server = AgentShellMcpServer::default();
+        assert!(server.conn.lock().await.is_none());
+    }
+
+    /// click_element 无兜底时的失败面：a11y 不可达、零命中、缺 path、动作失败。
+    #[tokio::test]
+    async fn execute_click_element_without_fallback_reports_errors() {
+        let unavailable = FakeDaemon::start("execute-click-unavailable", |_method, _request| {
+            Reply::error(
+                RpcErrorCode::BackendUnavailable as i32,
+                "a11y bus unavailable",
+            )
+        });
+        let server = server_with(&unavailable).await;
+        let error = server
+            .execute_tool("click_element", &json!({"role": "button"}))
+            .await
+            .expect_err("a11y failure without fallback must propagate");
+        match &error {
+            CallError::Rpc { code, .. } => {
+                assert_eq!(*code, RpcErrorCode::BackendUnavailable as i32)
+            }
+            other => panic!("expected rpc error, got {}", other.render()),
+        }
+
+        let empty =
+            FakeDaemon::start(
+                "execute-click-empty",
+                |method_name, _request| match method_name {
+                    "a11y.query" => Reply::result(json!({"elements": []})),
+                    other => panic!("unexpected method {other}"),
+                },
+            );
+        let server = server_with(&empty).await;
+        let error = server
+            .execute_tool("click_element", &json!({"name": "Go"}))
+            .await
+            .expect_err("zero matches without fallback must fail");
+        let message = error.render();
+        assert!(message.contains("a11y element not found"), "{message}");
+        assert!(message.contains("fallback_coordinate"), "{message}");
+
+        let missing_path = FakeDaemon::start("execute-click-nopath", |_method, _request| {
+            Reply::result(json!({"elements": [{"name": "Save", "role": "push button"}]}))
+        });
+        let server = server_with(&missing_path).await;
+        let error = server
+            .execute_tool("click_element", &json!({"name": "Save"}))
+            .await
+            .expect_err("element without path must fail");
+        assert!(
+            error.render().contains("missing path"),
+            "{}",
+            error.render()
+        );
+
+        let action_failed =
+            FakeDaemon::start("execute-click-action-failed", |method_name, _request| {
+                match method_name {
+                    "a11y.query" => Reply::result(json!({
+                        "elements": [{"name": "Save", "path": "/p", "bus_name": "org.kde.kate"}]
+                    })),
+                    "a11y.action" => {
+                        Reply::error(RpcErrorCode::BackendError as i32, "action failed")
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            });
+        let server = server_with(&action_failed).await;
+        let error = server
+            .execute_tool("click_element", &json!({"name": "Save"}))
+            .await
+            .expect_err("action failure without fallback must propagate");
+        match &error {
+            CallError::Rpc { code, message } => {
+                assert_eq!(*code, RpcErrorCode::BackendError as i32);
+                assert_eq!(message, "action failed");
+            }
+            other => panic!("expected rpc error, got {}", other.render()),
+        }
+    }
+
+    /// windows.list 的载荷畸形时 focus_window 必须报传输层错误而非静默空列表。
+    #[tokio::test]
+    async fn execute_focus_window_rejects_malformed_list_payload() {
+        let daemon = FakeDaemon::start("execute-focus-malformed", |_method, _request| {
+            Reply::result(json!({"windows": "not-an-array"}))
+        });
+        let server = server_with(&daemon).await;
+
+        let error = server
+            .execute_tool("focus_window", &json!({"app_id": "kate"}))
+            .await
+            .expect_err("malformed list must fail");
+        assert!(
+            error.render().contains("malformed windows.list response"),
+            "{}",
+            error.render()
+        );
+    }
+
+    /// wait_for_window 缺少 app_id 是参数非法：先于任何 RPC 失败。
+    #[tokio::test]
+    async fn execute_wait_for_window_requires_app_id() {
+        let daemon = FakeDaemon::start("execute-wait-noappid", |_method, _request| {
+            Reply::result(json!({}))
+        });
+        let server = server_with(&daemon).await;
+
+        let error = server
+            .execute_tool("wait_for_window", &json!({}))
+            .await
+            .expect_err("missing app_id must fail");
+        assert!(
+            error.render().contains("missing required param: app_id"),
+            "{}",
+            error.render()
+        );
+        assert!(daemon.methods().is_empty());
+    }
+
+    /// 轮询窗口出现：首轮空、次轮命中，期间按上限短睡。
+    #[tokio::test]
+    async fn execute_wait_for_window_polls_until_a_window_appears() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        let daemon = FakeDaemon::start("execute-wait-poll", move |_method, _request| {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::result(json!({"windows": []}))
+            } else {
+                Reply::result(json!({"windows": [window_json()]}))
+            }
+        });
+        let server = server_with(&daemon).await;
+
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kate", "timeout_ms": 1_000}),
+            )
+            .await
+            .expect("poll until found");
+        assert_eq!(result["found"], true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    /// subscribe_events 未给 events 键：与空数组同义，订阅全部。
+    #[test]
+    fn map_tool_subscribe_events_without_events_subscribes_all() {
+        let (method_name, params) = AgentShellMcpServer::map_tool("subscribe_events", &json!({}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(method_name, "events.subscribe");
+        assert_eq!(params["filter"], Value::Null);
+    }
+
+    /// 截图选择器缺省为全屏；非字符串 target 必须报错而非静默忽略。
+    #[test]
+    fn screenshot_params_defaults_to_screen_and_rejects_non_string_target() {
+        let params = screenshot_params(&json!({})).unwrap();
+        assert!(params["window"].is_null());
+        assert!(params["area"].is_null());
+        assert!(params["output_path"].as_str().is_some());
+
+        assert!(screenshot_params(&json!({"target": 5})).is_err());
+    }
+
+    /// 区域分量必须落在 32 位像素域且为整数。
+    #[test]
+    fn parse_area_rejects_out_of_range_and_non_integer_components() {
+        assert!(parse_area(&json!({"area": [0, 0, 1, 2_147_483_648i64]})).is_err());
+        assert!(parse_area(&json!({"area": [0, 0, 1, "x"]})).is_err());
+        assert!(parse_area(&json!({"area": "0,0,1,1"})).is_err());
+    }
+
+    /// 兜底坐标必须是两个整数。
+    #[test]
+    fn fallback_coordinate_rejects_non_integer_components() {
+        assert!(parse_fallback_coordinate(&json!({"fallback_coordinate": [1, "x"]})).is_err());
+        assert!(parse_fallback_coordinate(&json!({"fallback_coordinate": ["x", 1]})).is_err());
+    }
+
+    // ---- 端点选择与连接建立 ----
+
+    /// 环境变量跨测试共享：改写它们的测试必须先取这把锁。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 改写进程环境变量并在离开作用域时恢复原值。
+    struct ScopedEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// 环境变量跨测试共享：改写它们的测试必须先取这把锁。
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 显式端点原样读取；空白值等同于未设置（`is_blank` 判据）。
+    #[test]
+    fn socket_endpoint_reads_the_environment_and_treats_blank_as_unset() {
+        let _lock = env_lock();
+        {
+            let _guard = ScopedEnv::set("AGENT_SHELL_SOCKET", "/run/user/1000/explicit.sock");
+            assert_eq!(
+                socket_endpoint(),
+                Some(PathBuf::from("/run/user/1000/explicit.sock"))
+            );
+        }
+        {
+            let _guard = ScopedEnv::set("AGENT_SHELL_SOCKET", "   ");
+            assert_eq!(socket_endpoint(), None, "whitespace-only endpoint is unset");
+        }
+        {
+            let _guard = ScopedEnv::set("AGENT_SHELL_SOCKET", "");
+            assert_eq!(socket_endpoint(), None, "empty endpoint is unset");
+        }
+    }
+
+    /// 有显式端点时直连该实例，错误信息里的端点就是连接目标。
+    #[tokio::test]
+    async fn connect_uses_the_explicit_endpoint_from_the_environment() {
+        let _lock = env_lock();
+        let daemon = FakeDaemon::start("connect-explicit", |method_name, _request| {
+            assert_eq!(method_name, method::DAEMON_STATUS);
+            Reply::result(json!({"running": true}))
+        });
+        let _guard = ScopedEnv::set("AGENT_SHELL_SOCKET", daemon.path());
+
+        let mut conn = DaemonConnection::connect()
+            .await
+            .expect("explicit endpoint must be reachable");
+        assert_eq!(
+            conn.endpoint,
+            format!("socket {}", daemon.path().display()),
+            "endpoint description must name the explicit socket"
+        );
+        assert_eq!(
+            conn.call(method::DAEMON_STATUS, json!({}))
+                .await
+                .expect("call over the explicit endpoint"),
+            json!({"running": true})
+        );
+    }
+
+    /// 默认入口：常驻端点应答 `daemon.ping` 时直接复用，不派生瞬态 daemon。
+    #[tokio::test]
+    async fn default_entry_adopts_a_responding_resident_endpoint() {
+        let daemon =
+            FakeDaemon::start("default-adopt", |method_name, _request| match method_name {
+                "daemon.ping" => Reply::result(json!({"pong": true})),
+                "daemon.status" => Reply::result(json!({"running": true})),
+                other => panic!("unexpected method {other}"),
+            });
+
+        let mut conn = DaemonConnection::connect_default_at(Some(daemon.path()))
+            .await
+            .expect("responding resident endpoint must be adopted");
+        assert_eq!(
+            conn.endpoint,
+            format!("socket {}", daemon.path().display()),
+            "a responding resident endpoint is used as-is"
+        );
+        assert!(
+            daemon.methods().iter().any(|m| m == method::DAEMON_PING),
+            "readiness must be proven by a daemon.ping round trip: {:?}",
+            daemon.methods()
+        );
+        assert_eq!(
+            conn.call(method::DAEMON_STATUS, json!({}))
+                .await
+                .expect("adopted connection stays usable"),
+            json!({"running": true})
+        );
+    }
+
+    /// 未设显式端点时走默认入口：`$XDG_RUNTIME_DIR/agent-shell.sock` 应答即复用。
+    #[tokio::test]
+    async fn default_entry_uses_the_resident_endpoint_from_xdg_runtime_dir() {
+        let _lock = env_lock();
+        let daemon = FakeDaemon::start("default-xdg", |method_name, _request| match method_name {
+            "daemon.ping" => Reply::result(json!({"pong": true})),
+            "daemon.status" => Reply::result(json!({"running": true})),
+            other => panic!("unexpected method {other}"),
+        });
+        let _endpoint = ScopedEnv::unset("AGENT_SHELL_SOCKET");
+        let _runtime_dir = ScopedEnv::set("XDG_RUNTIME_DIR", &daemon.dir);
+        assert_eq!(
+            agent_shell_rpc::endpoint::resident_socket_path().as_deref(),
+            Some(daemon.path()),
+            "the resident endpoint must resolve inside the runtime dir"
+        );
+
+        let mut conn = DaemonConnection::connect()
+            .await
+            .expect("resident endpoint must be adopted without spawning");
+        assert_eq!(conn.endpoint, format!("socket {}", daemon.path().display()));
+        assert_eq!(
+            conn.call(method::DAEMON_STATUS, json!({}))
+                .await
+                .expect("adopted connection stays usable"),
+            json!({"running": true})
+        );
+    }
+
+    /// 显式端点连不上：报 1001 并指认路径，同时给出可操作提示；不回退派生。
+    #[tokio::test]
+    async fn connect_socket_reports_unreachable_endpoint_with_actionable_hint() {
+        let dir = probe_dir("connect-missing");
+        let missing = dir.join("absent.sock");
+
+        let error = match DaemonConnection::connect_socket(&missing).await {
+            Ok(_) => panic!("missing socket must fail"),
+            Err(error) => error,
+        };
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::DaemonUnavailable as i32);
+                assert!(
+                    message.contains(&format!(
+                        "cannot connect to daemon socket {}",
+                        missing.display()
+                    )),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("AGENT_SHELL_SOCKET names the resident endpoint"),
+                    "the failure must say how to change the endpoint: {message}"
+                );
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 首次 `rpc` 调用建立连接并留在槽里复用（懒连接）。
+    #[tokio::test]
+    async fn rpc_opens_the_daemon_connection_on_first_use() {
+        let _lock = env_lock();
+        let daemon = FakeDaemon::start("rpc-lazy-connect", |_method, _request| {
+            Reply::result(json!({"timers": 3}))
+        });
+        let _guard = ScopedEnv::set("AGENT_SHELL_SOCKET", daemon.path());
+        let server = AgentShellMcpServer::new();
+        assert!(server.conn.lock().await.is_none(), "no connection up front");
+
+        assert_eq!(
+            server
+                .rpc(method::TIMER_LIST, json!({}))
+                .await
+                .expect("lazy connect"),
+            json!({"timers": 3})
+        );
+        assert_eq!(daemon.methods(), vec![method::TIMER_LIST]);
+        assert!(
+            server.conn.lock().await.is_some(),
+            "the established connection must be cached"
+        );
+    }
+
+    // ---- 帧读写失败映射 ----
+
+    enum WriterFailure {
+        Write,
+        Flush,
+    }
+
+    struct FailureWriter {
+        failure: WriterFailure,
+    }
+
+    impl tokio::io::AsyncWrite for FailureWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            match self.failure {
+                WriterFailure::Write => std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe on write",
+                ))),
+                WriterFailure::Flush => std::task::Poll::Ready(Ok(buf.len())),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.failure {
+                WriterFailure::Write => std::task::Poll::Ready(Ok(())),
+                WriterFailure::Flush => std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe on flush",
+                ))),
+            }
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FailureReader;
+
+    impl tokio::io::AsyncRead for FailureReader {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset while reading",
+            )))
+        }
+    }
+
+    /// 无子进程的合成连接：只驱动 `call` 的帧读写路径。
+    fn synthetic_connection<W>(
+        writer: W,
+        reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    ) -> DaemonConnection
+    where
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        DaemonConnection {
+            child: None,
+            stdin: Box::new(writer),
+            reader: tokio::io::BufReader::new(reader),
+            stderr_tail: None,
+            next_id: 1,
+            endpoint: "synthetic endpoint".into(),
+        }
+    }
+
+    /// 写/刷失败都是传输不可用（1001），错误行指认端点与失败动作。
+    #[tokio::test]
+    async fn call_maps_write_and_flush_failures_to_daemon_unavailable() {
+        let mut conn = synthetic_connection(
+            FailureWriter {
+                failure: WriterFailure::Write,
+            },
+            Box::new(tokio::io::empty()),
+        );
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("write failure must fail the call");
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::DaemonUnavailable as i32);
+                assert_eq!(message, "write to synthetic endpoint: broken pipe on write");
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+
+        let mut conn = synthetic_connection(
+            FailureWriter {
+                failure: WriterFailure::Flush,
+            },
+            Box::new(tokio::io::empty()),
+        );
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("flush failure must fail the call");
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::DaemonUnavailable as i32);
+                assert_eq!(message, "flush to synthetic endpoint: broken pipe on flush");
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+    }
+
+    /// 读失败是后端错误（1005）：连接还在，但应答通道坏了。
+    #[tokio::test]
+    async fn call_maps_read_failures_to_backend_error() {
+        let mut conn = synthetic_connection(tokio::io::sink(), Box::new(FailureReader));
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("read failure must fail the call");
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::BackendError as i32);
+                assert_eq!(message, "read from synthetic endpoint: reset while reading");
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+    }
+
+    /// JSON 合法但不是 JSON-RPC 响应：同样按畸形应答行（1005）报错。
+    #[tokio::test]
+    async fn call_reports_json_that_is_not_a_response_line() {
+        let daemon = FakeDaemon::start("call-not-a-response", |_method, _request| {
+            Reply::Lines(vec![r#"{"id": 1}"#.to_string()])
+        });
+        let mut conn = connect(&daemon).await;
+
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("a non-response line must fail");
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::BackendError as i32);
+                assert!(
+                    message.contains("malformed response line from socket"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+    }
+
+    /// 派生形态在应答前退出：EOF 路径带上子进程退出状态，按 1001 报错。
+    #[tokio::test]
+    async fn call_reports_a_child_that_exited_before_responding() {
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "exit 3"])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn exiting child");
+        let pid = child.id().expect("child pid");
+        assert!(
+            wait_until_child_exited(pid).await,
+            "helper child must exit before the call"
+        );
+        let mut conn = synthetic_connection(tokio::io::sink(), Box::new(tokio::io::empty()));
+        conn.child = Some(child);
+
+        let error = conn
+            .call(method::DOCTOR, json!({}))
+            .await
+            .expect_err("EOF from an exited child must fail");
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::DaemonUnavailable as i32);
+                assert!(
+                    message.contains("synthetic endpoint"),
+                    "the failure must name the endpoint: {message}"
+                );
+                assert!(
+                    message.contains("exited before responding (exit status: 3)"),
+                    "the exit status is the root cause: {message}"
+                );
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+    }
+
+    /// 提前退出的 daemon：错误行带退出状态；stderr 尾部追加在同一行里。
+    #[tokio::test]
+    async fn closed_error_reports_exit_status_and_stderr_tail() {
+        let status = std::process::Command::new("sh")
+            .args(["-c", "exit 7"])
+            .status()
+            .expect("run sh");
+        let error = closed_error("spawned /bin/agent-shell-daemon", &None, Some(status)).await;
+        match &error {
+            CallError::Transport { code, message } => {
+                assert_eq!(*code, RpcErrorCode::DaemonUnavailable as i32);
+                assert!(
+                    message.contains("exited before responding (exit status: 7)"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected transport error, got {}", other.render()),
+        }
+
+        // 未收割到状态时只说连接被关闭，不编造退出码。
+        let closed = closed_error("socket /run/user/1000/agent-shell.sock", &None, None).await;
+        assert!(closed
+            .render()
+            .contains("closed the connection before responding"));
+
+        let tail = Some(Arc::new(Mutex::new(VecDeque::from(
+            b"boom\nsecond line\n".to_vec(),
+        ))));
+        let rendered = closed_error("socket /tmp/x.sock", &tail, None)
+            .await
+            .render();
+        assert!(
+            rendered.ends_with("; daemon stderr: boom | second line"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\n'), "{rendered}");
+    }
+
+    // ---- 子进程生命周期 ----
+
+    /// 排空 stderr 的尾部缓冲：短输出原文保留，超长输出只留最近 `STDERR_TAIL_CAP` 字节。
+    #[tokio::test]
+    async fn spawn_stderr_drain_keeps_a_bounded_tail() {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf 'fatal: boom\\nsecond\\n' >&2")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn stderr writer");
+        let tail = Some(spawn_stderr_drain(
+            child.stderr.take().expect("piped stderr"),
+        ));
+        child.wait().await.expect("child exit");
+        wait_for_tail(&tail, |buf| buf.ends_with(b"second\n")).await;
+        assert_eq!(
+            stderr_tail_text(&tail).await,
+            "fatal: boom | second",
+            "short stderr is preserved verbatim"
+        );
+
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("i=0; while [ $i -lt 14000 ]; do printf '%05d' $i; i=$((i+1)); done >&2")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn noisy stderr writer");
+        let tail = Some(spawn_stderr_drain(
+            child.stderr.take().expect("piped stderr"),
+        ));
+        child.wait().await.expect("child exit");
+        let snapshot = wait_for_tail(&tail, |buf| buf.len() >= STDERR_TAIL_CAP).await;
+        assert_eq!(
+            snapshot.len(),
+            STDERR_TAIL_CAP,
+            "the drain keeps at most {STDERR_TAIL_CAP} bytes"
+        );
+        assert!(
+            snapshot.ends_with(b"13999"),
+            "the newest bytes are the ones kept"
+        );
+    }
+
+    /// 关闭连接即终止并收割派生的子进程；重复关闭是幂等的。
+    #[tokio::test]
+    async fn shutdown_terminates_the_spawned_child() {
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("child pid");
+        let mut conn = synthetic_connection(tokio::io::sink(), Box::new(tokio::io::empty()));
+        conn.child = Some(child);
+
+        conn.shutdown();
+        assert!(
+            conn.child.is_none(),
+            "shutdown must take (and drop) the child handle"
+        );
+        conn.shutdown();
+        assert!(
+            wait_until_child_exited(pid).await,
+            "shutdown must terminate the spawned child (pid {pid})"
+        );
+    }
+
+    /// 轮询 stderr 尾部缓冲，直到谓词成立；超时即测试失败而不是静默放过。
+    async fn wait_for_tail(
+        tail: &Option<Arc<Mutex<VecDeque<u8>>>>,
+        predicate: impl Fn(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            {
+                let buf = tail.as_ref().expect("tail buffer").lock().await;
+                let snapshot: Vec<u8> = buf.iter().copied().collect();
+                if predicate(&snapshot) {
+                    return snapshot;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stderr drain did not settle before the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 子进程被 SIGKILL 后要么消失，要么以僵尸态等待收割——两者都算已退出。
+    async fn wait_until_child_exited(pid: u32) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => return true,
+                Ok(stat) => {
+                    // 状态字段紧跟在 `(comm)` 之后：`... (sleep) Z ...`。
+                    if stat
+                        .rsplit_once(')')
+                        .and_then(|(_, rest)| rest.trim_start().chars().next())
+                        == Some('Z')
+                    {
+                        return true;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // ---- 工具执行层的剩余分支 ----
+
+    /// 动作接口失败但有坐标兜底：改用坐标点击，不把失败上抛。
+    #[tokio::test]
+    async fn click_element_falls_back_when_the_a11y_action_fails() {
+        let daemon =
+            FakeDaemon::start(
+                "click-action-fallback",
+                |method_name, _request| match method_name {
+                    "a11y.query" => Reply::result(json!({
+                        "elements": [{"name": "Save", "path": "/p", "bus_name": "org.kde.kate"}]
+                    })),
+                    "a11y.action" => {
+                        Reply::error(RpcErrorCode::BackendError as i32, "action failed")
+                    }
+                    "input.send" => Reply::result(json!({"backend": "libei"})),
+                    other => panic!("unexpected method {other}"),
+                },
+            );
+        let server = server_with(&daemon).await;
+
+        let result = server
+            .execute_tool(
+                "click_element",
+                &json!({"name": "Save", "fallback_coordinate": [3, 4]}),
+            )
+            .await
+            .expect("coordinate fallback after a failed action");
+        assert_eq!(result, json!({"backend": "libei"}));
+        assert_eq!(
+            request_for(&daemon, "input.send")["params"]["payload"]["at"],
+            json!([3, 4])
+        );
+        assert_eq!(
+            daemon.methods(),
+            vec!["a11y.query", "a11y.action", "input.send"]
+        );
+    }
+
+    /// 列表载荷没有 `windows` 数组时不能当成命中：按超时结果返回。
+    #[tokio::test]
+    async fn wait_for_window_times_out_when_the_list_payload_has_no_window_array() {
+        let daemon = FakeDaemon::start("wait-no-array", |_method, _request| {
+            Reply::result(json!({"windows": "not-an-array"}))
+        });
+        let server = server_with(&daemon).await;
+
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kate", "timeout_ms": 0}),
+            )
+            .await
+            .expect("timeout result");
+        assert_eq!(
+            result,
+            json!({"found": false, "app_id": "kate", "timeout_ms": 0})
+        );
+    }
+
+    // ---- ServerHandler 协议面（进程内 stdio 帧） ----
+
+    /// 进程内 MCP 会话：`serve_server` 走一对 duplex 管道，客户端按行收发 JSON-RPC。
+    struct McpSession {
+        writer: tokio::io::DuplexStream,
+        reader: tokio::io::BufReader<tokio::io::DuplexStream>,
+        task: tokio::task::JoinHandle<()>,
+        next_id: u64,
+    }
+
+    impl McpSession {
+        async fn start(server: AgentShellMcpServer) -> Self {
+            let (client_read, server_write) = tokio::io::duplex(64 * 1024);
+            let (server_read, client_write) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move {
+                match serve_server(server, (server_read, server_write)).await {
+                    Ok(running) => {
+                        let _ = running.waiting().await;
+                    }
+                    Err(error) => panic!("MCP server failed to initialize: {error}"),
+                }
+            });
+            let mut session = Self {
+                writer: client_write,
+                reader: tokio::io::BufReader::new(client_read),
+                task,
+                next_id: 1,
+            };
+            let initialized = session
+                .request(
+                    "initialize",
+                    json!({
+                        "protocolVersion": rmcp::model::ProtocolVersion::LATEST.to_string(),
+                        "capabilities": {},
+                        "clientInfo": {"name": "unit-test", "version": "0.0.0"},
+                    }),
+                )
+                .await;
+            assert!(
+                initialized["result"]["capabilities"]["tools"].is_object(),
+                "initialize must declare the tools capability: {initialized}"
+            );
+            assert!(
+                initialized["result"]["instructions"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("agent-shell")),
+                "initialize must carry the server instructions: {initialized}"
+            );
+            session.notify("notifications/initialized").await;
+            session
+        }
+
+        async fn notify(&mut self, method_name: &str) {
+            let line = json!({"jsonrpc": "2.0", "method": method_name}).to_string();
+            self.write_line(&line).await;
+        }
+
+        async fn request(&mut self, method_name: &str, params: Value) -> Value {
+            let id = self.next_id;
+            self.next_id += 1;
+            let line = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method_name,
+                "params": params,
+            })
+            .to_string();
+            self.write_line(&line).await;
+            loop {
+                let mut buf = String::new();
+                let read = self
+                    .reader
+                    .read_line(&mut buf)
+                    .await
+                    .expect("read server output");
+                assert!(
+                    read > 0,
+                    "server closed the stdio stream while awaiting {method_name}"
+                );
+                let message: Value = serde_json::from_str(&buf).expect("server line is JSON");
+                if message.get("id").and_then(Value::as_u64) == Some(id) {
+                    return message;
+                }
+            }
+        }
+
+        async fn write_line(&mut self, line: &str) {
+            self.writer
+                .write_all(line.as_bytes())
+                .await
+                .expect("write request");
+            self.writer
+                .write_all(b"\n")
+                .await
+                .expect("terminate request line");
+            self.writer.flush().await.expect("flush request");
+        }
+    }
+
+    impl Drop for McpSession {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// 预置一条应答行的连接：不依赖子进程/线程，专门驱动 `call_tool` 的成功路径。
+    fn canned_connection(result: Value) -> DaemonConnection {
+        let mut line = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+        line.push('\n');
+        synthetic_connection(
+            tokio::io::sink(),
+            Box::new(std::io::Cursor::new(line.into_bytes())),
+        )
+    }
+
+    /// 预置连接的 server，供协议面测试使用（不触达真实 daemon）。
+    fn server_with_canned_response(result: Value) -> AgentShellMcpServer {
+        AgentShellMcpServer {
+            conn: Mutex::new(Some(canned_connection(result))),
+        }
+    }
+
+    /// 握手声明能力；tools/list 列出全部工具；tools/call 成功与失败各走一条帧。
+    #[tokio::test]
+    async fn stdio_session_serves_handshake_tool_listing_and_calls() {
+        let mut session =
+            McpSession::start(server_with_canned_response(json!({"running": true}))).await;
+
+        let listed = session.request("tools/list", json!({})).await;
+        let tools = listed["result"]["tools"]
+            .as_array()
+            .expect("tools/list carries a tools array");
+        assert_eq!(tools.len(), 18, "tools/list must publish every tool");
+        assert!(
+            tools.iter().any(|tool| tool["name"] == "daemon_status"),
+            "daemon_status must be listed: {tools:?}"
+        );
+        assert!(
+            tools.iter().all(|tool| tool["inputSchema"].is_object()),
+            "every tool advertises an object input schema"
+        );
+
+        // 成功应答来自预置连接：id 匹配说明请求帧完整发出且应答被正确配对。
+        let called = session
+            .request(
+                "tools/call",
+                json!({"name": "daemon_status", "arguments": {}}),
+            )
+            .await;
+        let result = &called["result"];
+        assert_eq!(
+            result["structuredContent"],
+            json!({"running": true}),
+            "structuredContent carries the daemon result: {called}"
+        );
+        assert_eq!(result["isError"], false, "{called}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("text content block");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).expect("content text is JSON"),
+            json!({"running": true})
+        );
+
+        // 无 arguments 键：参数按 Null 处理，未知工具是本地错误（isError + 错误行）。
+        let failed = session
+            .request("tools/call", json!({"name": "frobnicate"}))
+            .await;
+        let result = &failed["result"];
+        assert_eq!(result["isError"], true, "{failed}");
+        assert_eq!(
+            result["content"][0]["text"],
+            "error: unknown tool: frobnicate"
         );
     }
 }

@@ -34,14 +34,25 @@ use crate::test_support::{Sandbox, TestSecurity};
 /// focus 调用被记录供断言。
 struct MockCompositor {
     windows: Mutex<Vec<WindowInfo>>,
+    workspaces: Vec<WorkspaceInfo>,
     focused: Arc<Mutex<Vec<String>>>,
+    ops: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockCompositor {
     fn new(windows: Vec<WindowInfo>) -> Self {
         Self {
             windows: Mutex::new(windows),
+            workspaces: Vec::new(),
             focused: Arc::new(Mutex::new(Vec::new())),
+            ops: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn with_workspaces(windows: Vec<WindowInfo>, workspaces: Vec<WorkspaceInfo>) -> Self {
+        Self {
+            workspaces,
+            ..Self::new(windows)
         }
     }
 }
@@ -107,15 +118,23 @@ impl CompositorComponent for MockCompositor {
     }
     async fn focus_window(&self, id: &WindowId) -> Result<()> {
         self.focused.lock().push(id.native_id.clone());
+        self.ops.lock().push(format!("focus:{}", id.native_id));
         Ok(())
     }
-    async fn move_window(&self, _id: &WindowId, _x: i32, _y: i32) -> Result<()> {
+    async fn move_window(&self, id: &WindowId, x: i32, y: i32) -> Result<()> {
+        self.ops
+            .lock()
+            .push(format!("move:{}:{x}:{y}", id.native_id));
         Ok(())
     }
-    async fn resize_window(&self, _id: &WindowId, _w: i32, _h: i32) -> Result<()> {
+    async fn resize_window(&self, id: &WindowId, w: i32, h: i32) -> Result<()> {
+        self.ops
+            .lock()
+            .push(format!("resize:{}:{w}:{h}", id.native_id));
         Ok(())
     }
-    async fn minimize_window(&self, _id: &WindowId) -> Result<()> {
+    async fn minimize_window(&self, id: &WindowId) -> Result<()> {
+        self.ops.lock().push(format!("minimize:{}", id.native_id));
         Ok(())
     }
     async fn unminimize_window(&self, _id: &WindowId) -> Result<()> {
@@ -124,10 +143,12 @@ impl CompositorComponent for MockCompositor {
     async fn maximize_window(&self, _id: &WindowId) -> Result<()> {
         Ok(())
     }
-    async fn close_window(&self, _id: &WindowId) -> Result<()> {
+    async fn close_window(&self, id: &WindowId) -> Result<()> {
+        self.ops.lock().push(format!("close:{}", id.native_id));
         Ok(())
     }
-    async fn set_window_geometry(&self, _id: &WindowId, _geo: Rect) -> Result<()> {
+    async fn set_window_geometry(&self, id: &WindowId, _geo: Rect) -> Result<()> {
+        self.ops.lock().push(format!("geometry:{}", id.native_id));
         Ok(())
     }
     async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
@@ -139,12 +160,16 @@ impl CompositorComponent for MockCompositor {
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
     }
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        Ok(vec![])
+        Ok(self.workspaces.clone())
     }
-    async fn activate_workspace(&self, _id: &WorkspaceId) -> Result<()> {
+    async fn activate_workspace(&self, id: &WorkspaceId) -> Result<()> {
+        self.ops.lock().push(format!("activate:{}", id.native_id));
         Ok(())
     }
-    async fn move_window_to_workspace(&self, _wid: &WindowId, _ws: &WorkspaceId) -> Result<()> {
+    async fn move_window_to_workspace(&self, wid: &WindowId, ws: &WorkspaceId) -> Result<()> {
+        self.ops
+            .lock()
+            .push(format!("move_ws:{}:{}", wid.native_id, ws.native_id));
         Ok(())
     }
     async fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
@@ -237,6 +262,9 @@ impl CompositorComponent for FailingListCompositor {
 struct MockInput {
     typed: Mutex<Vec<String>>,
     sent: Mutex<usize>,
+    moves: Mutex<Vec<(i32, i32)>>,
+    clicks: Mutex<Vec<MouseButton>>,
+    scrolls: Mutex<Vec<(i32, i32)>>,
 }
 
 #[async_trait]
@@ -249,13 +277,16 @@ impl InputDispatcher for MockInput {
         *self.sent.lock() += 1;
         Ok(())
     }
-    async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+    async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
+        self.moves.lock().push((x, y));
         Ok(())
     }
-    async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+    async fn mouse_click(&self, button: MouseButton) -> Result<()> {
+        self.clicks.lock().push(button);
         Ok(())
     }
-    async fn scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+    async fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
+        self.scrolls.lock().push((dx, dy));
         Ok(())
     }
 }
@@ -868,4 +899,613 @@ async fn resolve_target_by_id_direct_query() {
         .expect("ById direct query");
 
     assert_eq!(got.app_id, "app");
+}
+
+// ───────────────────────── 全命令覆盖 ─────────────────────────
+
+fn by_id(native: &str) -> SemanticTarget {
+    SemanticTarget::ById(WindowId {
+        native_id: native.into(),
+        de_type: DesktopEnvironment::KDE,
+    })
+}
+
+fn workspace(native: &str) -> WorkspaceId {
+    WorkspaceId {
+        native_id: native.into(),
+        de_type: DesktopEnvironment::KDE,
+    }
+}
+
+fn workspace_info(native: &str) -> WorkspaceInfo {
+    WorkspaceInfo {
+        id: workspace(native),
+        name: native.into(),
+        number: 1,
+        is_active: true,
+        monitor_ids: vec![],
+        window_ids: vec![],
+    }
+}
+
+/// 可配置文本/父窗口/写入结果的 AT-SPI 元素。
+struct TextElement {
+    text: String,
+    parent: Option<String>,
+    set_text_ok: bool,
+}
+
+#[async_trait]
+impl A11yElement for TextElement {
+    async fn set_text(&self, _text: &str) -> Result<()> {
+        if self.set_text_ok {
+            Ok(())
+        } else {
+            Err(AgentShellError::Input("set_text rejected".into()))
+        }
+    }
+
+    async fn text(&self) -> Result<String> {
+        Ok(self.text.clone())
+    }
+
+    async fn find_parent_window_name(&self) -> Result<String> {
+        self.parent
+            .clone()
+            .ok_or_else(|| AgentShellError::NotImplemented("no parent window".into()))
+    }
+}
+
+struct StaticA11y {
+    elements: Vec<Arc<dyn A11yElement>>,
+}
+
+impl StaticA11y {
+    fn with_element(element: TextElement) -> Self {
+        Self {
+            elements: vec![Arc::new(element)],
+        }
+    }
+
+    fn empty() -> Self {
+        Self { elements: vec![] }
+    }
+}
+
+#[async_trait]
+impl ElementActions for StaticA11y {
+    async fn locate(&self, _target: &SemanticTarget) -> Result<Vec<Arc<dyn A11yElement>>> {
+        Ok(self.elements.clone())
+    }
+}
+
+fn executor_with(
+    comp: MockCompositor,
+    a11y: Arc<dyn ElementActions>,
+) -> (
+    Executor,
+    Arc<Mutex<Vec<String>>>,
+    Arc<MockInput>,
+    TestSecurity,
+) {
+    let input = Arc::new(MockInput::default());
+    let ops = comp.ops.clone();
+    let security = TestSecurity::new();
+    let ex = Executor::new(
+        Box::new(comp),
+        input.clone(),
+        Arc::new(MockCapture),
+        a11y,
+        security.security(),
+        "*".into(),
+    );
+    (ex, ops, input, security)
+}
+
+fn a11y_stub() -> Arc<dyn ElementActions> {
+    Arc::new(StaticA11y::empty())
+}
+
+#[tokio::test]
+async fn list_windows_filters_by_app_id_and_workspace() {
+    let mut konsole = win("w2", "Term", "konsole");
+    konsole.workspace_id = Some(workspace("2"));
+    let comp = MockCompositor::new(vec![win("w1", "Editor", "kate"), konsole]);
+    let (ex, _, _, _security) = executor_with(comp, a11y_stub());
+
+    let all = ex
+        .execute(Command::ListWindows { filter: None })
+        .await
+        .expect("unfiltered list");
+    assert!(matches!(all, CommandResult::Window(w) if w.id.native_id == "w1"));
+
+    let by_app = ex
+        .execute(Command::ListWindows {
+            filter: Some(agent_shell_core::types::WindowFilter {
+                app_id: Some("konsole".into()),
+                workspace: None,
+            }),
+        })
+        .await
+        .expect("app filter");
+    assert!(matches!(by_app, CommandResult::Window(w) if w.id.native_id == "w2"));
+
+    let by_workspace = ex
+        .execute(Command::ListWindows {
+            filter: Some(agent_shell_core::types::WindowFilter {
+                app_id: None,
+                workspace: Some(2),
+            }),
+        })
+        .await
+        .expect("workspace filter");
+    assert!(matches!(by_workspace, CommandResult::Window(w) if w.id.native_id == "w2"));
+
+    for filter in [
+        agent_shell_core::types::WindowFilter {
+            app_id: Some("ghost".into()),
+            workspace: None,
+        },
+        agent_shell_core::types::WindowFilter {
+            app_id: None,
+            workspace: Some(9),
+        },
+    ] {
+        let err = ex
+            .execute(Command::ListWindows {
+                filter: Some(filter),
+            })
+            .await
+            .expect_err("no window should match");
+        assert!(
+            matches!(&err, AgentShellError::WindowNotFound(m) if m == "no window matched filter"),
+            "got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_active_window_returns_first_or_not_found() {
+    let (ex, _, _, _security) = executor_with(
+        MockCompositor::new(vec![win("w1", "t", "app")]),
+        a11y_stub(),
+    );
+    let active = ex.execute(Command::GetActiveWindow).await.expect("active");
+    assert!(matches!(active, CommandResult::Window(w) if w.id.native_id == "w1"));
+
+    let (empty, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let err = empty
+        .execute(Command::GetActiveWindow)
+        .await
+        .expect_err("empty desktop");
+    assert!(matches!(&err, AgentShellError::WindowNotFound(m) if m == "no active"));
+}
+
+#[tokio::test]
+async fn window_geometry_commands_dispatch_to_backend() {
+    let comp = MockCompositor::new(vec![win("w1", "t", "app")]);
+    let (ex, ops, _, _security) = executor_with(comp, a11y_stub());
+
+    let moved = ex
+        .execute(Command::MoveWindow {
+            target: by_id("w1"),
+            x: 5,
+            y: 6,
+        })
+        .await
+        .expect("move");
+    assert!(matches!(moved, CommandResult::Window(w) if w.id.native_id == "w1"));
+
+    let resized = ex
+        .execute(Command::ResizeWindow {
+            target: by_id("w1"),
+            w: 800,
+            h: 600,
+        })
+        .await
+        .expect("resize");
+    assert!(matches!(resized, CommandResult::Window(_)));
+
+    assert!(matches!(
+        ex.execute(Command::MinimizeWindow {
+            target: by_id("w1")
+        })
+        .await
+        .expect("minimize"),
+        CommandResult::Success
+    ));
+    assert!(matches!(
+        ex.execute(Command::CloseWindow {
+            target: by_id("w1")
+        })
+        .await
+        .expect("close"),
+        CommandResult::Success
+    ));
+    assert!(matches!(
+        ex.execute(Command::SetWindowGeometry {
+            target: by_id("w1"),
+            rect: Rect::default(),
+        })
+        .await
+        .expect("geometry"),
+        CommandResult::Window(_)
+    ));
+
+    assert_eq!(
+        ops.lock().as_slice(),
+        [
+            "move:w1:5:6",
+            "resize:w1:800:600",
+            "minimize:w1",
+            "close:w1",
+            "geometry:w1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn workspace_commands_dispatch_and_report_missing_workspace() {
+    let comp =
+        MockCompositor::with_workspaces(vec![win("w1", "t", "app")], vec![workspace_info("2")]);
+    let (ex, ops, _, _security) = executor_with(comp, a11y_stub());
+
+    let listed = ex.execute(Command::ListWorkspaces).await.expect("list");
+    assert!(matches!(listed, CommandResult::File(id) if id == "2"));
+
+    assert!(matches!(
+        ex.execute(Command::SwitchWorkspace { id: workspace("2") })
+            .await
+            .expect("switch"),
+        CommandResult::Success
+    ));
+
+    let moved = ex
+        .execute(Command::MoveWindowToWorkspace {
+            window: by_id("w1"),
+            workspace: workspace("2"),
+        })
+        .await
+        .expect("move to workspace");
+    assert!(matches!(moved, CommandResult::Window(_)));
+    assert_eq!(ops.lock().as_slice(), ["activate:2", "move_ws:w1:2"]);
+
+    let (empty, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let err = empty
+        .execute(Command::ListWorkspaces)
+        .await
+        .expect_err("no workspaces");
+    assert!(matches!(&err, AgentShellError::Other(m) if m.to_string().contains("no workspace")));
+}
+
+#[tokio::test]
+async fn input_commands_route_through_dispatcher() {
+    let (ex, _, input, _security) = executor_with(
+        MockCompositor::new(vec![win("w1", "t", "app")]),
+        a11y_stub(),
+    );
+
+    assert!(matches!(
+        ex.execute(Command::SendKey {
+            combo: KeyCombo {
+                keys: vec![Key::Char('a')],
+                modifiers: Default::default(),
+            },
+        })
+        .await
+        .expect("send key"),
+        CommandResult::Success
+    ));
+    assert_eq!(*input.sent.lock(), 1);
+
+    ex.execute(Command::MouseMove { x: 3, y: 4 })
+        .await
+        .expect("move");
+    ex.execute(Command::Scroll { dx: 0, dy: -2 })
+        .await
+        .expect("scroll");
+    ex.execute(Command::MouseClick {
+        button: MouseButton::Right,
+        target: None,
+    })
+    .await
+    .expect("click");
+
+    // 带目标的点击先移动到窗口几何中心（10+800/2, 20+600/2）。
+    ex.execute(Command::MouseClick {
+        button: MouseButton::Left,
+        target: Some(by_id("w1")),
+    })
+    .await
+    .expect("click target");
+
+    assert_eq!(input.moves.lock().as_slice(), [(3, 4), (410, 320)]);
+    assert_eq!(
+        input.clicks.lock().as_slice(),
+        [MouseButton::Right, MouseButton::Left]
+    );
+    assert_eq!(input.scrolls.lock().as_slice(), [(0, -2)]);
+}
+
+#[tokio::test]
+async fn screenshot_writes_capture_bytes_and_default_filename() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shot.png");
+    let (ex, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+
+    let result = ex
+        .execute(Command::Screenshot {
+            target: CaptureTarget::Screen,
+            output: Some(path.display().to_string()),
+        })
+        .await
+        .expect("screenshot");
+    assert!(matches!(&result, CommandResult::File(p) if p == &path.display().to_string()));
+    assert_eq!(std::fs::read(&path).expect("written file"), b"png-bytes");
+
+    let default = ex
+        .execute(Command::Screenshot {
+            target: CaptureTarget::Screen,
+            output: None,
+        })
+        .await
+        .expect("default screenshot");
+    match default {
+        CommandResult::File(name) => {
+            assert!(name.starts_with("screenshot_"), "{name}");
+            assert!(name.ends_with(".png"), "{name}");
+            std::fs::remove_file(&name).expect("cleanup default screenshot");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn get_element_text_returns_text_or_not_found() {
+    let (ex, _, _, _security) = executor_with(
+        MockCompositor::new(vec![]),
+        Arc::new(StaticA11y::with_element(TextElement {
+            text: "hello".into(),
+            parent: Some("win".into()),
+            set_text_ok: false,
+        })),
+    );
+    let text = ex
+        .execute(Command::GetElementText {
+            target: by_id("w1"),
+        })
+        .await
+        .expect("element text");
+    assert!(matches!(text, CommandResult::File(t) if t == "hello"));
+
+    let (empty, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let err = empty
+        .execute(Command::GetElementText {
+            target: by_id("w1"),
+        })
+        .await
+        .expect_err("no element");
+    assert!(
+        matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("a11y element")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a11y_tree_query_reports_not_implemented() {
+    let (ex, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let err = ex
+        .execute(Command::GetA11yTree { target: None })
+        .await
+        .expect_err("tree query unimplemented");
+    assert!(
+        matches!(&err, AgentShellError::NotImplemented(m) if m == "router: a11y tree query"),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn type_text_uses_a11y_when_set_text_succeeds() {
+    let (ex, _, input, _security) = executor_with(
+        MockCompositor::new(vec![]),
+        Arc::new(StaticA11y::with_element(TextElement {
+            text: String::new(),
+            parent: Some("win".into()),
+            set_text_ok: true,
+        })),
+    );
+    let result = ex
+        .execute(Command::TypeText {
+            text: "semantic".into(),
+            target: Some(by_id("w1")),
+        })
+        .await
+        .expect("a11y type");
+    assert!(matches!(result, CommandResult::Success));
+    assert!(input.typed.lock().is_empty());
+
+    ex.execute(Command::TypeText {
+        text: "raw".into(),
+        target: None,
+    })
+    .await
+    .expect("raw type");
+    assert_eq!(input.typed.lock().as_slice(), ["raw"]);
+}
+
+#[tokio::test]
+async fn wait_for_text_succeeds_on_match_and_times_out_on_absence() {
+    let (ex, _, _, _security) = executor_with(
+        MockCompositor::new(vec![]),
+        Arc::new(StaticA11y::with_element(TextElement {
+            text: "hello world".into(),
+            parent: Some("win".into()),
+            set_text_ok: false,
+        })),
+    );
+    let result = ex
+        .execute(Command::WaitForText {
+            text: "hello".into(),
+            timeout: Duration::from_secs(1),
+        })
+        .await
+        .expect("text appears");
+    assert!(matches!(result, CommandResult::Success));
+
+    let (empty, _, _, _security) = executor_with(
+        MockCompositor::new(vec![]),
+        Arc::new(StaticA11y::with_element(TextElement {
+            text: "unrelated".into(),
+            parent: Some("win".into()),
+            set_text_ok: false,
+        })),
+    );
+    let err = empty
+        .execute(Command::WaitForText {
+            text: "missing".into(),
+            timeout: Duration::ZERO,
+        })
+        .await
+        .expect_err("text never appears");
+    assert!(
+        matches!(&err, AgentShellError::Timeout(m) if m.contains("missing")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn backend_status_reports_health_debug() {
+    let (ex, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let result = ex
+        .execute(Command::GetBackendStatus)
+        .await
+        .expect("backend status");
+    match result {
+        CommandResult::File(text) => assert!(text.contains("Healthy"), "{text}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn resolve_target_active_and_unsupported_variants() {
+    let (ex, _, _, _security) = executor_with(
+        MockCompositor::new(vec![win("w1", "t", "app")]),
+        a11y_stub(),
+    );
+    let active = ex
+        .resolve_target(&SemanticTarget::Active)
+        .await
+        .expect("active");
+    assert_eq!(active.id.native_id, "w1");
+
+    for target in [
+        SemanticTarget::ByPid(1000),
+        SemanticTarget::ByDesktopFile("app.desktop".into()),
+        SemanticTarget::ByCoordinate { x: 1, y: 2 },
+        SemanticTarget::ByRegion(Rect::default()),
+    ] {
+        let err = ex
+            .resolve_target(&target)
+            .await
+            .expect_err("unsupported target");
+        assert!(
+            matches!(&err, AgentShellError::NotImplemented(m) if m.contains("router: target resolution")),
+            "got {err:?}"
+        );
+    }
+
+    let (empty, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let err = empty
+        .resolve_target(&SemanticTarget::Active)
+        .await
+        .expect_err("no active window");
+    assert!(matches!(&err, AgentShellError::WindowNotFound(m) if m == "no active"));
+}
+
+#[tokio::test]
+async fn resolve_target_by_accessibility_matches_app_id_or_title() {
+    let a11y = |parent: &str| -> Arc<dyn ElementActions> {
+        Arc::new(StaticA11y::with_element(TextElement {
+            text: String::new(),
+            parent: Some(parent.into()),
+            set_text_ok: false,
+        }))
+    };
+
+    let (ex, _, _, _security) = executor_with(
+        MockCompositor::new(vec![
+            win("kate", "Kate", "org.kde.kate"),
+            win("term", "Term", "konsole"),
+        ]),
+        a11y("konsole"),
+    );
+    let by_app_id = ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: Some("x".into()),
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect("matched by app_id");
+    assert_eq!(by_app_id.id.native_id, "term");
+
+    let (title_ex, _, _, _security) = executor_with(
+        MockCompositor::new(vec![win("vim", "My Terminal - vim session", "vim")]),
+        a11y("Terminal - vim"),
+    );
+    let by_title = title_ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect("matched by title");
+    assert_eq!(by_title.id.native_id, "vim");
+
+    let (miss, _, _, _security) = executor_with(
+        MockCompositor::new(vec![win("w1", "Other", "other")]),
+        a11y("zzz"),
+    );
+    let err = miss
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect_err("no window matches AT-SPI name");
+    assert!(matches!(&err, AgentShellError::WindowNotFound(m) if m == "AT-SPI window"));
+
+    let (no_element, _, _, _security) = executor_with(MockCompositor::new(vec![]), a11y_stub());
+    let err = no_element
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect_err("no AT-SPI element");
+    assert!(matches!(&err, AgentShellError::WindowNotFound(m) if m == "AT-SPI element"));
+
+    let no_parent = Arc::new(StaticA11y::with_element(TextElement {
+        text: String::new(),
+        parent: None,
+        set_text_ok: false,
+    })) as Arc<dyn ElementActions>;
+    let (no_parent_ex, _, _, _security) = executor_with(MockCompositor::new(vec![]), no_parent);
+    let err = no_parent_ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect_err("parent window lookup fails");
+    assert!(matches!(err, AgentShellError::NotImplemented(_)));
 }
