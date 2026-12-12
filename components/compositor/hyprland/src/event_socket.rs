@@ -291,4 +291,107 @@ mod tests {
             .is_none());
         assert!(parse_line("garbage-line", &cache, &focus).await.is_none());
     }
+
+    /// 未进快照的地址（open-before-list 窗口期）：焦点事件仍产出最小信息。
+    #[tokio::test]
+    async fn activewindow_for_uncached_address_builds_minimal_info() {
+        let (cache, focus) = fixture().await;
+        let event = parse_line("activewindowv2>>beef01", &cache, &focus)
+            .await
+            .expect("focus event");
+        match event {
+            DesktopEvent::WindowFocused { info, .. } => {
+                assert_eq!(info.id.native_id, "beef01");
+                assert!(info.title.is_empty());
+                assert!(info.app_id.is_empty());
+                assert!(info.states.is_empty());
+                assert!(info.workspace_id.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(*focus.lock().await, "beef01");
+    }
+
+    /// workspacev2 缺名字段时保留空名而不是丢弃事件。
+    #[tokio::test]
+    async fn workspace_without_name_keeps_empty_name() {
+        let (cache, focus) = fixture().await;
+        let event = parse_line("workspacev2>>7", &cache, &focus)
+            .await
+            .expect("workspace event");
+        match event {
+            DesktopEvent::WorkspaceChanged { info, .. } => {
+                assert_eq!(info.id.native_id, "7");
+                assert!(info.name.is_empty());
+                assert!(info.is_active);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// fullscreen 是焦点广播：无焦点地址时无窗口可作用，事件被丢弃。
+    #[tokio::test]
+    async fn fullscreen_without_focus_is_ignored() {
+        let (cache, focus) = fixture().await;
+        assert!(parse_line("fullscreen>>1", &cache, &focus).await.is_none());
+        assert!(parse_line("fullscreen>>0", &cache, &focus).await.is_none());
+    }
+
+    /// closewindow 对未知地址仍产出 Closed（缓存删除是幂等的）。
+    #[tokio::test]
+    async fn close_unknown_window_still_emits_closed() {
+        let (cache, focus) = fixture().await;
+        let event = parse_line("closewindow>>dead01", &cache, &focus)
+            .await
+            .expect("close event");
+        match event {
+            DesktopEvent::WindowClosed { id, .. } => assert_eq!(id.native_id, "dead01"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(cache.is_empty());
+    }
+
+    /// 最小 openwindow 载荷：仅地址，其余字段取默认。
+    #[tokio::test]
+    async fn openwindow_minimal_payload_uses_defaults() {
+        let (cache, focus) = fixture().await;
+        let event = parse_line("openwindow>>ff", &cache, &focus)
+            .await
+            .expect("open event");
+        assert!(matches!(event, DesktopEvent::WindowOpened { .. }));
+        let info = cache.get(&window_id("ff")).expect("cached");
+        assert_eq!(info.workspace_id.unwrap().native_id, "0");
+        assert!(info.app_id.is_empty());
+        assert!(info.title.is_empty());
+        assert_eq!(info.stacking_order, 1, "first window stacks at 1");
+    }
+
+    /// 重开同一地址：空标题不覆盖既有标题，class 始终更新。
+    #[tokio::test]
+    async fn reopen_keeps_existing_title_when_new_title_is_empty() {
+        let (cache, focus) = fixture().await;
+        parse_line("openwindow>>aa01,1,old,Original", &cache, &focus)
+            .await
+            .expect("first open");
+        parse_line("openwindow>>aa01,2,new,", &cache, &focus)
+            .await
+            .expect("second open");
+        let info = cache.get(&window_id("aa01")).expect("cached");
+        assert_eq!(info.title, "Original");
+        assert_eq!(info.app_id, "new");
+    }
+
+    /// 事件任务句柄：stop 幂等，drop 也置停止位。
+    #[tokio::test]
+    async fn event_task_handle_stop_is_idempotent_and_drop_sets_flag() {
+        let cache = WindowCache::default();
+        let focus = Arc::new(Mutex::new(String::new()));
+        let missing = std::env::temp_dir().join("agent-shell-hyprland-missing.socket2.sock");
+        let (_rx, handle) = spawn_event_task(missing, cache, focus);
+        assert!(!handle.is_stopped());
+        handle.stop();
+        handle.stop();
+        assert!(handle.is_stopped());
+        drop(handle);
+    }
 }

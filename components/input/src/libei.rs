@@ -1523,4 +1523,1563 @@ mod tests {
             "worker must close its EIS socket so the peer observes EOF"
         );
     }
+
+    // ---- portal/EIS 集成夹具 -------------------------------------------------
+    //
+    // 私有 session bus + 假 portal 服务 + 假 EIS 对端：让 portal 请求/应答、
+    // 会话预算、EI 握手与设备协商在无桌面环境下可确定复现。
+
+    use std::io::BufRead as _;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, ChildStdout, Stdio};
+    use std::sync::Mutex as StdMutex;
+
+    /// 独立私有 session bus（避免与真机/并行测试竞争）。
+    struct TestBus {
+        addr: String,
+        _child: Child,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for libei portal tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let addr = read_address_line(stdout);
+            assert!(
+                addr.starts_with("unix:"),
+                "dbus-daemon printed unexpected address: {addr:?}"
+            );
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("dbus-daemon address must parse")
+                .build()
+                .await
+                .expect("connect to private session bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            // SIGTERM 让 dbus-daemon 自行 unlink /tmp 下的 socket。
+            // SAFETY: `_child.id()` 是存活子进程的 PID。
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    fn read_address_line(stdout: ChildStdout) -> String {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("dbus-daemon must print an address line");
+        line.trim_end_matches('\n').to_string()
+    }
+
+    /// portal 每一步的行为（成功/拒绝/静默/路径失配等）。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StepMode {
+        Ok,
+        /// 方法返回路径但不发 Response（模拟用户未确认或后端无应答）。
+        Silent,
+        /// Response 携带非 0 码。
+        Refuse(u32),
+        /// Response results 里没有 session_handle。
+        MissingHandle,
+        /// Response results 里的 session_handle 不是合法对象路径。
+        BadHandle,
+        /// 方法返回与预算路径不同的 Request 路径（portal 路径失配兜底）。
+        MismatchPath,
+        /// 方法应答晚于命令预算（请求仍归会话预算管）。
+        DelayReply(u64),
+        /// 方法本身返回 D-Bus 错误。
+        Error,
+        /// 方法挂起不返回（ConnectToEIS 超时）。
+        Hang,
+    }
+
+    struct PortalInner {
+        create: StepMode,
+        select: StepMode,
+        start: StepMode,
+        connect: StepMode,
+        /// Start 返回后是否发 Response（MismatchPath/Silent 组合用）。
+        start_emit_response: bool,
+        create_calls: usize,
+        select_calls: usize,
+        start_calls: usize,
+        connect_calls: usize,
+        returned_paths: Vec<String>,
+        closed_requests: Vec<String>,
+        closed_sessions: Vec<String>,
+        eis_stream: Option<UnixStream>,
+    }
+
+    impl Default for PortalInner {
+        fn default() -> Self {
+            Self {
+                create: StepMode::Ok,
+                select: StepMode::Ok,
+                start: StepMode::Ok,
+                connect: StepMode::Ok,
+                start_emit_response: true,
+                create_calls: 0,
+                select_calls: 0,
+                start_calls: 0,
+                connect_calls: 0,
+                returned_paths: Vec::new(),
+                closed_requests: Vec::new(),
+                closed_sessions: Vec::new(),
+                eis_stream: None,
+            }
+        }
+    }
+
+    type SharedPortal = Arc<StdMutex<PortalInner>>;
+
+    fn shared_portal() -> SharedPortal {
+        Arc::new(StdMutex::new(PortalInner::default()))
+    }
+
+    fn portal_options_token(
+        options: &HashMap<String, zbus::zvariant::Value<'_>>,
+        key: &str,
+    ) -> String {
+        options
+            .get(key)
+            .and_then(|v| v.downcast_ref::<&str>().ok())
+            .unwrap_or("token")
+            .to_string()
+    }
+
+    fn sender_part(hdr: &zbus::message::Header<'_>) -> String {
+        hdr.sender()
+            .map(|name| encode_sender_part(name.as_str()))
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    fn predicted_request_path(sender: &str, token: &str) -> String {
+        format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
+    }
+
+    async fn emit_portal_response(
+        conn: &zbus::Connection,
+        path: &str,
+        code: u32,
+        results: HashMap<String, zbus::zvariant::Value<'static>>,
+    ) {
+        conn.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(code, results),
+        )
+        .await
+        .expect("emit portal Response");
+    }
+
+    fn session_results(handle: Option<&str>) -> HashMap<String, zbus::zvariant::Value<'static>> {
+        let mut results = HashMap::new();
+        if let Some(handle) = handle {
+            results.insert(
+                "session_handle".to_string(),
+                zbus::zvariant::Value::from(handle.to_string()),
+            );
+        }
+        results
+    }
+
+    /// 记录 `Request.Close` 的 portal Request 对象。
+    struct PortalRequestObj {
+        path: String,
+        inner: SharedPortal,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Request")]
+    impl PortalRequestObj {
+        #[zbus(name = "Close")]
+        async fn close(&self) {
+            self.inner
+                .lock()
+                .expect("portal state")
+                .closed_requests
+                .push(self.path.clone());
+        }
+    }
+
+    /// 记录 `Session.Close` 的 portal Session 对象。
+    struct PortalSessionObj {
+        path: String,
+        inner: SharedPortal,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Session")]
+    impl PortalSessionObj {
+        #[zbus(name = "Close")]
+        async fn close(&self) {
+            self.inner
+                .lock()
+                .expect("portal state")
+                .closed_sessions
+                .push(self.path.clone());
+        }
+    }
+
+    /// 假 `org.freedesktop.portal.RemoteDesktop` 服务。
+    struct MockPortal {
+        inner: SharedPortal,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+    impl MockPortal {
+        #[zbus(name = "CreateSession")]
+        async fn create_session(
+            &self,
+            #[zbus(header)] hdr: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(object_server)] server: &zbus::ObjectServer,
+            options: HashMap<String, zbus::zvariant::Value<'_>>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            let sender = sender_part(&hdr);
+            let create_token = portal_options_token(&options, "handle_token");
+            let session_token = portal_options_token(&options, "session_handle_token");
+            let path = predicted_request_path(&sender, &create_token);
+            let session_path =
+                format!("/org/freedesktop/portal/desktop/session/{sender}/{session_token}");
+            let (mode, returned) = {
+                let mut st = self.inner.lock().expect("portal state");
+                st.create_calls += 1;
+                st.returned_paths.push(path.clone());
+                (st.create, path.clone())
+            };
+            let _ = server
+                .at(
+                    path.clone(),
+                    PortalRequestObj {
+                        path: path.clone(),
+                        inner: Arc::clone(&self.inner),
+                    },
+                )
+                .await;
+            let _ = server
+                .at(
+                    session_path.clone(),
+                    PortalSessionObj {
+                        path: session_path.clone(),
+                        inner: Arc::clone(&self.inner),
+                    },
+                )
+                .await;
+            match mode {
+                StepMode::Ok => {
+                    emit_portal_response(conn, &path, 0, session_results(Some(&session_path)))
+                        .await;
+                }
+                StepMode::Refuse(code) => {
+                    emit_portal_response(conn, &path, code, HashMap::new()).await;
+                }
+                StepMode::MissingHandle => {
+                    emit_portal_response(conn, &path, 0, HashMap::new()).await;
+                }
+                StepMode::BadHandle => {
+                    emit_portal_response(conn, &path, 0, session_results(Some("not a valid path")))
+                        .await;
+                }
+                StepMode::MismatchPath => {
+                    let mismatch = format!("{path}_returned");
+                    let _ = server
+                        .at(
+                            mismatch.clone(),
+                            PortalRequestObj {
+                                path: mismatch.clone(),
+                                inner: Arc::clone(&self.inner),
+                            },
+                        )
+                        .await;
+                    {
+                        let mut st = self.inner.lock().expect("portal state");
+                        st.returned_paths.push(mismatch.clone());
+                    }
+                    let conn = conn.clone();
+                    let session = session_path.clone();
+                    let emit_path = mismatch.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        emit_portal_response(&conn, &emit_path, 0, session_results(Some(&session)))
+                            .await;
+                    });
+                    return Ok(zbus::zvariant::OwnedObjectPath::try_from(mismatch)
+                        .expect("valid mismatch path"));
+                }
+                StepMode::Silent => {}
+                StepMode::DelayReply(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    emit_portal_response(conn, &path, 0, session_results(Some(&session_path)))
+                        .await;
+                }
+                StepMode::Error => {
+                    return Err(zbus::fdo::Error::Failed("mock CreateSession".into()))
+                }
+                StepMode::Hang => {
+                    std::future::pending::<()>().await;
+                }
+            }
+            Ok(zbus::zvariant::OwnedObjectPath::try_from(returned).expect("valid predicted path"))
+        }
+
+        #[zbus(name = "SelectDevices")]
+        async fn select_devices(
+            &self,
+            #[zbus(header)] hdr: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(object_server)] server: &zbus::ObjectServer,
+            session_handle: zbus::zvariant::ObjectPath<'_>,
+            options: HashMap<String, zbus::zvariant::Value<'_>>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            let sender = sender_part(&hdr);
+            let token = portal_options_token(&options, "handle_token");
+            let path = predicted_request_path(&sender, &token);
+            let mode = {
+                let mut st = self.inner.lock().expect("portal state");
+                st.select_calls += 1;
+                st.returned_paths.push(path.clone());
+                st.select
+            };
+            let _ = server
+                .at(
+                    path.clone(),
+                    PortalRequestObj {
+                        path: path.clone(),
+                        inner: Arc::clone(&self.inner),
+                    },
+                )
+                .await;
+            let _ = session_handle;
+            match mode {
+                StepMode::Ok => {
+                    emit_portal_response(conn, &path, 0, HashMap::new()).await;
+                }
+                StepMode::Refuse(code) => {
+                    emit_portal_response(conn, &path, code, HashMap::new()).await;
+                }
+                StepMode::MismatchPath => {
+                    let mismatch = format!("{path}_returned");
+                    {
+                        let mut st = self.inner.lock().expect("portal state");
+                        st.returned_paths.push(mismatch.clone());
+                    }
+                    let conn = conn.clone();
+                    let emit_path = mismatch.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        emit_portal_response(&conn, &emit_path, 0, HashMap::new()).await;
+                    });
+                    return Ok(zbus::zvariant::OwnedObjectPath::try_from(mismatch)
+                        .expect("valid mismatch path"));
+                }
+                StepMode::Silent => {}
+                StepMode::DelayReply(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    emit_portal_response(conn, &path, 0, HashMap::new()).await;
+                }
+                StepMode::Error => {
+                    return Err(zbus::fdo::Error::Failed("mock SelectDevices".into()))
+                }
+                StepMode::Hang => std::future::pending::<()>().await,
+                StepMode::MissingHandle | StepMode::BadHandle => {}
+            }
+            Ok(zbus::zvariant::OwnedObjectPath::try_from(path).expect("valid predicted path"))
+        }
+
+        #[zbus(name = "Start")]
+        async fn start(
+            &self,
+            #[zbus(header)] hdr: zbus::message::Header<'_>,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(object_server)] server: &zbus::ObjectServer,
+            session_handle: zbus::zvariant::ObjectPath<'_>,
+            _parent_window: &str,
+            options: HashMap<String, zbus::zvariant::Value<'_>>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+            let sender = sender_part(&hdr);
+            let token = portal_options_token(&options, "handle_token");
+            let path = predicted_request_path(&sender, &token);
+            let (mode, emit) = {
+                let mut st = self.inner.lock().expect("portal state");
+                st.start_calls += 1;
+                st.returned_paths.push(path.clone());
+                (st.start, st.start_emit_response)
+            };
+            let _ = server
+                .at(
+                    path.clone(),
+                    PortalRequestObj {
+                        path: path.clone(),
+                        inner: Arc::clone(&self.inner),
+                    },
+                )
+                .await;
+            let _ = session_handle;
+            match mode {
+                StepMode::Ok => {
+                    if emit {
+                        emit_portal_response(conn, &path, 0, HashMap::new()).await;
+                    }
+                }
+                StepMode::Refuse(code) => {
+                    emit_portal_response(conn, &path, code, HashMap::new()).await;
+                }
+                StepMode::MismatchPath => {
+                    let mismatch = format!("{path}_returned");
+                    let _ = server
+                        .at(
+                            mismatch.clone(),
+                            PortalRequestObj {
+                                path: mismatch.clone(),
+                                inner: Arc::clone(&self.inner),
+                            },
+                        )
+                        .await;
+                    {
+                        let mut st = self.inner.lock().expect("portal state");
+                        st.returned_paths.push(mismatch.clone());
+                    }
+                    if emit {
+                        let conn = conn.clone();
+                        let emit_path = mismatch.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            emit_portal_response(&conn, &emit_path, 0, HashMap::new()).await;
+                        });
+                    }
+                    return Ok(zbus::zvariant::OwnedObjectPath::try_from(mismatch)
+                        .expect("valid mismatch path"));
+                }
+                StepMode::Silent => {}
+                StepMode::DelayReply(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    if emit {
+                        emit_portal_response(conn, &path, 0, HashMap::new()).await;
+                    }
+                }
+                StepMode::Error => return Err(zbus::fdo::Error::Failed("mock Start".into())),
+                StepMode::Hang => std::future::pending::<()>().await,
+                StepMode::MissingHandle | StepMode::BadHandle => {}
+            }
+            Ok(zbus::zvariant::OwnedObjectPath::try_from(path).expect("valid predicted path"))
+        }
+
+        #[zbus(name = "ConnectToEIS")]
+        async fn connect_to_eis(
+            &self,
+            session_handle: zbus::zvariant::ObjectPath<'_>,
+            options: HashMap<String, zbus::zvariant::Value<'_>>,
+        ) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+            let _ = session_handle;
+            let _ = options;
+            let (mode, stream) = {
+                let mut st = self.inner.lock().expect("portal state");
+                st.connect_calls += 1;
+                (st.connect, st.eis_stream.take())
+            };
+            match mode {
+                StepMode::Ok => {
+                    let stream = stream.expect("fixture must install an EIS peer");
+                    Ok(zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(
+                        stream,
+                    )))
+                }
+                StepMode::Error => Err(zbus::fdo::Error::Failed("mock ConnectToEIS".into())),
+                StepMode::Hang => {
+                    std::future::pending::<()>().await;
+                    unreachable!("pending never resolves")
+                }
+                StepMode::DelayReply(ms) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    let stream = stream.expect("fixture must install an EIS peer");
+                    Ok(zbus::zvariant::OwnedFd::from(std::os::fd::OwnedFd::from(
+                        stream,
+                    )))
+                }
+                _ => Err(zbus::fdo::Error::Failed("unsupported connect mode".into())),
+            }
+        }
+    }
+
+    /// portal 在场但不实现 `ConnectToEIS` 的假后端（老 portal）。
+    struct MockPortalNoEis;
+
+    #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
+    impl MockPortalNoEis {
+        #[zbus(name = "CreateSession")]
+        async fn create_session(&self) {}
+    }
+
+    async fn spawn_portal_service(bus: &TestBus, inner: SharedPortal) -> zbus::Connection {
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(REMOTE_DESKTOP_PATH, MockPortal { inner })
+            .await
+            .expect("register mock portal");
+        server
+            .request_name(
+                zbus::names::WellKnownName::try_from(PORTAL_DESTINATION)
+                    .expect("valid portal bus name"),
+            )
+            .await
+            .expect("claim portal bus name");
+        server
+    }
+
+    async fn spawn_portal_service_without_eis(bus: &TestBus) -> zbus::Connection {
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(REMOTE_DESKTOP_PATH, MockPortalNoEis)
+            .await
+            .expect("register legacy portal");
+        server
+            .request_name(
+                zbus::names::WellKnownName::try_from(PORTAL_DESTINATION)
+                    .expect("valid portal bus name"),
+            )
+            .await
+            .expect("claim portal bus name");
+        server
+    }
+
+    // ---- 假 EIS 对端 ---------------------------------------------------------
+
+    /// EIS 设备布局：单设备全能力 / 键鼠拆分 / 仅键盘（能力缺口）。
+    #[derive(Clone, Copy, Debug)]
+    enum EisLayout {
+        Combined,
+        Split,
+        KeyboardOnly,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum EisRecord {
+        Key(u32, bool),
+        Button(u32, bool),
+        Motion(f32, f32),
+        Scroll(f32, f32),
+        StartEmulating,
+    }
+
+    type EisRecords = Arc<StdMutex<Vec<EisRecord>>>;
+
+    fn wait_readable(fd: &impl AsFd) -> bool {
+        let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+        matches!(rustix::event::poll(&mut fds, None), Ok(n) if n > 0)
+    }
+
+    fn advertised_eis_capabilities() -> BitFlags<reis::request::DeviceCapability> {
+        use reis::request::DeviceCapability;
+        BitFlags::from(DeviceCapability::Keyboard)
+            | BitFlags::from(DeviceCapability::Pointer)
+            | BitFlags::from(DeviceCapability::PointerAbsolute)
+            | BitFlags::from(DeviceCapability::Button)
+            | BitFlags::from(DeviceCapability::Scroll)
+    }
+
+    fn add_layout_devices(
+        layout: EisLayout,
+        seat: &reis::request::Seat,
+    ) -> Vec<reis::request::Device> {
+        use reis::request::DeviceCapability;
+        let caps = |cap: DeviceCapability| BitFlags::from(cap);
+        let devices = match layout {
+            EisLayout::Combined => vec![seat.add_device(
+                Some("combined"),
+                reis::eis::device::DeviceType::Virtual,
+                caps(DeviceCapability::Keyboard)
+                    | caps(DeviceCapability::PointerAbsolute)
+                    | caps(DeviceCapability::Button)
+                    | caps(DeviceCapability::Scroll),
+                |_| {},
+            )],
+            EisLayout::Split => vec![
+                seat.add_device(
+                    Some("keyboard"),
+                    reis::eis::device::DeviceType::Virtual,
+                    caps(DeviceCapability::Keyboard),
+                    |_| {},
+                ),
+                seat.add_device(
+                    Some("pointer"),
+                    reis::eis::device::DeviceType::Virtual,
+                    caps(DeviceCapability::PointerAbsolute)
+                        | caps(DeviceCapability::Button)
+                        | caps(DeviceCapability::Scroll),
+                    |_| {},
+                ),
+            ],
+            EisLayout::KeyboardOnly => vec![seat.add_device(
+                Some("keyboard"),
+                reis::eis::device::DeviceType::Virtual,
+                caps(DeviceCapability::Keyboard),
+                |_| {},
+            )],
+        };
+        for device in &devices {
+            device.resumed();
+        }
+        devices
+    }
+
+    fn record_eis_request(
+        request: reis::request::EisRequest,
+        records: &EisRecords,
+    ) -> Option<bool> {
+        use reis::request::EisRequest;
+        let mut rec = records.lock().expect("eis records");
+        match request {
+            EisRequest::KeyboardKey(key) => {
+                rec.push(EisRecord::Key(
+                    key.key,
+                    key.state == reis::eis::keyboard::KeyState::Press,
+                ));
+            }
+            EisRequest::Button(button) => {
+                rec.push(EisRecord::Button(
+                    button.button,
+                    button.state == reis::eis::button::ButtonState::Press,
+                ));
+            }
+            EisRequest::PointerMotionAbsolute(motion) => {
+                rec.push(EisRecord::Motion(motion.dx_absolute, motion.dy_absolute));
+            }
+            EisRequest::ScrollDelta(scroll) => {
+                rec.push(EisRecord::Scroll(scroll.dx, scroll.dy));
+            }
+            EisRequest::DeviceStartEmulating(_) => {
+                rec.push(EisRecord::StartEmulating);
+            }
+            EisRequest::Disconnect => return Some(false),
+            _ => {}
+        }
+        Some(true)
+    }
+
+    /// 假 EIS 服务端：完成握手 → 按布局广告设备 → 记录注入事件。
+    fn run_eis_server(stream: UnixStream, layout: EisLayout, records: EisRecords) {
+        use reis::request::EisRequestConverter;
+        let context = match reis::eis::Context::new(stream) {
+            Ok(context) => context,
+            Err(_) => return,
+        };
+        let mut handshaker = reis::handshake::EisHandshaker::new(&context, 1);
+        let response = loop {
+            if !wait_readable(&context) {
+                return;
+            }
+            if context.read().is_err() {
+                return;
+            }
+            let mut response = None;
+            while let Some(pending) = context.pending_request() {
+                let reis::PendingRequestResult::Request(request) = pending else {
+                    return;
+                };
+                match handshaker.handle_request(request) {
+                    Ok(Some(done)) => {
+                        response = Some(done);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+            if let Some(response) = response {
+                break response;
+            }
+        };
+        let mut converter = EisRequestConverter::new(&context, response, 2);
+        let seat = converter
+            .handle()
+            .add_seat(Some("seat0"), advertised_eis_capabilities());
+        let mut devices = Vec::new();
+        let _ = converter.handle().flush();
+        loop {
+            if !wait_readable(&context) {
+                return;
+            }
+            match context.read() {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            }
+            while let Some(pending) = context.pending_request() {
+                let reis::PendingRequestResult::Request(request) = pending else {
+                    return;
+                };
+                if converter.handle_request(request).is_err() {
+                    return;
+                }
+                while let Some(request) = converter.next_request() {
+                    if let reis::request::EisRequest::Bind(_) = request {
+                        if devices.is_empty() {
+                            devices = add_layout_devices(layout, &seat);
+                            let _ = converter.handle().flush();
+                        }
+                        continue;
+                    }
+                    match record_eis_request(request, &records) {
+                        Some(true) => {}
+                        _ => return,
+                    }
+                }
+            }
+            let _ = converter.handle().flush();
+        }
+    }
+
+    fn spawn_eis_peer(
+        layout: EisLayout,
+        records: EisRecords,
+    ) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().expect("EIS socketpair");
+        let handle = std::thread::spawn(move || run_eis_server(server, layout, records));
+        (client, handle)
+    }
+
+    async fn wait_for_records(
+        records: &EisRecords,
+        predicate: impl Fn(&[EisRecord]) -> bool,
+    ) -> Vec<EisRecord> {
+        for _ in 0..100 {
+            {
+                let rec = records.lock().expect("eis records");
+                if predicate(&rec) {
+                    return rec.clone();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timed out waiting for EIS records: {:?}",
+            records.lock().expect("eis records")
+        );
+    }
+
+    fn install_eis_peer(inner: &SharedPortal, layout: EisLayout, records: &EisRecords) {
+        let (client, _handle) = spawn_eis_peer(layout, Arc::clone(records));
+        inner.lock().expect("portal state").eis_stream = Some(client);
+    }
+
+    fn key_combo(
+        keys: Vec<agent_shell_core::types::Key>,
+        modifiers: agent_shell_core::types::ModifierMask,
+    ) -> KeyCombo {
+        KeyCombo { keys, modifiers }
+    }
+
+    /// 启动私有 bus + 假 portal + 假 EIS 对端，装配可注入的 `LibeiInput`。
+    async fn libei_fixture(
+        inner: SharedPortal,
+        layout: EisLayout,
+        session_budget: std::time::Duration,
+        setup_budget: std::time::Duration,
+        records: EisRecords,
+    ) -> (TestBus, zbus::Connection, LibeiInput) {
+        let bus = TestBus::start();
+        install_eis_peer(&inner, layout, &records);
+        let portal = spawn_portal_service(&bus, Arc::clone(&inner)).await;
+        let input =
+            LibeiInput::from_bus_with_budgets(bus.connect().await, session_budget, setup_budget)
+                .await
+                .expect("libei probe must accept the mock portal");
+        (bus, portal, input)
+    }
+
+    fn portal_calls(inner: &SharedPortal) -> (usize, usize, usize, usize) {
+        let st = inner.lock().expect("portal state");
+        (
+            st.create_calls,
+            st.select_calls,
+            st.start_calls,
+            st.connect_calls,
+        )
+    }
+
+    #[tokio::test]
+    async fn portal_session_negotiates_combined_device_and_injects_key_combo() {
+        use agent_shell_core::types::{Key, KeyName, ModifierMask};
+
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            Arc::clone(&records),
+        )
+        .await;
+
+        let combo = key_combo(vec![Key::Named(KeyName::Return)], ModifierMask::CTRL);
+        assert_eq!(
+            portal_calls(&inner),
+            (0, 0, 0, 0),
+            "probe must not open a session"
+        );
+        input
+            .ensure_ready(Op::Key(&combo))
+            .await
+            .expect("mock portal must authorize and negotiate");
+        assert_eq!(portal_calls(&inner), (1, 1, 1, 1));
+
+        input.send_key(&combo).await.expect("inject ctrl+Return");
+        let rec = wait_for_records(&records, |r| r.len() >= 5).await;
+        let keys: Vec<EisRecord> = rec
+            .iter()
+            .filter(|r| matches!(r, EisRecord::Key(..)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                EisRecord::Key(29, true),
+                EisRecord::Key(28, true),
+                EisRecord::Key(28, false),
+                EisRecord::Key(29, false),
+            ],
+            "modifier must press first and release last"
+        );
+        assert!(
+            rec.contains(&EisRecord::StartEmulating),
+            "client must start emulating the advertised device"
+        );
+
+        // 会话跨命令复用：第二条命令不再 CreateSession/弹窗。
+        input.send_key(&combo).await.expect("second injection");
+        let rec = wait_for_records(&records, |r| r.len() >= 9).await;
+        assert_eq!(rec.len(), 9, "one cached session, no re-negotiation");
+        assert_eq!(portal_calls(&inner), (1, 1, 1, 1));
+        assert!(
+            matches!(
+                input.health().await,
+                agent_shell_core::component::ComponentHealth::Healthy
+            ),
+            "combined device must cover every used interface"
+        );
+    }
+
+    #[tokio::test]
+    async fn split_devices_serve_move_click_scroll_and_text() {
+        use agent_shell_core::types::{Key, ModifierMask};
+
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Split,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            Arc::clone(&records),
+        )
+        .await;
+
+        // 键盘与指针拆到两个 ei_device：每个操作都必须找到自己的设备。
+        input
+            .ensure_ready(Op::Move(10, 20))
+            .await
+            .expect("split pointer device covers absolute moves");
+        input
+            .ensure_ready(Op::Click(MouseButton::Left))
+            .await
+            .expect("split pointer device covers buttons");
+        input
+            .ensure_ready(Op::Scroll(0, 1))
+            .await
+            .expect("split pointer device covers scroll");
+        input
+            .ensure_ready(Op::Text("a", 0))
+            .await
+            .expect("split keyboard device covers text");
+        assert!(matches!(
+            input.health().await,
+            agent_shell_core::component::ComponentHealth::Healthy
+        ));
+
+        input.mouse_move(120, 340).await.expect("absolute move");
+        input
+            .mouse_click(MouseButton::Left)
+            .await
+            .expect("left click");
+        input.mouse_scroll(0, -2).await.expect("vertical scroll");
+        input.mouse_scroll(3, 0).await.expect("horizontal scroll");
+        input.type_text("aZ", 1).await.expect("type shifted letter");
+
+        let rec = wait_for_records(&records, |r| {
+            r.contains(&EisRecord::Motion(120.0, 340.0))
+                && r.contains(&EisRecord::Scroll(3.0, 0.0))
+                && r.iter().filter(|e| matches!(e, EisRecord::Key(..))).count() >= 6
+        })
+        .await;
+        assert!(rec.contains(&EisRecord::Motion(120.0, 340.0)));
+        assert!(rec.contains(&EisRecord::Button(0x110, true)));
+        assert!(rec.contains(&EisRecord::Button(0x110, false)));
+        assert!(rec.contains(&EisRecord::Scroll(0.0, -2.0)));
+        assert!(rec.contains(&EisRecord::Scroll(3.0, 0.0)));
+        let keys: Vec<EisRecord> = rec
+            .iter()
+            .filter(|r| matches!(r, EisRecord::Key(..)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            &keys[..6],
+            &[
+                EisRecord::Key(30, true),
+                EisRecord::Key(30, false),
+                EisRecord::Key(42, true),
+                EisRecord::Key(44, true),
+                EisRecord::Key(44, false),
+                EisRecord::Key(42, false),
+            ],
+            "lowercase then shift-wrapped uppercase"
+        );
+
+        let err = input
+            .type_text("€", 0)
+            .await
+            .expect_err("unmapped character must fail");
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("cannot type character")),
+            "got: {err:?}"
+        );
+
+        let combo = key_combo(
+            vec![Key::Named(agent_shell_core::types::KeyName::Escape)],
+            ModifierMask::NONE,
+        );
+        input.send_key(&combo).await.expect("named key injection");
+        let rec = wait_for_records(&records, |r| r.contains(&EisRecord::Key(1, false))).await;
+        assert!(rec.contains(&EisRecord::Key(1, true)));
+    }
+
+    #[tokio::test]
+    async fn keyboard_only_session_reports_degraded_and_capability_gap() {
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::KeyboardOnly,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        input
+            .ensure_ready(Op::Key(&combo))
+            .await
+            .expect("keyboard-only session still serves keys");
+        let health = input.health().await;
+        let agent_shell_core::component::ComponentHealth::Degraded(reason) = health else {
+            panic!("keyboard-only session must be degraded, got: {health:?}");
+        };
+        assert!(reason.contains("absolute-pointer"), "{reason}");
+        assert!(reason.contains("button"), "{reason}");
+        assert!(reason.contains("scroll"), "{reason}");
+        assert!(!reason.contains("keyboard"), "{reason}");
+
+        assert!(
+            matches!(
+                input.ensure_ready(Op::Move(1, 2)).await,
+                Err(SetupFailure::CapabilityGap(m)) if m.contains("absolute-pointer")
+            ),
+            "missing absolute pointer must be a capability gap"
+        );
+        let err = input.mouse_move(1, 2).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no absolute-pointer capability")),
+            "got: {err:?}"
+        );
+        let err = input.mouse_click(MouseButton::Left).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no pointer/button capability")),
+            "got: {err:?}"
+        );
+        let err = input.mouse_scroll(0, 1).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no scroll capability")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_session_refusal_maps_to_permission() {
+        let inner = shared_portal();
+        inner.lock().unwrap().create = StepMode::Refuse(1);
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Permission(m))
+                if m.contains("CreateSession") && m.contains("code 1")),
+            "got: {err:?}"
+        );
+        assert_eq!(portal_calls(&inner), (1, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn select_devices_refusal_maps_to_permission() {
+        let inner = shared_portal();
+        inner.lock().unwrap().select = StepMode::Refuse(2);
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Permission(m))
+                if m.contains("SelectDevices") && m.contains("code 2")),
+            "got: {err:?}"
+        );
+        assert_eq!(portal_calls(&inner), (1, 1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn start_refusal_withdraws_request_and_session() {
+        let inner = shared_portal();
+        inner.lock().unwrap().start = StepMode::Refuse(1);
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Permission(m))
+                if m.contains("Start") && m.contains("code 1")),
+            "got: {err:?}"
+        );
+        let st = inner.lock().unwrap();
+        assert_eq!(
+            st.closed_requests.len(),
+            1,
+            "authorization dialog must close"
+        );
+        assert!(
+            st.closed_requests[0].contains("agent_shell_input_start"),
+            "{:?}",
+            st.closed_requests
+        );
+        assert_eq!(st.closed_sessions.len(), 1, "session must be reclaimed");
+        drop(st);
+        assert!(input.state.lock().await.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn create_session_missing_handle_is_diagnosable() {
+        let inner = shared_portal();
+        inner.lock().unwrap().create = StepMode::MissingHandle;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::DBus(m))
+                if m.contains("no session_handle in CreateSession response")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_session_bad_handle_is_diagnosable() {
+        let inner = shared_portal();
+        inner.lock().unwrap().create = StepMode::BadHandle;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::DBus(m))
+                if m.contains("bad session_handle")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_create_session_times_out_with_step_name() {
+        let inner = shared_portal();
+        inner.lock().unwrap().create = StepMode::Silent;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(80),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let started = std::time::Instant::now();
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Timeout(m))
+                if m.contains("CreateSession response exceeded")),
+            "got: {err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "response wait must stay inside the setup budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_start_reply_is_pending_then_resumes() {
+        let inner = shared_portal();
+        inner.lock().unwrap().start = StepMode::DelayReply(120);
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(60),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let first = input.ensure_ready(Op::Key(&combo)).await;
+        assert!(
+            matches!(first, Err(SetupFailure::Pending(_))),
+            "late Start reply must leave the session pending, got: {first:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        input
+            .ensure_ready(Op::Key(&combo))
+            .await
+            .expect("second command resumes the authorized session");
+        assert_eq!(
+            portal_calls(&inner),
+            (1, 1, 1, 1),
+            "resume must not re-create or re-prompt"
+        );
+        assert!(input.state.lock().await.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn session_budget_expiry_withdraws_pending_without_next_command() {
+        let inner = shared_portal();
+        inner.lock().unwrap().start = StepMode::Silent;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(40),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        assert!(matches!(
+            input.ensure_ready(Op::Key(&combo)).await,
+            Err(SetupFailure::Pending(_))
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let (closed_req, closed_sess) = {
+                let st = inner.lock().unwrap();
+                (st.closed_requests.len(), st.closed_sessions.len())
+            };
+            if closed_req > 0 && closed_sess > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expiry task must withdraw the pending dialog"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let st = inner.lock().unwrap();
+        assert!(
+            st.closed_requests[0].contains("agent_shell_input_start"),
+            "{:?}",
+            st.closed_requests
+        );
+        drop(st);
+        assert!(
+            input.state.lock().await.pending.is_none(),
+            "expired pending session must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_session_budget_reports_timeout_without_confirmation() {
+        let inner = shared_portal();
+        inner.lock().unwrap().start = StepMode::Silent;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(300),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Timeout(m))
+                if m.contains("authorization window") && m.contains("withdrawn")),
+            "got: {err:?}"
+        );
+        let st = inner.lock().unwrap();
+        assert_eq!(st.closed_requests.len(), 1);
+        assert_eq!(st.closed_sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_to_eis_error_closes_authorized_session() {
+        let inner = shared_portal();
+        inner.lock().unwrap().connect = StepMode::Error;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::DBus(m))
+                if m.contains("RemoteDesktop call")),
+            "got: {err:?}"
+        );
+        let st = inner.lock().unwrap();
+        assert_eq!(
+            st.closed_sessions.len(),
+            1,
+            "authorized but unusable session must be closed"
+        );
+        drop(st);
+        assert!(input.state.lock().await.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_to_eis_timeout_is_bounded() {
+        let inner = shared_portal();
+        inner.lock().unwrap().connect = StepMode::Hang;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(80),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let started = std::time::Instant::now();
+        let err = input.ensure_ready(Op::Key(&combo)).await.unwrap_err();
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Timeout(m))
+                if m.contains("ConnectToEIS call exceeded")),
+            "got: {err:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(inner.lock().unwrap().closed_sessions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatched_select_devices_path_is_followed() {
+        let inner = shared_portal();
+        inner.lock().unwrap().select = StepMode::MismatchPath;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            Arc::clone(&records),
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        input
+            .ensure_ready(Op::Key(&combo))
+            .await
+            .expect("returned request path must be subscribed");
+        let st = inner.lock().unwrap();
+        assert_eq!(st.select_calls, 1);
+        assert!(
+            st.returned_paths
+                .iter()
+                .any(|p| p.contains("select") && p.ends_with("_returned")),
+            "{:?}",
+            st.returned_paths
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_start_path_is_retained_while_pending() {
+        let inner = shared_portal();
+        {
+            let mut st = inner.lock().unwrap();
+            st.start = StepMode::MismatchPath;
+            st.start_emit_response = false;
+        }
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(60),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        assert!(matches!(
+            input.ensure_ready(Op::Key(&combo)).await,
+            Err(SetupFailure::Pending(_))
+        ));
+        let st = inner.lock().unwrap();
+        let returned = st
+            .returned_paths
+            .iter()
+            .find(|p| p.contains("start") && p.ends_with("_returned"))
+            .cloned()
+            .expect("mock returned a mismatched start path");
+        drop(st);
+        let state = input.state.lock().await;
+        let pending = state.pending.as_ref().expect("session stays pending");
+        assert_eq!(
+            pending.start_request_path, returned,
+            "the re-subscribed path must be retained for the next command"
+        );
+        assert!(
+            pending
+                .session_path
+                .as_str()
+                .contains("agent_shell_input_session"),
+            "{}",
+            pending.session_path
+        );
+    }
+
+    #[tokio::test]
+    async fn from_bus_without_portal_reports_unavailable() {
+        let bus = TestBus::start();
+        let err = match LibeiInput::from_bus(bus.connect().await).await {
+            Ok(_) => panic!("no portal on the private bus"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("xdg-desktop-portal not running")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_without_connect_to_eis_reports_capability_gap() {
+        let bus = TestBus::start();
+        let _portal = spawn_portal_service_without_eis(&bus).await;
+        let err = match LibeiInput::from_bus(bus.connect().await).await {
+            Ok(_) => panic!("legacy portal lacks ConnectToEIS"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            missing_connect_to_eis_reason(&err),
+            Some(MISSING_CONNECT_TO_EIS)
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_without_pending_session_reports_input_error() {
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            inner,
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(1),
+            records,
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let err = resume_pending_portal_session(
+            &input.bus,
+            &mut LibeiState::default(),
+            std::time::Duration::from_secs(1),
+            deadline,
+        )
+        .await
+        .expect_err("no pending session to resume");
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::Input(m))
+                if m.contains("no pending portal session to resume")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_response_on_invalid_path_reports_dbus_error() {
+        let bus = TestBus::start();
+        let conn = bus.connect().await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let err =
+            wait_response_on_path(&conn, "not a valid object path", "CreateSession", deadline)
+                .await
+                .expect_err("invalid request path must be rejected");
+        assert!(
+            matches!(&err, SetupFailure::Unavailable(AgentShellError::DBus(m))
+                if m.contains("request path")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn request_path_rejects_invalid_token() {
+        let err = request_path(
+            "/org/freedesktop/portal/desktop/request/",
+            "1_42",
+            "bad token",
+        )
+        .expect_err("space in token is not a valid object path");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("request path")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn parse_response_body_rejects_wrong_signature() {
+        let body = (0u32, 3u32);
+        let msg = zbus::Message::signal(
+            "/org/freedesktop/portal/desktop/request/1_42/tok",
+            "org.freedesktop.portal.Request",
+            "Response",
+        )
+        .expect("signal builder")
+        .build(&body)
+        .expect("build (uu) message");
+        let err = parse_response_body(&msg).expect_err("(uu) is not the portal signature");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("Response body")),
+            "got: {err:?}"
+        );
+    }
 }

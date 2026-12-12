@@ -454,4 +454,208 @@ mod tests {
         assert!(msg.contains("No such schema"), "got {msg}");
         assert!(msg.contains("x11-setxkbmap"), "got {msg}");
     }
+
+    /// 环境变量沙箱：串行化 env 读写，用例结束恢复原值。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvSandbox {
+        fn clean(keys: &[&'static str]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let saved: Vec<(&'static str, Option<std::ffi::OsString>)> =
+                keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            Self { _lock: lock, saved }
+        }
+
+        fn set(&self, key: &str, value: &str) {
+            std::env::set_var(key, value);
+        }
+
+        fn unset(&self, key: &str) {
+            std::env::remove_var(key);
+        }
+    }
+
+    impl Drop for EnvSandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_home_prefers_xdg_then_home_then_empty() {
+        let env = EnvSandbox::clean(&["XDG_CONFIG_HOME", "HOME"]);
+        env.set("XDG_CONFIG_HOME", "/tmp/agent-shell-xdg");
+        env.set("HOME", "/home/tester");
+        assert_eq!(
+            config_home_from_env(),
+            PathBuf::from("/tmp/agent-shell-xdg")
+        );
+
+        // 空串按未设置处理：不能拼出相对名 `kxkbrc`。
+        env.set("XDG_CONFIG_HOME", "");
+        assert_eq!(
+            config_home_from_env(),
+            PathBuf::from("/home/tester/.config")
+        );
+
+        env.unset("XDG_CONFIG_HOME");
+        assert_eq!(
+            config_home_from_env(),
+            PathBuf::from("/home/tester/.config")
+        );
+
+        env.unset("HOME");
+        assert_eq!(config_home_from_env(), PathBuf::new());
+    }
+
+    #[test]
+    fn session_kind_prefers_xdg_session_type_over_display_vars() {
+        let env = EnvSandbox::clean(&["XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "DISPLAY"]);
+        assert_eq!(detect_session_kind(), SessionKind::Unknown);
+
+        env.set("DISPLAY", ":0");
+        assert_eq!(detect_session_kind(), SessionKind::X11);
+
+        env.set("WAYLAND_DISPLAY", "wayland-0");
+        assert_eq!(detect_session_kind(), SessionKind::Wayland);
+
+        // XDG_SESSION_TYPE 优先于 WAYLAND_DISPLAY/DISPLAY。
+        env.set("XDG_SESSION_TYPE", "x11");
+        assert_eq!(detect_session_kind(), SessionKind::X11);
+        env.set("XDG_SESSION_TYPE", "wayland");
+        assert_eq!(detect_session_kind(), SessionKind::Wayland);
+
+        // 无法识别的取值退回显示变量判定。
+        env.set("XDG_SESSION_TYPE", "tty");
+        assert_eq!(detect_session_kind(), SessionKind::Wayland);
+    }
+
+    #[tokio::test]
+    async fn new_reads_config_home_and_leaves_unreachable_bus_absent() {
+        let env = EnvSandbox::clean(&[
+            "XDG_CONFIG_HOME",
+            "HOME",
+            "XDG_SESSION_TYPE",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ]);
+        env.set("XDG_CONFIG_HOME", "/tmp/agent-shell-new-cfg");
+        env.set("XDG_SESSION_TYPE", "x11");
+        env.set(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agent-shell-peripherals-new-bus",
+        );
+
+        let svc = DesktopPeripherals::new().await;
+        assert_eq!(svc.config_home, PathBuf::from("/tmp/agent-shell-new-cfg"));
+        assert_eq!(svc.session, SessionKind::X11);
+        assert_eq!(svc.gsettings, PathBuf::from("gsettings"));
+        assert_eq!(svc.setxkbmap, PathBuf::from("setxkbmap"));
+        assert!(
+            svc.conn.is_none(),
+            "unreachable session bus must leave conn None"
+        );
+        assert_eq!(svc.de, detect_desktop_environment());
+    }
+
+    #[tokio::test]
+    async fn run_command_non_zero_exit_surfaces_stderr_as_other() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_script(dir.path(), "gsettings", "echo 'schema missing' >&2; exit 2");
+        let err = run_command(&bin, &["get", "org.example", "key"])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("schema missing"), "got {msg}");
+        assert!(msg.contains("get org.example key"), "got {msg}");
+    }
+
+    #[tokio::test]
+    async fn run_command_non_executable_binary_is_other_not_unavailable() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("not-executable");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let err = run_command(&bin, &["-query"]).await.unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+        // 二进制在位但不可执行：不得误判为未安装而触发别的数据源。
+        assert!(err.to_string().contains("spawn"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn touchpad_status_falls_back_from_kwin_to_gsettings() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_script(
+            dir.path(),
+            "gsettings",
+            "case \"$3\" in\n\
+             send-events) echo \"'enabled'\" ;;\n\
+             natural-scroll) echo true ;;\n\
+             tap-to-click) echo false ;;\n\
+             *) exit 1 ;;\nesac",
+        );
+        let svc = DesktopPeripherals::for_test(
+            DesktopEnvironment::KDE,
+            SessionKind::Wayland,
+            None,
+            dir.path().to_path_buf(),
+            bin,
+            dir.path().join("absent"),
+        );
+
+        let status = svc.touchpad_status().await.unwrap();
+        assert_eq!(status.source, SOURCE_GNOME_GSETTINGS);
+        assert_eq!(status.enabled, Some(true));
+        assert_eq!(status.natural_scroll, Some(true));
+        assert_eq!(status.tap_to_click, Some(false));
+        assert!(status.devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn keyboard_layouts_falls_back_to_setxkbmap_in_x11_session() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let gsettings = stub_script(dir.path(), "gsettings", "echo nope >&2; exit 1");
+        let setxkbmap = stub_script(
+            dir.path(),
+            "setxkbmap",
+            "printf 'layout: us\\nvariant: intl\\n'",
+        );
+        let svc = DesktopPeripherals::for_test(
+            DesktopEnvironment::KDE,
+            SessionKind::X11,
+            None,
+            // 无 kxkbrc：第一段失败后依次落到 gsettings、setxkbmap。
+            dir.path().to_path_buf(),
+            gsettings,
+            setxkbmap,
+        );
+
+        let kbd = svc.keyboard_layouts().await.unwrap();
+        assert_eq!(kbd.source, SOURCE_X11_SETXKB);
+        assert_eq!(kbd.active_index, Some(0));
+        assert_eq!(kbd.layouts.len(), 1);
+        assert_eq!(kbd.layouts[0].layout, "us");
+        assert_eq!(kbd.layouts[0].variant.as_deref(), Some("intl"));
+    }
 }

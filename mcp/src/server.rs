@@ -1846,3 +1846,1446 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod inprocess_tests {
+    use super::*;
+
+    use std::io::{BufRead, Write};
+    use std::sync::Mutex as StdMutex;
+
+    /// Serializes tests that mutate process-wide environment variables.
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    /// One scripted reply the fake daemon emits for a request line.
+    enum Reply {
+        Result(Value),
+        Error { code: i32, message: String },
+        Notification(Value),
+        Raw(String),
+        Close,
+    }
+
+    /// In-process daemon over a duplex pipe, speaking the same newline-delimited
+    /// JSON-RPC framing as the real one. Exercises transport handling without a
+    /// process, a desktop session, or a socket on disk.
+    struct Fake {
+        conn: DaemonConnection,
+        log: Arc<StdMutex<Vec<Value>>>,
+    }
+
+    impl Fake {
+        fn new(replies: Vec<Reply>) -> Self {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let log = Arc::new(StdMutex::new(Vec::new()));
+            tokio::spawn(serve_fake(server, replies, Arc::clone(&log)));
+            let (read, write) = tokio::io::split(client);
+            Self {
+                conn: DaemonConnection {
+                    child: None,
+                    stdin: Box::new(write),
+                    reader: BufReader::new(Box::new(read)),
+                    stderr_tail: None,
+                    next_id: 1,
+                    endpoint: "socket test".into(),
+                },
+                log,
+            }
+        }
+
+        fn stderr(mut self, text: &str) -> Self {
+            let mut buf = VecDeque::new();
+            buf.extend(text.bytes());
+            self.conn.stderr_tail = Some(Arc::new(Mutex::new(buf)));
+            self
+        }
+
+        async fn call(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
+            self.conn.call(method, params).await
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.log.lock().expect("request log").clone()
+        }
+
+        fn into_server(self) -> (AgentShellMcpServer, Arc<StdMutex<Vec<Value>>>) {
+            let log = Arc::clone(&self.log);
+            (
+                AgentShellMcpServer {
+                    conn: Mutex::new(Some(self.conn)),
+                },
+                log,
+            )
+        }
+    }
+
+    async fn serve_fake(
+        server: tokio::io::DuplexStream,
+        replies: Vec<Reply>,
+        log: Arc<StdMutex<Vec<Value>>>,
+    ) {
+        let (read, mut write) = tokio::io::split(server);
+        let mut reader = BufReader::new(read);
+        for reply in replies {
+            // Notifications are unsolicited lines on the shared stream: they do
+            // not consume a request and may arrive before the matching reply.
+            if let Reply::Notification(value) = &reply {
+                write_line(&mut write, &value.to_string()).await;
+                continue;
+            }
+            let mut line = String::new();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            log.lock().expect("request log").push(request.clone());
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let message = match reply {
+                Reply::Result(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Reply::Error { code, message } => {
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+                }
+                Reply::Raw(raw) => {
+                    write_line(&mut write, &raw).await;
+                    continue;
+                }
+                Reply::Close => return,
+                Reply::Notification(_) => unreachable!("handled above"),
+            };
+            write_line(&mut write, &message.to_string()).await;
+        }
+    }
+
+    async fn write_line(writer: &mut (impl AsyncWrite + Unpin), text: &str) {
+        let mut line = text.to_string();
+        line.push('\n');
+        let _ = writer.write_all(line.as_bytes()).await;
+        let _ = writer.flush().await;
+    }
+
+    struct WriteFails;
+
+    impl AsyncWrite for WriteFails {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "boom",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FlushFails;
+
+    impl AsyncWrite for FlushFails {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "flush boom",
+            )))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn failing_connection(writer: Box<dyn AsyncWrite + Unpin + Send>) -> DaemonConnection {
+        DaemonConnection {
+            child: None,
+            stdin: writer,
+            reader: BufReader::new(Box::new(tokio::io::empty())),
+            stderr_tail: None,
+            next_id: 1,
+            endpoint: "socket test".into(),
+        }
+    }
+
+    fn expect_transport(error: CallError, code: RpcErrorCode) -> String {
+        match error {
+            CallError::Transport {
+                code: actual,
+                message,
+            } => {
+                assert_eq!(actual, code as i32, "transport code: {message}");
+                message
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    fn expect_local(error: CallError) -> String {
+        match error {
+            CallError::Local(message) => message,
+            other => panic!("expected local error, got {other:?}"),
+        }
+    }
+
+    fn expect_rpc(error: CallError) -> (i32, String) {
+        match error {
+            CallError::Rpc { code, message } => (code, message),
+            other => panic!("expected remote RPC error, got {other:?}"),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-shell-mcp-inproc-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn window_json(native_id: &str, title: &str, app_id: &str, pid: u32) -> Value {
+        json!({
+            "native_id": native_id,
+            "title": title,
+            "app_id": app_id,
+            "pid": pid,
+        })
+    }
+
+    struct EnvGuard(&'static str);
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // ── DaemonConnection::call ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn call_forwards_request_and_returns_matching_result() {
+        let mut fake = Fake::new(vec![Reply::Result(json!({"pong": true}))]);
+        let result = fake
+            .call("daemon.ping", json!({"x": 1}))
+            .await
+            .expect("scripted result");
+        assert_eq!(result, json!({"pong": true}));
+
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["jsonrpc"], "2.0");
+        assert_eq!(requests[0]["id"], 1);
+        assert_eq!(requests[0]["method"], "daemon.ping");
+        assert_eq!(requests[0]["params"], json!({"x": 1}));
+    }
+
+    #[tokio::test]
+    async fn call_advances_request_ids_between_calls() {
+        let mut fake = Fake::new(vec![
+            Reply::Result(json!({"first": 1})),
+            Reply::Result(json!({"second": 2})),
+        ]);
+        assert_eq!(
+            fake.call("daemon.ping", Value::Null).await.unwrap(),
+            json!({"first": 1})
+        );
+        assert_eq!(
+            fake.call("daemon.status", json!({})).await.unwrap(),
+            json!({"second": 2})
+        );
+        assert_eq!(fake.conn.next_id, 3);
+        let ids: Vec<Value> = fake
+            .requests()
+            .into_iter()
+            .map(|request| request["id"].clone())
+            .collect();
+        assert_eq!(ids, vec![json!(1), json!(2)]);
+    }
+
+    #[tokio::test]
+    async fn call_skips_notification_lines_until_matching_response() {
+        let mut fake = Fake::new(vec![
+            Reply::Notification(json!({
+                "jsonrpc": "2.0",
+                "method": "events.notify",
+                "params": {"kind": "WindowOpened"}
+            })),
+            Reply::Notification(json!({
+                "jsonrpc": "2.0",
+                "method": "events.notify",
+                "params": {"kind": "WindowClosed"}
+            })),
+            Reply::Result(json!({"ok": 1})),
+        ]);
+        assert_eq!(
+            fake.call("windows.list", json!({})).await.unwrap(),
+            json!({"ok": 1})
+        );
+        assert_eq!(fake.requests().len(), 1, "notifications must not resend");
+    }
+
+    #[tokio::test]
+    async fn call_rejects_response_with_mismatched_id() {
+        let mut fake = Fake::new(vec![Reply::Raw(
+            r#"{"jsonrpc":"2.0","id":99,"result":{}}"#.to_string(),
+        )]);
+        let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(
+            message.contains("response id mismatch from socket test: got 99 want 1"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_rejects_unparseable_line() {
+        let mut fake = Fake::new(vec![Reply::Raw("this is not json".to_string())]);
+        let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(
+            message.contains("malformed response line from socket test"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_rejects_response_without_jsonrpc_version() {
+        let mut fake = Fake::new(vec![Reply::Raw(r#"{"id":1,"result":{}}"#.to_string())]);
+        let error = fake.call("daemon.status", json!({})).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("malformed response line"), "{message}");
+        assert!(message.contains("bad response line"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn call_rejects_response_without_result_or_error() {
+        let mut fake = Fake::new(vec![Reply::Raw(r#"{"jsonrpc":"2.0","id":1}"#.to_string())]);
+        let error = fake.call("daemon.status", json!({})).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert_eq!(message, "empty result from socket test for daemon.status");
+    }
+
+    #[tokio::test]
+    async fn call_projects_remote_error_and_preserves_code() {
+        let mut fake = Fake::new(vec![Reply::Error {
+            code: RpcErrorCode::NotFound as i32,
+            message: "window w1 is gone".into(),
+        }]);
+        let error = fake.call("windows.op", json!({})).await.unwrap_err();
+        assert!(
+            !error.is_transport(),
+            "remote errors are not transport errors"
+        );
+        assert_eq!(error.render(), "RPC error 1003: window w1 is gone");
+        let (code, message) = expect_rpc(error);
+        assert_eq!(code, RpcErrorCode::NotFound as i32);
+        assert_eq!(message, "window w1 is gone");
+    }
+
+    #[tokio::test]
+    async fn call_reports_eof_with_endpoint_and_stderr_tail() {
+        let mut fake = Fake::new(vec![Reply::Close])
+            .stderr("panic: session lock held\nsecond diagnostic line\n\n");
+        let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(
+            message.contains("daemon (socket test) closed the connection before responding"),
+            "{message}"
+        );
+        assert!(
+            message.contains("; daemon stderr: panic: session lock held | second diagnostic line"),
+            "{message}"
+        );
+        assert!(
+            !message.contains('\n'),
+            "error line stays single-line: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_reports_eof_without_stderr_tail() {
+        let mut fake = Fake::new(vec![Reply::Close]);
+        let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(
+            message.contains("closed the connection before responding"),
+            "{message}"
+        );
+        assert!(!message.contains("daemon stderr"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn call_reports_write_failure_with_endpoint() {
+        let mut conn = failing_connection(Box::new(WriteFails));
+        let error = conn.call("daemon.ping", Value::Null).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert_eq!(message, "write to socket test: boom");
+    }
+
+    #[tokio::test]
+    async fn call_reports_flush_failure_with_endpoint() {
+        let mut conn = failing_connection(Box::new(FlushFails));
+        let error = conn.call("daemon.ping", Value::Null).await.unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert_eq!(message, "flush to socket test: flush boom");
+    }
+
+    // ── probe / closed_error helpers ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn probe_accepts_error_response_as_readiness() {
+        let mut fake = Fake::new(vec![Reply::Error {
+            code: RpcErrorCode::MethodNotFound as i32,
+            message: "unknown method: daemon.ping".into(),
+        }]);
+        assert!(
+            fake.conn.probe(Duration::from_secs(1)).await,
+            "a method-not-found reply still proves the endpoint answers"
+        );
+        assert_eq!(fake.requests()[0]["method"], "daemon.ping");
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_closed_connection() {
+        let mut fake = Fake::new(vec![Reply::Close]);
+        assert!(
+            !fake.conn.probe(Duration::from_secs(1)).await,
+            "EOF before a matching reply is not readiness"
+        );
+    }
+
+    #[test]
+    fn no_response_error_names_spawned_daemon_hint() {
+        let message = expect_transport(
+            no_response_error("spawned /bin/daemon", true, "daemon.ping"),
+            RpcErrorCode::BackendError,
+        );
+        assert!(
+            message.starts_with("no response from spawned /bin/daemon within 10s for daemon.ping"),
+            "{message}"
+        );
+        assert!(message.contains("single-instance lock"), "{message}");
+
+        let message = expect_transport(
+            no_response_error("socket /run/agent-shell.sock", false, "windows.list"),
+            RpcErrorCode::BackendError,
+        );
+        assert_eq!(
+            message,
+            "no response from socket /run/agent-shell.sock within 10s for windows.list"
+        );
+        assert!(!message.contains("single-instance lock"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn stderr_tail_text_empty_buffer_is_empty() {
+        let empty: Arc<Mutex<VecDeque<u8>>> = Arc::new(Mutex::new(VecDeque::new()));
+        assert!(stderr_tail_text(&Some(empty)).await.is_empty());
+    }
+
+    #[test]
+    fn with_stderr_appends_only_non_empty_tail() {
+        assert_eq!(with_stderr("base".into(), ""), "base");
+        assert_eq!(
+            with_stderr("base".into(), "panic: x"),
+            "base; daemon stderr: panic: x"
+        );
+    }
+
+    // ── socket endpoint resolution and connect failures ──────────────────
+
+    #[tokio::test]
+    async fn connect_socket_reports_missing_endpoint() {
+        let dir = temp_dir("missing");
+        let path = dir.join("no-such.sock");
+        let error = match DaemonConnection::connect_socket(&path).await {
+            Ok(_) => panic!("missing socket must not connect"),
+            Err(error) => error,
+        };
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(
+            message.contains(&format!(
+                "cannot connect to daemon socket {}",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("AGENT_SHELL_SOCKET names the resident endpoint"),
+            "{message}"
+        );
+
+        let error =
+            match DaemonConnection::connect_socket_with_timeout(&path, Duration::from_millis(20))
+                .await
+            {
+                Ok(_) => panic!("missing socket must fail quickly"),
+                Err(error) => error,
+            };
+        assert!(
+            error.render().contains("cannot connect to daemon socket"),
+            "{}",
+            error.render()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_endpoint_reads_env_and_ignores_blank_value() {
+        let _lock = env_lock();
+        let _guard = EnvGuard("AGENT_SHELL_SOCKET");
+        let dir = temp_dir("endpoint");
+        let path = dir.join("agent-shell.sock");
+
+        std::env::set_var("AGENT_SHELL_SOCKET", &path);
+        assert_eq!(socket_endpoint(), Some(path.clone()));
+
+        std::env::set_var("AGENT_SHELL_SOCKET", "   ");
+        assert_eq!(socket_endpoint(), None, "blank env value means unset");
+
+        std::env::remove_var("AGENT_SHELL_SOCKET");
+        assert_eq!(socket_endpoint(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── rpc: lazy connect and slot lifecycle ─────────────────────────────
+
+    #[tokio::test]
+    async fn rpc_connects_lazily_to_explicit_endpoint_from_env() {
+        let _lock = env_lock();
+        let _guard = EnvGuard("AGENT_SHELL_SOCKET");
+        let dir = temp_dir("lazy");
+        let socket = dir.join("agent-shell.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let served = std::sync::Arc::new(StdMutex::new(Vec::new()));
+        let served_by_thread = Arc::clone(&served);
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let request: Value = serde_json::from_str(line.trim()).expect("request json");
+                    served_by_thread
+                        .lock()
+                        .expect("served log")
+                        .push(request.clone());
+                    let id = request["id"].clone();
+                    writeln!(
+                        writer,
+                        "{}",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"status":"running"}})
+                    )
+                    .expect("write reply");
+                }
+            }
+        });
+
+        std::env::set_var("AGENT_SHELL_SOCKET", &socket);
+        let server = AgentShellMcpServer::new();
+        let result = server.execute_tool("daemon_status", &Value::Null).await;
+        std::env::remove_var("AGENT_SHELL_SOCKET");
+        handle.join().expect("fake endpoint thread");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let result = result.expect("lazy connect through AGENT_SHELL_SOCKET");
+        assert_eq!(result, json!({"status": "running"}));
+        let log = served.lock().expect("served log");
+        assert_eq!(log[0]["method"], "daemon.status");
+        assert_eq!(
+            server
+                .conn
+                .try_lock()
+                .expect("slot unlocked")
+                .as_ref()
+                .map(|conn| conn.endpoint.clone()),
+            Some(format!("socket {}", socket.display()))
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_drops_connection_after_transport_failure() {
+        let (server, _log) = Fake::new(vec![Reply::Close]).into_server();
+        let error = server
+            .execute_tool("daemon_status", &Value::Null)
+            .await
+            .unwrap_err();
+        assert!(error.is_transport(), "{}", error.render());
+        assert!(
+            server.conn.lock().await.is_none(),
+            "a transport failure must evict the connection for the next call"
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_keeps_connection_after_remote_error() {
+        let (server, _log) = Fake::new(vec![Reply::Error {
+            code: RpcErrorCode::NotFound as i32,
+            message: "no session".into(),
+        }])
+        .into_server();
+        let error = server
+            .execute_tool("daemon_status", &Value::Null)
+            .await
+            .unwrap_err();
+        assert!(!error.is_transport(), "{}", error.render());
+        assert!(
+            server.conn.lock().await.is_some(),
+            "remote errors leave the connection usable"
+        );
+    }
+
+    // ── map_tool: every single-step tool and rejection paths ─────────────
+
+    #[test]
+    fn map_tool_table_maps_every_single_step_tool() {
+        let cases: Vec<(&str, Value, &str, Value)> = vec![
+            (
+                "list_windows",
+                json!({}),
+                "windows.list",
+                json!({"filter": null, "workspace": null}),
+            ),
+            (
+                "list_windows",
+                json!({"app_id": "firefox", "workspace": "1"}),
+                "windows.list",
+                json!({"filter": "firefox", "workspace": "1"}),
+            ),
+            (
+                "query_a11y_elements",
+                json!({}),
+                "a11y.query",
+                json!({"role": null, "name": null, "all": null}),
+            ),
+            (
+                "query_a11y_elements",
+                json!({"role": "button", "name": "OK", "all": true}),
+                "a11y.query",
+                json!({"role": "button", "name": "OK", "all": true}),
+            ),
+            (
+                "subscribe_events",
+                json!({}),
+                "events.subscribe",
+                json!({"filter": null}),
+            ),
+            (
+                "subscribe_events",
+                json!({"events": ["WindowOpened", "workspace"]}),
+                "events.subscribe",
+                json!({"filter": "WindowOpened,workspace"}),
+            ),
+            (
+                "security_check",
+                json!({}),
+                "security.status",
+                json!({"operation": null}),
+            ),
+            (
+                "security_check",
+                json!({"operation": "screenshot.capture"}),
+                "security.status",
+                json!({"operation": "screenshot.capture"}),
+            ),
+            ("daemon_status", json!({}), "daemon.status", json!({})),
+            (
+                "ime_set_engine",
+                json!({"engine": "pinyin"}),
+                "ime.engine.set",
+                json!({"engine": "pinyin"}),
+            ),
+            (
+                "ime_type",
+                json!({"text": "héllo"}),
+                "ime.type",
+                json!({"text": "héllo"}),
+            ),
+            (
+                "set_brightness",
+                json!({"value": 42}),
+                "brightness.set",
+                json!({"value": 42}),
+            ),
+            ("file_picker", json!({}), "file.pick", json!({})),
+            (
+                "file_trash",
+                json!({"path": "/tmp/x"}),
+                "file.trash",
+                json!({"path": "/tmp/x"}),
+            ),
+            (
+                "default_app_get",
+                json!({"mime": "text/plain"}),
+                "mime.get",
+                json!({"mime": "text/plain"}),
+            ),
+            (
+                "default_app_set",
+                json!({"mime": "text/plain", "app": "editor"}),
+                "mime.set",
+                json!({"mime": "text/plain", "app": "editor"}),
+            ),
+            ("bluetooth_scan", json!({}), "bluetooth.scan", json!({})),
+            ("list_timers", json!({}), "timer.list", json!({})),
+        ];
+
+        for (tool, args, expected_method, expected_params) in cases {
+            let (method, params) = AgentShellMcpServer::map_tool(tool, &args)
+                .unwrap_or_else(|error| panic!("{tool}: {error}"))
+                .unwrap_or_else(|| panic!("{tool} must map as a single step"));
+            assert_eq!(method, expected_method, "{tool}");
+            assert_eq!(params, expected_params, "{tool}");
+        }
+    }
+
+    #[test]
+    fn map_tool_rejects_unknown_tool_name() {
+        let error = AgentShellMcpServer::map_tool("nope", &json!({})).unwrap_err();
+        assert_eq!(error, "unknown tool: nope");
+    }
+
+    #[test]
+    fn event_filter_accepts_absent_or_null_and_rejects_non_array() {
+        assert_eq!(event_filter(&json!({})).unwrap(), None);
+        assert_eq!(event_filter(&json!({"events": null})).unwrap(), None);
+        assert_eq!(event_filter(&json!({"events": []})).unwrap(), None);
+        assert_eq!(
+            event_filter(&json!({"events": ["window"]})).unwrap(),
+            Some("window".to_string())
+        );
+        assert!(event_filter(&json!({"events": "window"})).is_err());
+        assert!(event_filter(&json!({"events": ["window", 3]})).is_err());
+    }
+
+    #[test]
+    fn parse_area_rejects_malformed_shapes() {
+        assert_eq!(parse_area(&json!({})).unwrap(), None);
+        assert_eq!(parse_area(&json!({"area": null})).unwrap(), None);
+        assert_eq!(
+            parse_area(&json!({"area": [1, 2, 3, 4]})).unwrap(),
+            Some([1, 2, 3, 4])
+        );
+        for bad in [
+            json!({"area": "1,2,3,4"}),
+            json!({"area": [1, 2, 3]}),
+            json!({"area": [1, 2, 3, 4, 5]}),
+            json!({"area": [1, 2, 3, 4.5]}),
+            json!({"area": [0, 0, (i64::from(i32::MAX) + 1), 1]}),
+        ] {
+            assert!(parse_area(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn screenshot_params_rejects_non_string_target() {
+        let error = screenshot_params(&json!({"target": 5})).unwrap_err();
+        assert_eq!(error, "screenshot target must be a string");
+    }
+
+    // ── execute_tool dispatch ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn execute_tool_rejects_unknown_tool_locally() {
+        let (server, log) = Fake::new(Vec::new()).into_server();
+        let error = server.execute_tool("nope", &json!({})).await.unwrap_err();
+        assert_eq!(expect_local(error), "unknown tool: nope");
+        assert_eq!(log.lock().expect("daemon log").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn execute_tool_forwards_single_step_tool_to_daemon() {
+        let (server, log) = Fake::new(vec![Reply::Result(json!({"running": true}))]).into_server();
+        let result = server
+            .execute_tool("daemon_status", &json!({}))
+            .await
+            .expect("daemon.status succeeds");
+        assert_eq!(result, json!({"running": true}));
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "daemon.status");
+        assert_eq!(requests[0]["params"], json!({}));
+    }
+
+    // ── screenshot execution ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn screenshot_sends_capture_params_for_area() {
+        let (server, log) =
+            Fake::new(vec![Reply::Result(json!({"path": "/tmp/shot.ppm"}))]).into_server();
+        let result = server
+            .execute_tool(
+                "screenshot",
+                &json!({"target": "area", "area": [1, 2, 3, 4]}),
+            )
+            .await
+            .expect("screenshot capture");
+        assert_eq!(result, json!({"path": "/tmp/shot.ppm"}));
+
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests[0]["method"], "screenshot.capture");
+        assert_eq!(requests[0]["params"]["area"], json!([1, 2, 3, 4]));
+        assert_eq!(requests[0]["params"]["window"], Value::Null);
+        assert!(
+            requests[0]["params"]["output_path"]
+                .as_str()
+                .expect("output_path")
+                .starts_with("/tmp/agent-shell-mcp-"),
+            "{}",
+            requests[0]["params"]["output_path"]
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_rejects_conflicting_target_before_rpc() {
+        let (server, log) = Fake::new(Vec::new()).into_server();
+        let error = server
+            .execute_tool("screenshot", &json!({"target": "screen", "window": "0x1"}))
+            .await
+            .unwrap_err();
+        let message = expect_local(error);
+        assert_eq!(
+            message,
+            "screenshot target=screen takes neither `window` nor `area`"
+        );
+        assert_eq!(log.lock().expect("daemon log").len(), 0);
+    }
+
+    // ── click_element ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn click_element_rejects_missing_role_and_name() {
+        let (server, log) = Fake::new(Vec::new()).into_server();
+        let error = server
+            .execute_tool("click_element", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            expect_local(error),
+            "click_element requires `role` and/or `name`"
+        );
+        assert_eq!(log.lock().expect("daemon log").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn click_element_rejects_malformed_fallback_coordinate() {
+        let (server, _log) = Fake::new(Vec::new()).into_server();
+        let error = server
+            .execute_tool(
+                "click_element",
+                &json!({"role": "button", "fallback_coordinate": [1]}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            expect_local(error),
+            "fallback_coordinate must be [x, y] integers"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_element_propagates_query_error_without_fallback() {
+        let (server, _log) = Fake::new(vec![Reply::Error {
+            code: RpcErrorCode::BackendUnavailable as i32,
+            message: "a11y bus unavailable".into(),
+        }])
+        .into_server();
+        let error = server
+            .execute_tool("click_element", &json!({"role": "button"}))
+            .await
+            .unwrap_err();
+        let (code, message) = expect_rpc(error);
+        assert_eq!(code, RpcErrorCode::BackendUnavailable as i32);
+        assert_eq!(message, "a11y bus unavailable");
+    }
+
+    #[tokio::test]
+    async fn click_element_falls_back_to_coordinates_when_query_fails() {
+        let (server, log) = Fake::new(vec![
+            Reply::Error {
+                code: RpcErrorCode::BackendUnavailable as i32,
+                message: "a11y bus unavailable".into(),
+            },
+            Reply::Result(json!({"sent": true})),
+        ])
+        .into_server();
+        let result = server
+            .execute_tool(
+                "click_element",
+                &json!({"name": "OK", "fallback_coordinate": [10, 20]}),
+            )
+            .await
+            .expect("coordinate fallback");
+        assert_eq!(result, json!({"sent": true}));
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1]["method"], "input.send");
+        assert_eq!(
+            requests[1]["params"],
+            json!({"kind": "click", "payload": {"button": "left", "at": [10, 20]}})
+        );
+    }
+
+    #[tokio::test]
+    async fn click_element_reports_missing_element_without_fallback() {
+        let (server, _log) = Fake::new(vec![Reply::Result(json!({"elements": []}))]).into_server();
+        let error = server
+            .execute_tool("click_element", &json!({"role": "button"}))
+            .await
+            .unwrap_err();
+        let message = expect_local(error);
+        assert!(
+            message.contains("a11y element not found (role=Some(\"button\"), name=None)"),
+            "{message}"
+        );
+        assert!(message.contains("pass `fallback_coordinate`"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn click_element_falls_back_when_no_element_matches() {
+        let (server, log) = Fake::new(vec![
+            Reply::Result(json!({"elements": []})),
+            Reply::Result(json!({"sent": true})),
+        ])
+        .into_server();
+        let result = server
+            .execute_tool(
+                "click_element",
+                &json!({"role": "checkbox", "fallback_coordinate": [3, 4]}),
+            )
+            .await
+            .expect("fallback click");
+        assert_eq!(result, json!({"sent": true}));
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests[1]["method"], "input.send");
+        assert_eq!(requests[1]["params"]["payload"]["at"], json!([3, 4]));
+    }
+
+    #[tokio::test]
+    async fn click_element_rejects_ambiguous_matches_with_candidates() {
+        let (server, _log) = Fake::new(vec![Reply::Result(json!({
+            "elements": [
+                {"path": "/p1", "name": "OK", "role": "button"},
+                {"path": "/p2", "name": "OK", "role": "button"}
+            ]
+        }))])
+        .into_server();
+        let error = server
+            .execute_tool("click_element", &json!({"name": "OK"}))
+            .await
+            .unwrap_err();
+        let message = expect_local(error);
+        assert!(
+            message.contains("a11y element ambiguous: 2 matches for role=None, name=Some(\"OK\")"),
+            "{message}"
+        );
+        assert!(message.contains("\"OK\" (button) at /p1"), "{message}");
+        assert!(message.contains("\"OK\" (button) at /p2"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn click_element_rejects_element_without_path() {
+        let (server, _log) = Fake::new(vec![Reply::Result(
+            json!({"elements": [{"name": "OK", "role": "button"}]}),
+        )])
+        .into_server();
+        let error = server
+            .execute_tool("click_element", &json!({"name": "OK"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            expect_local(error),
+            "malformed a11y.query element: missing path"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_element_triggers_action_on_single_match() {
+        let (server, log) = Fake::new(vec![
+            Reply::Result(json!({
+                "elements": [{"path": "/p1", "bus_name": ":1.42", "name": "OK", "role": "button"}]
+            })),
+            Reply::Result(json!({"clicked": true})),
+        ])
+        .into_server();
+        let result = server
+            .execute_tool("click_element", &json!({"name": "OK"}))
+            .await
+            .expect("action succeeds");
+        assert_eq!(result, json!({"clicked": true}));
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests[1]["method"], "a11y.action");
+        assert_eq!(
+            requests[1]["params"],
+            json!({"path": "/p1", "bus": ":1.42"})
+        );
+    }
+
+    #[tokio::test]
+    async fn click_element_propagates_action_error_without_fallback() {
+        let (server, _log) = Fake::new(vec![
+            Reply::Result(json!({
+                "elements": [{"path": "/p1", "name": "OK", "role": "button"}]
+            })),
+            Reply::Error {
+                code: RpcErrorCode::BackendError as i32,
+                message: "no action interface".into(),
+            },
+        ])
+        .into_server();
+        let error = server
+            .execute_tool("click_element", &json!({"name": "OK"}))
+            .await
+            .unwrap_err();
+        let (code, message) = expect_rpc(error);
+        assert_eq!(code, RpcErrorCode::BackendError as i32);
+        assert_eq!(message, "no action interface");
+    }
+
+    #[tokio::test]
+    async fn click_element_falls_back_when_action_fails() {
+        let (server, log) = Fake::new(vec![
+            Reply::Result(json!({
+                "elements": [{"path": "/p1", "name": "OK", "role": "button"}]
+            })),
+            Reply::Error {
+                code: RpcErrorCode::BackendError as i32,
+                message: "no action interface".into(),
+            },
+            Reply::Result(json!({"sent": true})),
+        ])
+        .into_server();
+        let result = server
+            .execute_tool(
+                "click_element",
+                &json!({"name": "OK", "fallback_coordinate": [7, 8]}),
+            )
+            .await
+            .expect("fallback click after action failure");
+        assert_eq!(result, json!({"sent": true}));
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2]["method"], "input.send");
+        assert_eq!(requests[2]["params"]["payload"]["at"], json!([7, 8]));
+    }
+
+    // ── focus_window ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn focus_window_requires_selector_before_any_rpc() {
+        let (server, log) = Fake::new(Vec::new()).into_server();
+        let error = server
+            .execute_tool("focus_window", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            expect_local(error),
+            "focus_window requires one of window_id/app_id/title/pid"
+        );
+        assert_eq!(log.lock().expect("daemon log").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn focus_window_resolves_target_then_sends_focus_op() {
+        let (server, log) = Fake::new(vec![
+            Reply::Result(json!({"windows": [
+                window_json("0x1", "Firefox", "firefox", 100),
+                window_json("0x2", "Terminal", "kitty", 200)
+            ]})),
+            Reply::Result(json!({"focused": "0x2"})),
+        ])
+        .into_server();
+        let result = server
+            .execute_tool("focus_window", &json!({"app_id": "kitty"}))
+            .await
+            .expect("focus succeeds");
+        assert_eq!(result, json!({"focused": "0x2"}));
+
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["method"], "windows.list");
+        assert_eq!(requests[0]["params"], json!({"filter": null}));
+        assert_eq!(requests[1]["method"], "windows.op");
+        assert_eq!(
+            requests[1]["params"],
+            json!({"op": "focus", "target": "0x2"})
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_window_reports_malformed_window_list() {
+        let (server, _log) = Fake::new(vec![Reply::Result(json!({"windows": 5}))]).into_server();
+        let error = server
+            .execute_tool("focus_window", &json!({"app_id": "kitty"}))
+            .await
+            .unwrap_err();
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(
+            message.contains("malformed windows.list response"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_window_propagates_ambiguous_target() {
+        let (server, log) = Fake::new(vec![Reply::Result(json!({"windows": [
+            window_json("w1", "Terminal", "kitty", 10),
+            window_json("w2", "Terminal", "kitty", 11)
+        ]}))])
+        .into_server();
+        let error = server
+            .execute_tool("focus_window", &json!({"app_id": "kitty"}))
+            .await
+            .unwrap_err();
+        let message = expect_local(error);
+        assert!(
+            message.contains("2 windows match app_id=\"kitty\""),
+            "{message}"
+        );
+        assert_eq!(
+            log.lock().expect("daemon log").len(),
+            1,
+            "ambiguity must not send a write op"
+        );
+    }
+
+    // ── wait_for_window ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn wait_for_window_requires_app_id() {
+        let (server, log) = Fake::new(Vec::new()).into_server();
+        let error = server
+            .execute_tool("wait_for_window", &json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(expect_local(error), "missing required param: app_id");
+        assert_eq!(log.lock().expect("daemon log").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_rejects_conflicting_timeouts() {
+        let (server, log) = Fake::new(Vec::new()).into_server();
+        let error = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kitty", "timeout": "1s", "timeout_ms": 10}),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            expect_local(error).contains("timeout 与 timeout_ms 二选一"),
+            "conflicting timeout params must be rejected locally"
+        );
+        assert_eq!(log.lock().expect("daemon log").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_returns_first_match() {
+        let (server, log) = Fake::new(vec![Reply::Result(json!({"windows": [
+            window_json("0x9", "Terminal", "kitty", 10)
+        ]}))])
+        .into_server();
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kitty", "timeout_ms": 0}),
+            )
+            .await
+            .expect("window found");
+        assert_eq!(result["found"], true);
+        assert_eq!(result["app_id"], "kitty");
+        assert_eq!(result["window"]["native_id"], "0x9");
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests[0]["method"], "windows.list");
+        assert_eq!(requests[0]["params"], json!({"filter": "kitty"}));
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_reports_timeout_without_match() {
+        let (server, _log) = Fake::new(vec![Reply::Result(json!({"windows": []}))]).into_server();
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kitty", "timeout_ms": 0}),
+            )
+            .await
+            .expect("empty poll is not an error");
+        assert_eq!(
+            result,
+            json!({"found": false, "app_id": "kitty", "timeout_ms": 0})
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_treats_missing_window_array_as_empty() {
+        let (server, _log) = Fake::new(vec![Reply::Result(json!({"windows": {}}))]).into_server();
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kitty", "timeout_ms": 0}),
+            )
+            .await
+            .expect("non-array windows is an empty poll");
+        assert_eq!(result["found"], false);
+    }
+
+    // ── MCP handshake / tools/list / tools/call over in-process transport ─
+
+    async fn send_line(writer: &mut tokio::io::DuplexStream, value: &Value) {
+        let mut line = serde_json::to_string(value).expect("serialize request");
+        line.push('\n');
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .expect("write request line");
+    }
+
+    async fn read_line_json(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("response within deadline")
+            .expect("read response line");
+        serde_json::from_str(line.trim()).expect("response is JSON")
+    }
+
+    #[tokio::test]
+    async fn stdio_round_trip_serves_tool_listing_and_projects_results() {
+        let (server, daemon_log) =
+            Fake::new(vec![Reply::Result(json!({"running": true}))]).into_server();
+        let (mut client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            if let Ok(running) = serve_server(server, (server_in, server_out)).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let mut client_in = BufReader::new(client_in);
+
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "coverage", "version": "0.1.0"}
+                }
+            }),
+        )
+        .await;
+        let init = read_line_json(&mut client_in).await;
+        assert_eq!(init["id"], 1);
+        assert!(
+            init["result"]["capabilities"]["tools"].is_object(),
+            "initialize must declare tool capability: {init}"
+        );
+        assert_eq!(
+            init["result"]["instructions"].as_str(),
+            Some("agent-shell MCP server for Linux desktop automation")
+        );
+
+        send_line(
+            &mut client_out,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        send_line(
+            &mut client_out,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .await;
+        let listed = read_line_json(&mut client_in).await;
+        let tools = listed["result"]["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 18);
+        assert!(tools.iter().any(|tool| tool["name"] == "daemon_status"));
+
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "daemon_status"}
+            }),
+        )
+        .await;
+        let called = read_line_json(&mut client_in).await;
+        assert_eq!(called["id"], 3);
+        assert_eq!(
+            called["result"]["structuredContent"],
+            json!({"running": true})
+        );
+        assert_eq!(called["result"]["isError"], false);
+        assert!(
+            called["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text content")
+                .contains("\"running\": true"),
+            "{called}"
+        );
+
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "nope", "arguments": {}}
+            }),
+        )
+        .await;
+        let failed = read_line_json(&mut client_in).await;
+        assert_eq!(failed["id"], 4);
+        assert_eq!(failed["result"]["isError"], true);
+        assert_eq!(
+            failed["result"]["content"][0]["text"],
+            "error: unknown tool: nope"
+        );
+        assert_eq!(daemon_log.lock().expect("daemon log").len(), 1);
+
+        drop(client_out);
+        drop(client_in);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("server task stops when the client closes")
+            .expect("server task joins");
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_polls_again_after_sleep_before_deadline() {
+        let (server, log) = Fake::new(vec![
+            Reply::Result(json!({"windows": []})),
+            Reply::Result(json!({"windows": [
+                window_json("0x5", "Late", "kitty", 10)
+            ]})),
+        ])
+        .into_server();
+        let result = server
+            .execute_tool(
+                "wait_for_window",
+                &json!({"app_id": "kitty", "timeout_ms": 50}),
+            )
+            .await
+            .expect("second poll finds the window");
+        assert_eq!(result["found"], true);
+        assert_eq!(result["window"]["native_id"], "0x5");
+        assert_eq!(
+            log.lock().expect("daemon log").len(),
+            2,
+            "an empty first poll must be retried before the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_error_reports_child_exit_status() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("exit 7")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn helper");
+        let status = child.wait().await.expect("wait helper");
+        let error = closed_error("spawned /bin/agent-shell-daemon", &None, Some(status)).await;
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert_eq!(
+            message,
+            "daemon (spawned /bin/agent-shell-daemon) exited before responding (exit status: 7)"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_spawned_child_and_clears_it() {
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn helper");
+        let pid = child.id().expect("child pid");
+        let mut conn = failing_connection(Box::new(WriteFails));
+        conn.child = Some(child);
+        conn.shutdown();
+        assert!(conn.child.is_none(), "shutdown must take the child");
+        conn.shutdown();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} survived shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_stderr_drain_keeps_only_the_tail_cap() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("yes x | head -c 70000 >&2")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn stderr producer");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let tail = spawn_stderr_drain(stderr);
+        child.wait().await.expect("wait producer");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let len = tail.lock().await.len();
+            if len == STDERR_TAIL_CAP {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stderr drain did not reach the cap, saw {len} bytes"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let buf = tail.lock().await;
+        assert_eq!(buf.len(), STDERR_TAIL_CAP, "tail keeps exactly the cap");
+        assert!(
+            buf.iter().all(|byte| *byte == b'x' || *byte == b'\n'),
+            "tail keeps the last bytes, not the first"
+        );
+    }
+}

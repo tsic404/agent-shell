@@ -851,6 +851,7 @@ impl EventStream for WlrEventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
 
     #[test]
     fn connect_fails_cleanly_without_wayland_display() {
@@ -915,5 +916,247 @@ mod tests {
     fn wlr_state_find_handle_empty() {
         let state = WlrState::new();
         assert!(state.find_handle("nonexistent").is_none());
+    }
+
+    /// 最小 Wayland 服务端：只回应 `wl_display.sync`（roundtrip 所需），
+    /// 不公布任何 global。返回客户端一侧的 socket。
+    ///
+    /// 用裸 socket 而非 wayland-backend 服务端，是因为本 crate 只依赖
+    /// wayland-client；协议握手仅需两条固定报文（8 字节头 + 4 字节参数）。
+    fn spawn_bare_wayland_socket() -> std::os::unix::net::UnixStream {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone server"));
+            let mut writer = server;
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object id"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("size/opcode"));
+                let size = (word >> 16) as usize;
+                let opcode = word & 0xffff;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                // wl_display.sync(new_id) → wl_callback.done(serial) + delete_id。
+                if object == 1 && opcode == 0 && body.len() >= 4 {
+                    let callback = u32::from_le_bytes(body[0..4].try_into().expect("new id"));
+                    let mut out = Vec::with_capacity(24);
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 0).to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 1).to_le_bytes());
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    if writer.write_all(&out).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+        });
+        client
+    }
+
+    /// 在裸服务端上装配组件：无任何 global → 全部绑定失败，协议通道降级。
+    fn bare_compositor() -> WlrWaylandCompositor {
+        let conn = wayland_client::Connection::from_socket(spawn_bare_wayland_socket())
+            .expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        assert_eq!(ds.global_count(), 0, "bare server advertises no globals");
+        WlrWaylandCompositor::connect_with(ds).expect("assemble on bare server")
+    }
+
+    #[test]
+    fn bare_server_bind_failures_cover_all_protocols() {
+        let comp = bare_compositor();
+        assert_eq!(comp.bound_count(), 0);
+        // 7 个协议各自记录一条失败明细（doctor 逐行报告所需）。
+        let names: Vec<&str> = comp.bind_failures().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names.len(), 7);
+        assert!(names.contains(&"zwlr_foreign_toplevel_manager_v1"));
+        assert!(names.contains(&"zwlr_output_manager_v1"));
+        assert!(names.contains(&"zwlr_screencopy_manager_v1"));
+        assert!(names.contains(&"zwlr_virtual_pointer_manager_v1"));
+        assert!(names.contains(&"ext_workspace_manager_v1"));
+        assert!(names.contains(&"zwp_virtual_keyboard_manager_v1"));
+        assert!(names.contains(&"ext_data_control_manager_v1"));
+        assert!(comp
+            .bindings()
+            .bind_failures
+            .iter()
+            .all(|(_, e)| !e.is_empty()));
+    }
+
+    #[test]
+    fn bare_server_doctor_lines_report_unbound_protocols_and_degraded_stream() {
+        let comp = bare_compositor();
+        let lines = comp.doctor_lines();
+        assert!(
+            lines[0].contains("wl_display connected, 0 globals"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("⚠ wlr 协议      : 0/7 bound"),
+            "{lines:?}"
+        );
+        // 逐协议明细行：7 行都标 not bound。
+        let not_bound = lines.iter().filter(|l| l.contains("not bound")).count();
+        assert_eq!(not_bound, 7, "{lines:?}");
+        assert_eq!(
+            lines.last().unwrap(),
+            "⚠ 事件流       : foreign-toplevel unbound (portal/AT-SPI 降级)"
+        );
+    }
+
+    #[test]
+    fn bare_server_capabilities_are_all_off() {
+        let comp = bare_compositor();
+        let caps = comp.capabilities();
+        assert!(!caps.window_management);
+        assert!(!caps.workspace_management);
+        assert!(!caps.monitor_layout);
+        assert!(!caps.window_events);
+        assert!(!caps.workspace_events);
+        assert!(!caps.native_input);
+        assert!(!caps.native_capture);
+        assert!(!caps.virtual_desktops);
+        assert!(!caps.effects_control);
+    }
+    /// 极简执行器：这些 future 只做同步 socket 往返，无计时器。
+    fn block_on<F: Future>(future: F) -> F::Output {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(value) => return value,
+                Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    #[test]
+    fn bare_server_health_degrades_with_no_protocols() {
+        block_on(async {
+            let comp = bare_compositor();
+            let health = comp.health().await;
+            assert!(matches!(health, ComponentHealth::Degraded(_)));
+            assert_eq!(comp.name(), "wlr-wayland-compositor");
+            assert_eq!(comp.component_type(), ComponentType::Compositor);
+            assert!(comp.is_available());
+        });
+    }
+
+    #[test]
+    fn bare_server_window_queries_are_empty_and_refresh_succeeds() {
+        block_on(async {
+            let comp = bare_compositor();
+            assert!(comp.list_windows().await.expect("refresh ok").is_empty());
+            assert!(comp
+                .get_active_window()
+                .await
+                .expect("refresh ok")
+                .is_none());
+            assert!(comp.list_workspaces().await.expect("refresh ok").is_empty());
+            assert!(comp.list_monitors().await.expect("static empty").is_empty());
+            let missing = WindowId {
+                native_id: "wl_toplevel@42".into(),
+                de_type: DesktopEnvironment::WLRWayland,
+            };
+            let err = comp.get_window_info(&missing).await.unwrap_err();
+            assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+        });
+    }
+
+    #[test]
+    fn bare_server_window_ops_fail_with_not_implemented() {
+        block_on(async {
+            let comp = bare_compositor();
+            let id = WindowId {
+                native_id: "wl_toplevel@1".into(),
+                de_type: DesktopEnvironment::WLRWayland,
+            };
+            for result in [
+                comp.move_window(&id, 1, 2).await,
+                comp.resize_window(&id, 10, 20).await,
+                comp.set_window_geometry(
+                    &id,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                )
+                .await,
+            ] {
+                assert!(
+                    matches!(result, Err(AgentShellError::NotImplemented(_))),
+                    "{result:?}"
+                );
+            }
+            assert!(matches!(
+                comp.activate_workspace(&WorkspaceId {
+                    native_id: "ws-1".into(),
+                    de_type: DesktopEnvironment::WLRWayland,
+                })
+                .await,
+                Err(AgentShellError::NotImplemented(_))
+            ));
+            assert!(matches!(
+                comp.move_window_to_workspace(
+                    &id,
+                    &WorkspaceId {
+                        native_id: "ws-1".into(),
+                        de_type: DesktopEnvironment::WLRWayland,
+                    }
+                )
+                .await,
+                Err(AgentShellError::NotImplemented(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn bare_server_handle_ops_report_window_not_found() {
+        block_on(async {
+            let comp = bare_compositor();
+            let id = WindowId {
+                native_id: "wl_toplevel@9".into(),
+                de_type: DesktopEnvironment::WLRWayland,
+            };
+            for result in [
+                comp.focus_window(&id).await,
+                comp.minimize_window(&id).await,
+                comp.unminimize_window(&id).await,
+                comp.maximize_window(&id).await,
+                comp.close_window(&id).await,
+            ] {
+                assert!(
+                    matches!(result, Err(AgentShellError::WindowNotFound(_))),
+                    "{result:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn bare_server_event_stream_ends_immediately() {
+        block_on(async {
+            let comp = bare_compositor();
+            let stream = comp.subscribe().await.expect("subscribe builds stream");
+            assert!(stream.next_event().await.is_none());
+        });
     }
 }

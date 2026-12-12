@@ -967,4 +967,747 @@ mod tests {
             "timeout must be readable and name the command: {message}"
         );
     }
+
+    // ───────── 进程内假 daemon：往返/协议/订阅/重试 ─────────
+    use agent_shell_rpc::RpcErrorCode;
+
+    use super::fake_daemon::{FakeDaemon, FakeReply};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_skips_notifications_and_returns_matching_result() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Raw(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"events.notify\",\"params\":{\"x\":1}}\n\
+                 {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n"
+                    .into(),
+            )
+        });
+        let mut c = d.client().await;
+        let v = match c.call_rpc(method::DOCTOR, Value::Null).await {
+            Ok(v) => v,
+            Err(_) => panic!("call_rpc must succeed"),
+        };
+        assert_eq!(v, json!({ "ok": true }));
+        assert_eq!(d.methods(), vec![method::DOCTOR]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_maps_error_payload_to_rpc_error_with_code() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(RpcErrorCode::BackendError as i32, "rootd: boom")
+        });
+        let mut c = d.client().await;
+        let err = match c
+            .call_rpc(method::HOSTNAME_SET, json!({ "hostname": "h" }))
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("daemon error must surface"),
+        };
+        match &err {
+            CallError::Rpc { code, message } => {
+                assert_eq!(*code, RpcErrorCode::BackendError as i32);
+                assert_eq!(message, "rootd: boom");
+            }
+            CallError::Other(m) => panic!("expected Rpc error, got {m}"),
+        }
+        assert_eq!(err.to_string(), "rpc error 1005: rootd: boom");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_rejects_mismatched_response_id() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Raw("{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n".into())
+        });
+        let mut c = d.client().await;
+        let e = c.call0(method::DOCTOR).await.unwrap_err();
+        assert!(e.contains("response id mismatch: got 99 want 1"), "{e}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_rejects_malformed_response_and_non_json_line() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Raw("{\"jsonrpc\":\"2.0\",\"id\":1}\n".into()));
+        let mut c = d.client().await;
+        assert_eq!(
+            c.call0(method::DOCTOR).await.unwrap_err(),
+            "malformed response: neither result nor error"
+        );
+
+        let d = FakeDaemon::new(|_, _| FakeReply::Raw("not json\n".into()));
+        let mut c = d.client().await;
+        let e = c.call0(method::DOCTOR).await.unwrap_err();
+        assert!(e.starts_with("bad message:"), "{e}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_reports_truncated_response() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::RawThenClose("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}".into())
+        });
+        let mut c = d.client().await;
+        let e = c.call0(method::DOCTOR).await.unwrap_err();
+        assert_eq!(e, "daemon read: truncated response (EOF before newline)");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_reconnects_and_retries_after_early_close() {
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&attempts);
+        let d = FakeDaemon::new(move |_, _| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                FakeReply::Close
+            } else {
+                FakeReply::Ok(json!({ "recovered": true }))
+            }
+        });
+        let mut c = DaemonClient::connect_with_retries(1, Some(d.path()))
+            .await
+            .expect("connect");
+
+        let v = match c.call_rpc(method::DOCTOR, Value::Null).await {
+            Ok(v) => v,
+            Err(_) => panic!("retry must recover"),
+        };
+        assert_eq!(v, json!({ "recovered": true }));
+        assert_eq!(d.requests().len(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_rpc_without_retries_reports_closed_socket_endpoint() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Close);
+        let mut c = d.client().await;
+        let e = c.call0(method::DOCTOR).await.unwrap_err();
+        assert!(e.contains(CLOSED_EARLY), "{e}");
+        assert!(
+            e.contains("hint: daemon on") && e.contains(&d.path().display().to_string()),
+            "socket form must name the endpoint: {e}"
+        );
+        assert_eq!(d.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_sends_filter_and_stops_on_post_response_eof() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::RawThenClose(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"subscriber_id\":\"s1\"}}\n\
+                 {\"jsonrpc\":\"2.0\",\"method\":\"events.notify\",\"params\":{\"event\":\"WindowOpened\"}}\n"
+                    .into(),
+            )
+        });
+        let mut c = d.client().await;
+        c.subscribe(Some("window".into())).await.expect("clean end");
+        assert_eq!(
+            d.requests(),
+            vec![(
+                method::EVENTS_SUBSCRIBE.to_string(),
+                json!({ "filter": "window" })
+            )]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_surfaces_rpc_error_response() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Err(RpcErrorCode::BackendUnavailable as i32, "no compositor")
+        });
+        let mut c = d.client().await;
+        let e = c.subscribe(None).await.unwrap_err();
+        assert_eq!(e, "rpc error 1002: no compositor");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_rejects_malformed_subscription_response() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Raw("{\"jsonrpc\":\"2.0\",\"id\":1}\n".into()));
+        let mut c = d.client().await;
+        let e = c.subscribe(None).await.unwrap_err();
+        assert_eq!(e, "malformed response: neither result nor error");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn subscribe_ignores_non_json_lines_until_eof() {
+        let d = FakeDaemon::new(|_, _| FakeReply::RawThenClose("not json\n".into()));
+        let mut c = d.client().await;
+        let e = c.subscribe(None).await.unwrap_err();
+        assert!(e.contains(CLOSED_EARLY), "{e}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_skips_blank_and_unrelated_ids() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Raw(
+                "\n{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\
+                 {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+                    .into(),
+            )
+        });
+        let mut c = d.client().await;
+        assert_eq!(c.probe(Duration::from_secs(1)).await, Ok(()));
+        assert_eq!(d.methods(), vec![method::DAEMON_PING]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_times_out_without_response() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Raw(String::new()));
+        let mut c = d.client().await;
+        let e = c.probe(Duration::from_millis(50)).await.unwrap_err();
+        assert!(e.contains("no response within the readiness budget"), "{e}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn probe_reports_connection_closed_before_response() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Close);
+        let mut c = d.client().await;
+        let e = c.probe(Duration::from_secs(1)).await.unwrap_err();
+        assert!(e.contains("connection closed before responding"), "{e}");
+    }
+
+    // ───────── 高层操作封装的参数形状与反序列化 ─────────
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn doctor_and_info_parse_daemon_payloads() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::DOCTOR => FakeReply::Ok(json!({ "lines": ["ok"], "healthy": true })),
+            method::INFO => FakeReply::Ok(json!({
+                "detection": "KDE (wayland)",
+                "backend": "mutter",
+                "capabilities": [["window_management", "enabled"]],
+            })),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        let mut c = d.client().await;
+        let r = c.doctor().await.expect("doctor");
+        assert!(r.healthy);
+        assert_eq!(r.lines, vec!["ok"]);
+        let i = c.info().await.expect("info");
+        assert_eq!(i.backend.as_deref(), Some("mutter"));
+        assert_eq!(
+            i.capabilities,
+            vec![(
+                "window_management".into(),
+                agent_shell_rpc::CapabilityStatus::Enabled
+            )]
+        );
+        assert_eq!(d.methods(), vec![method::DOCTOR, method::INFO]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn extension_wrappers_parse_status_payloads() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({
+                "id": "agent-shell-bridge@tsic.top",
+                "installed": true,
+                "enabled": true,
+                "dir": null,
+                "note": null,
+            }))
+        });
+        let mut c = d.client().await;
+        for r in [
+            c.extension_status().await,
+            c.extension_install().await,
+            c.extension_enable().await,
+            c.extension_uninstall().await,
+        ] {
+            let s = r.expect("extension status");
+            assert!(s.installed && s.enabled);
+        }
+        assert_eq!(
+            d.methods(),
+            vec![
+                method::EXTENSION_STATUS,
+                method::EXTENSION_INSTALL,
+                method::EXTENSION_ENABLE,
+                method::EXTENSION_UNINSTALL,
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn windows_list_omits_absent_filters_and_parses_entries() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({
+                "windows": [{
+                    "native_id": "w1",
+                    "title": "Editor",
+                    "app_id": "org.kde.kate",
+                    "pid": 7,
+                }],
+                "from_cache": true,
+            }))
+        });
+        let mut c = d.client().await;
+        let (wins, cache) = c.windows_list(None, None).await.expect("list");
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].native_id, "w1");
+        assert_eq!(wins[0].window_type, "");
+        assert!(cache);
+        c.windows_list(Some("Edit".into()), Some("exact"))
+            .await
+            .expect("filtered list");
+        let reqs = d.requests();
+        assert_eq!(reqs[0].1, Value::Null);
+        assert_eq!(reqs[1].1, json!({ "filter": "Edit", "match": "exact" }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_info_and_op_send_target_and_geometry() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::WINDOW_INFO => FakeReply::Ok(json!({ "native_id": "w1" })),
+            method::WINDOW_OP => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        let mut c = d.client().await;
+        assert_eq!(
+            c.window_info("w1").await.expect("info"),
+            json!({ "native_id": "w1" })
+        );
+        c.window_op(agent_shell_rpc::WindowOpKind::Move, "w1", [1, 2, 3, 4])
+            .await
+            .expect("op");
+        let reqs = d.requests();
+        assert_eq!(
+            reqs[0],
+            (method::WINDOW_INFO.to_string(), json!({ "target": "w1" }))
+        );
+        assert_eq!(
+            reqs[1],
+            (
+                method::WINDOW_OP.to_string(),
+                json!({ "op": "move", "target": "w1", "x": 1, "y": 2, "width": 3, "height": 4 })
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn workspaces_list_and_switch_round_trip() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::WORKSPACES_LIST => FakeReply::Ok(json!({
+                "workspaces": [{"id": "wid", "name": "Desk", "number": 1, "is_active": true}],
+            })),
+            method::WORKSPACE_SWITCH => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        let mut c = d.client().await;
+        let ws = c.workspaces_list().await.expect("list");
+        assert_eq!(ws[0].id, "wid");
+        c.workspace_switch("2").await.expect("switch");
+        assert_eq!(
+            d.requests()[1],
+            (method::WORKSPACE_SWITCH.to_string(), json!({ "id": "2" }))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn input_reports_backend_and_defaults_unknown() {
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({ "backend": "libei" })));
+        let mut c = d.client().await;
+        assert_eq!(
+            c.input(
+                agent_shell_rpc::InputKind::Key,
+                json!({ "combo": "ctrl+c" })
+            )
+            .await
+            .expect("input"),
+            "libei"
+        );
+        assert_eq!(
+            d.requests()[0].1,
+            json!({ "kind": "key", "payload": { "combo": "ctrl+c" } })
+        );
+
+        let d = FakeDaemon::new(|_, _| FakeReply::Ok(json!({})));
+        let mut c = d.client().await;
+        assert_eq!(
+            c.input(
+                agent_shell_rpc::InputKind::TypeText,
+                json!({ "text": "hi" })
+            )
+            .await
+            .expect("input"),
+            "unknown"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn screenshot_sends_window_area_wait_and_parses_result() {
+        let d = FakeDaemon::new(|_, _| {
+            FakeReply::Ok(json!({ "width": 640, "height": 480, "path": "/tmp/s.png" }))
+        });
+        let mut c = d.client().await;
+        let r = c
+            .screenshot(Some("w1".into()), Some([1, 2, 3, 4]), "/tmp/s.png", 3000)
+            .await
+            .expect("capture");
+        assert_eq!(
+            (r.width, r.height, r.path.as_str()),
+            (640, 480, "/tmp/s.png")
+        );
+        assert_eq!(
+            d.requests()[0].1,
+            json!({ "window": "w1", "area": [1, 2, 3, 4], "output_path": "/tmp/s.png", "wait_ms": 3000 })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a11y_wrappers_send_query_and_action_shapes() {
+        let d = FakeDaemon::new(|m, _| match m {
+            method::A11Y_STATUS => FakeReply::Ok(json!({ "available": true, "detail": "ready" })),
+            method::A11Y_QUERY => FakeReply::Ok(json!({
+                "count": 1,
+                "elements": [{
+                    "bus_name": "b", "path": "/p", "name": "n",
+                    "role": "pushButton", "role_code": 1, "states": 0,
+                }],
+            })),
+            method::A11Y_ACTION => FakeReply::Ok(json!({})),
+            _ => FakeReply::Err(RpcErrorCode::MethodNotFound as i32, "unexpected"),
+        });
+        let mut c = d.client().await;
+        assert!(c.a11y_status().await.expect("status").available);
+        let q = c
+            .a11y_query(Some("pushButton".into()), None, false)
+            .await
+            .expect("query");
+        assert_eq!(q.count, 1);
+        c.a11y_action(Some("bus"), "/p").await.expect("action");
+        c.a11y_action(None, "/q").await.expect("action");
+        let reqs = d.requests();
+        assert_eq!(reqs[1].1, json!({ "role": "pushButton" }));
+        assert_eq!(reqs[2].1, json!({ "path": "/p", "bus": "bus" }));
+        assert_eq!(reqs[3].1, json!({ "path": "/q" }));
+    }
+
+    /// 内存连接：stdin 为 sink，reader 预置响应行后立即 EOF。用于在没有子进程
+    /// 的情况下覆盖往返、通知跳过与 EOF 判定的真实分支。
+    async fn memory_client(lines: &str) -> DaemonClient {
+        memory_client_with(lines, None, Duration::from_secs(1)).await
+    }
+
+    async fn memory_client_with(
+        lines: &str,
+        socket: Option<PathBuf>,
+        timeout: Duration,
+    ) -> DaemonClient {
+        let (mut tx, rx) = tokio::io::duplex(8192);
+        tx.write_all(lines.as_bytes())
+            .await
+            .expect("preload response lines");
+        drop(tx);
+        DaemonClient {
+            child: None,
+            stdin: Box::new(tokio::io::sink()),
+            reader: BufReader::new(Box::new(rx)),
+            stderr_tail: None,
+            next_id: 1,
+            retries: 0,
+            socket,
+            call_timeout: timeout,
+        }
+    }
+
+    /// 读端保持打开、无数据：验证超时分支而不是 EOF 分支。
+    fn silent_client(timeout: Duration) -> (DaemonClient, tokio::io::DuplexStream) {
+        let (tx, rx) = tokio::io::duplex(64);
+        let client = DaemonClient {
+            child: None,
+            stdin: Box::new(tokio::io::sink()),
+            reader: BufReader::new(Box::new(rx)),
+            stderr_tail: None,
+            next_id: 1,
+            retries: 0,
+            socket: None,
+            call_timeout: timeout,
+        };
+        (client, tx)
+    }
+
+    #[tokio::test]
+    async fn call_skips_notifications_and_returns_matching_result() {
+        let mut c = memory_client(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"events.notify\",\"params\":{}}\n\
+             {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":1}}\n",
+        )
+        .await;
+        assert_eq!(
+            c.call("daemon.ping", Value::Null).await.unwrap(),
+            json!({"ok": 1})
+        );
+        assert_eq!(c.next_id, 2, "一次往返只推进一个请求 id");
+    }
+
+    #[tokio::test]
+    async fn call_rejects_response_with_mismatched_id() {
+        let mut c = memory_client("{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n").await;
+        let err = c.call("daemon.ping", Value::Null).await.unwrap_err();
+        assert!(err.contains("response id mismatch: got 99 want 1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn call_rejects_unparseable_line() {
+        let mut c = memory_client("not json\n").await;
+        let err = c.call("daemon.ping", Value::Null).await.unwrap_err();
+        assert!(err.starts_with("bad message:"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn call_rejects_response_without_result_or_error() {
+        let mut c = memory_client("{\"jsonrpc\":\"2.0\",\"id\":1}\n").await;
+        let err = c.call("daemon.status", Value::Null).await.unwrap_err();
+        assert_eq!(err, "malformed response: neither result nor error");
+    }
+
+    #[tokio::test]
+    async fn call_projects_remote_error_with_code() {
+        let mut c = memory_client(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1003,\"message\":\"gone\"}}\n",
+        )
+        .await;
+        let err = c.call("windows.info", Value::Null).await.unwrap_err();
+        assert_eq!(err, "rpc error 1003: gone");
+    }
+
+    #[tokio::test]
+    async fn read_line_reports_truncated_line_at_eof() {
+        // 完整 JSON-RPC 行必以 `\n` 结尾；读到 EOF 仍无换行即半截响应。
+        let mut c = memory_client("{\"jsonrpc\":\"2.0\",\"id\":1}").await;
+        let err = c.read_line().await.unwrap_err();
+        assert!(err.contains("truncated response"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_line_eof_hint_names_spawn_path_without_socket() {
+        let mut c = memory_client("").await;
+        let err = c.read_line().await.unwrap_err();
+        assert!(
+            err.contains("daemon closed connection before responding"),
+            "{err}"
+        );
+        assert!(err.contains("daemon exited early"), "{err}");
+        assert!(!err.contains("hint: daemon on"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_line_eof_hint_names_explicit_endpoint() {
+        let mut c = memory_client_with(
+            "",
+            Some(PathBuf::from("/run/user/1000/agent-shell.sock")),
+            Duration::from_secs(1),
+        )
+        .await;
+        let err = c.read_line().await.unwrap_err();
+        assert!(
+            err.contains("hint: daemon on /run/user/1000/agent-shell.sock exited"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_returns_trimmed_tail_once() {
+        let tail = Arc::new(StderrTail {
+            buf: Mutex::new(VecDeque::from(b"  lock held  \n".to_vec())),
+            done: Notify::new(),
+        });
+        // 任务先完成时通知以 permit 形式保留，drain 不应挂起。
+        tail.done.notify_one();
+        let (mut c, _keep) = silent_client(Duration::from_secs(1));
+        c.stderr_tail = Some(Arc::clone(&tail));
+        assert_eq!(c.drain_stderr().await, "lock held");
+        assert!(c.drain_stderr().await.is_empty(), "second drain is a no-op");
+    }
+
+    #[tokio::test]
+    async fn call_times_out_with_budget_message() {
+        let (mut c, _keep_open) = silent_client(Duration::from_millis(20));
+        let err = c.call("daemon.ping", Value::Null).await.unwrap_err();
+        assert!(err.contains("timed out after"), "{err}");
+        assert!(err.contains("command budget exhausted"), "{err}");
+    }
+
+    #[test]
+    fn transport_error_classification_covers_pipes_and_eof_only() {
+        assert!(is_transport_error("daemon write: broken pipe"));
+        assert!(is_transport_error("daemon flush: broken pipe"));
+        assert!(is_transport_error("daemon read: eof"));
+        assert!(is_transport_error(CLOSED_EARLY));
+        assert!(!is_transport_error("rpc error 1003: gone"));
+        assert!(!is_transport_error("response id mismatch: got 2 want 1"));
+        assert!(is_closed_early(CLOSED_EARLY));
+        assert!(!is_closed_early("daemon read: eof"));
+    }
+
+    #[tokio::test]
+    async fn set_call_timeout_overrides_the_command_budget() {
+        let (mut c, _keep) = silent_client(Duration::from_secs(5));
+        c.set_call_timeout(Duration::from_millis(25));
+        assert_eq!(c.call_timeout, Duration::from_millis(25));
+    }
+
+    #[tokio::test]
+    async fn subscribe_prints_events_and_ends_cleanly_on_eof() {
+        let mut c = memory_client(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"subscriber_id\":\"s1\"}}\n\
+             {\"jsonrpc\":\"2.0\",\"method\":\"events.notify\",\"params\":{\"kind\":\"X\"}}\n\
+             garbage line before EOF\n",
+        )
+        .await;
+        c.subscribe(None).await.expect("stream ends after response");
+    }
+
+    #[tokio::test]
+    async fn subscribe_errors_when_stream_closes_before_response() {
+        let mut c = memory_client("").await;
+        let err = c.subscribe(Some("WindowOpened".into())).await.unwrap_err();
+        assert!(err.contains(CLOSED_EARLY), "{err}");
+    }
+
+    #[tokio::test]
+    async fn subscribe_projects_rpc_error() {
+        let mut c = memory_client(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1005,\"message\":\"boom\"}}\n",
+        )
+        .await;
+        let err = c.subscribe(None).await.unwrap_err();
+        assert_eq!(err, "rpc error 1005: boom");
+    }
+
+    #[tokio::test]
+    async fn subscribe_rejects_response_without_result_or_error() {
+        let mut c = memory_client("{\"jsonrpc\":\"2.0\",\"id\":1}\n").await;
+        let err = c.subscribe(None).await.unwrap_err();
+        assert_eq!(err, "malformed response: neither result nor error");
+    }
+}
+
+/// 进程内假 daemon：在临时目录的 unix socket 上接受连接，按 responder 返回
+/// 预设响应并记录收到的 `(method, params)`。测试专用，不拉起真实 daemon。
+#[cfg(test)]
+pub(crate) mod fake_daemon {
+    use super::{DaemonClient, Response};
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    /// responder 的应答形态：普通结果/错误、原样字节、以及「写完即关流」变体
+    /// （模拟订阅结束后 daemon 正常退出或半截响应）。
+    pub(crate) enum FakeReply {
+        Ok(Value),
+        Err(i32, &'static str),
+        Raw(String),
+        Close,
+        OkThenClose(Value),
+        RawThenClose(String),
+    }
+
+    pub(crate) struct FakeDaemon {
+        path: PathBuf,
+        requests: Arc<Mutex<Vec<(String, Value)>>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FakeDaemon {
+        pub(crate) fn new<F>(responder: F) -> Self
+        where
+            F: Fn(&str, &Value) -> FakeReply + Send + Sync + 'static,
+        {
+            let dir = tempfile::tempdir().expect("fake daemon tempdir");
+            let path = dir.path().join("daemon.sock");
+            let listener = UnixListener::bind(&path).expect("bind fake daemon socket");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let shared = Arc::clone(&requests);
+            let responder = Arc::new(responder);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (read, mut write) = stream.into_split();
+                    let mut reader = BufReader::new(read);
+                    let shared = Arc::clone(&shared);
+                    let responder = Arc::clone(&responder);
+                    tokio::spawn(async move {
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                            let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                                break;
+                            };
+                            let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                            let method = req
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let params = req.get("params").cloned().unwrap_or(Value::Null);
+                            shared
+                                .lock()
+                                .expect("fake daemon requests")
+                                .push((method.clone(), params.clone()));
+                            match responder(&method, &params) {
+                                FakeReply::Ok(v) => {
+                                    let _ = write
+                                        .write_all(Response::ok(id, v).to_line().as_bytes())
+                                        .await;
+                                    let _ = write.flush().await;
+                                }
+                                FakeReply::Err(code, message) => {
+                                    let line = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": code, "message": message },
+                                    });
+                                    let _ = write.write_all(format!("{line}\n").as_bytes()).await;
+                                    let _ = write.flush().await;
+                                }
+                                FakeReply::Raw(s) => {
+                                    let _ = write.write_all(s.as_bytes()).await;
+                                    let _ = write.flush().await;
+                                }
+                                FakeReply::Close => break,
+                                FakeReply::OkThenClose(v) => {
+                                    let _ = write
+                                        .write_all(Response::ok(id, v).to_line().as_bytes())
+                                        .await;
+                                    let _ = write.flush().await;
+                                    break;
+                                }
+                                FakeReply::RawThenClose(s) => {
+                                    let _ = write.write_all(s.as_bytes()).await;
+                                    let _ = write.flush().await;
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Self {
+                path,
+                requests,
+                _dir: dir,
+            }
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(crate) fn requests(&self) -> Vec<(String, Value)> {
+            self.requests.lock().expect("fake daemon requests").clone()
+        }
+
+        pub(crate) fn methods(&self) -> Vec<String> {
+            self.requests().into_iter().map(|(m, _)| m).collect()
+        }
+
+        pub(crate) async fn client(&self) -> DaemonClient {
+            DaemonClient::connect_with_retries(0, Some(&self.path))
+                .await
+                .expect("connect to fake daemon")
+        }
+    }
 }

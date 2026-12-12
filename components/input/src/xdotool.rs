@@ -242,4 +242,160 @@ mod tests {
         assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
         assert!(!x.is_available().await);
     }
+
+    /// 可执行假 xdotool：脚本体由用例给出，不依赖真机 X server。
+    fn fake_bin(dir: &tempfile::TempDir, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fake binary");
+        let mut perms = std::fs::metadata(&path).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    fn capture_script(dir: &tempfile::TempDir, capture: &std::path::Path) -> std::path::PathBuf {
+        fake_bin(
+            dir,
+            "xdotool",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0\n", capture.display()),
+        )
+    }
+
+    fn captured(capture: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(capture)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fake_binary_receives_every_subcommand() {
+        use agent_shell_core::types::Key;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capture = dir.path().join("args");
+        let x = XdotoolInput {
+            bin: Some(capture_script(&dir, &capture)),
+        };
+        let combo = KeyCombo {
+            keys: vec![Key::Named(KeyName::Return), Key::Char('a')],
+            modifiers: ModifierMask {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                meta: true,
+            },
+        };
+        x.send_key(&combo).await.expect("send_key");
+        x.type_text("hi", 5).await.expect("type_text");
+        x.mouse_move(3, 4).await.expect("mouse_move");
+        x.mouse_click(MouseButton::Forward).await.expect("click");
+        x.mouse_scroll(-1, 2).await.expect("scroll");
+        x.mouse_scroll(0, 0).await.expect("zero scroll");
+
+        let lines = captured(&capture);
+        assert_eq!(lines[0], "key ctrl alt shift meta Return a");
+        assert_eq!(lines[1], "type --delay 5 hi");
+        assert_eq!(lines[2], "mousemove 3 4");
+        assert_eq!(lines[3], "click 9");
+        assert_eq!(
+            &lines[4..],
+            &["click 5", "click 5", "click 6"],
+            "two wheel-down clicks then one wheel-left click"
+        );
+        assert_eq!(lines.len(), 7, "zero scroll emits nothing");
+    }
+
+    #[tokio::test]
+    async fn failing_binary_is_retried_and_reports_stderr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let x = XdotoolInput {
+            bin: Some(fake_bin(&dir, "xdotool", "echo 'boom' >&2\nexit 1\n")),
+        };
+        let combo = KeyCombo {
+            keys: vec![agent_shell_core::types::Key::Named(KeyName::Return)],
+            modifiers: ModifierMask::NONE,
+        };
+        let started = std::time::Instant::now();
+        let err = x.send_key(&combo).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m)
+                if m.contains("xdotool key failed after 3 attempts") && m.contains("boom")),
+            "got: {err:?}"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "retries use 50ms+100ms backoff"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_binary_times_out_inside_one_second() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = fake_bin(&dir, "xdotool", "sleep 2\nexit 0\n");
+        let started = std::time::Instant::now();
+        let err = run_once(&bin, &["key"]).await.expect_err("timeout");
+        assert_eq!(err, "timed out after 1s");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn missing_binary_path_reports_spawn_error() {
+        let err = run_once(std::path::Path::new("/nonexistent/xdotool"), &["key"])
+            .await
+            .expect_err("spawn must fail");
+        assert!(
+            err.contains("No such file") || err.contains("os error"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_health_degrades_without_binary() {
+        use agent_shell_core::component::ComponentHealth;
+        let x = XdotoolInput { bin: None };
+        assert_eq!(x.name(), "xdotool");
+        assert!(!x.is_available().await);
+        assert!(matches!(
+            &x.health().await,
+            ComponentHealth::Degraded(m) if m.contains("probe failed at health check")
+        ));
+    }
+
+    #[test]
+    fn mouse_button_codes_cover_every_button() {
+        let cases = [
+            (MouseButton::Left, "1"),
+            (MouseButton::Middle, "2"),
+            (MouseButton::Right, "3"),
+            (MouseButton::Back, "8"),
+            (MouseButton::Forward, "9"),
+        ];
+        for (button, code) in cases {
+            assert_eq!(XdotoolInput::mouse_button_code(button), code);
+        }
+    }
+
+    #[test]
+    fn modifier_prefix_lists_all_modifiers_in_fixed_order() {
+        let combo = KeyCombo {
+            keys: Vec::new(),
+            modifiers: ModifierMask {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                meta: true,
+            },
+        };
+        assert_eq!(
+            XdotoolInput::modifier_prefix(&combo),
+            vec!["ctrl", "alt", "shift", "meta"]
+        );
+        let none = KeyCombo {
+            keys: Vec::new(),
+            modifiers: ModifierMask::NONE,
+        };
+        assert!(XdotoolInput::modifier_prefix(&none).is_empty());
+    }
 }

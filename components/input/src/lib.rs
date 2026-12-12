@@ -285,4 +285,144 @@ mod tests {
             Some("portal backend does not support EIS: RemoteDesktop.ConnectToEIS missing")
         );
     }
+
+    /// 可切换可用性的假后端：装配期可用，之后可模拟探测失效。
+    struct ToggleInput {
+        alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl InputService for ToggleInput {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn is_available(&self) -> bool {
+            self.alive.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn send_key(&self, _combo: &agent_shell_core::types::KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: agent_shell_core::types::MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn toggle_input(alive: bool) -> (ToggleInput, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(alive));
+        (
+            ToggleInput {
+                alive: std::sync::Arc::clone(&flag),
+            },
+            flag,
+        )
+    }
+
+    #[tokio::test]
+    async fn empty_handle_reports_unavailable_without_active_backend() {
+        use agent_shell_core::component::{ComponentHealth, ComponentType};
+
+        let handle = InputComponentHandle {
+            dispatcher: InputDispatcher::test_empty(None),
+            de_type: DesktopEnvironment::Tty,
+        };
+        assert_eq!(handle.name(), "input-dispatcher");
+        assert_eq!(handle.component_type(), ComponentType::Input);
+        assert!(!handle.is_available());
+        assert!(matches!(
+            handle.health().await,
+            ComponentHealth::Unavailable
+        ));
+        assert_eq!(handle.backend_name(), None);
+        assert_eq!(handle.recovering_backend_name(), None);
+        assert_eq!(handle.desktop_environment(), DesktopEnvironment::Tty);
+        assert!(handle.dispatcher().backend_names().is_empty());
+        let err = handle.active_backend().await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no active backend")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn populated_handle_delegates_selection_and_health() {
+        use agent_shell_core::component::ComponentHealth;
+
+        let (fake, alive) = toggle_input(true);
+        let dispatcher = InputDispatcher::from_candidates(vec![Box::new(fake)]).await;
+        let handle = InputComponentHandle {
+            dispatcher,
+            de_type: DesktopEnvironment::DDE,
+        };
+        assert_eq!(handle.backend_name(), Some("fake"));
+        assert_eq!(handle.recovering_backend_name(), None);
+        assert_eq!(handle.desktop_environment(), DesktopEnvironment::DDE);
+        assert_eq!(handle.dispatcher().backend_names(), vec!["fake"]);
+        assert!(handle.is_available());
+        assert_eq!(
+            handle.active_backend().await.expect("active backend"),
+            "fake"
+        );
+        assert!(matches!(handle.health().await, ComponentHealth::Healthy));
+
+        // 探测失效后，handle 必须把后端名并入降级原因（doctor 需要可归因）。
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let health = handle.health().await;
+        assert!(
+            matches!(&health, ComponentHealth::Degraded(m)
+                if m.starts_with("fake: ") && m.contains("probe failed at health check")),
+            "got: {health:?}"
+        );
+        assert_eq!(
+            handle.backend_name(),
+            Some("fake"),
+            "selected backend remains reported while degraded"
+        );
+    }
+
+    #[tokio::test]
+    async fn assemble_with_reason_success_carries_no_probe_failure() {
+        let (fake, _alive) = toggle_input(true);
+        let dispatcher = InputDispatcher::from_candidates(vec![Box::new(fake)]).await;
+        let (result, reason) = assemble_with_reason(dispatcher, DesktopEnvironment::DDE);
+        assert_eq!(reason, None, "successful assembly has no probe failure");
+        let handle = result.expect("non-empty chain assembles");
+        assert_eq!(handle.backend_name(), Some("fake"));
+    }
+
+    #[tokio::test]
+    async fn detect_with_native_uses_the_native_candidate() {
+        let (fake, _alive) = toggle_input(true);
+        let handle = detect_with_native(DesktopEnvironment::Tty, Some(Box::new(fake)))
+            .await
+            .expect("native candidate keeps the chain non-empty");
+        assert_eq!(handle.desktop_environment(), DesktopEnvironment::Tty);
+        assert!(
+            handle.active_backend().await.is_ok(),
+            "native candidate must be selectable"
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_with_reason_and_native_reports_no_probe_failure_for_tty() {
+        let (fake, _alive) = toggle_input(true);
+        let (result, reason) =
+            detect_with_reason_and_native(DesktopEnvironment::Tty, Some(Box::new(fake)), None)
+                .await;
+        assert_eq!(
+            reason, None,
+            "TTY skips libei probing, so there is no probe root cause"
+        );
+        let handle = result.expect("native candidate keeps the chain non-empty");
+        assert_eq!(handle.desktop_environment(), DesktopEnvironment::Tty);
+    }
 }

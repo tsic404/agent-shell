@@ -176,4 +176,218 @@ mod tests {
             "got: {err:?}"
         );
     }
+
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// 串行化「写脚本 + 执行脚本」：多线程测试中，一个线程 fork/exec 时
+    /// 会继承另一线程尚未关闭的写句柄，触发 ETXTBSY（Text file busy）。
+    static CLI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn scratch_dir(tag: &str) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
+        let guard = CLI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-shell-x11-cli-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        (dir, guard)
+    }
+
+    /// 假 CLI 工具：把收到的参数逐行追加到 `log`，按需写 stderr 并返回退出码。
+    fn fake_tool(dir: &Path, name: &str, log: &Path, exit: i32, stderr: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut script = format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display());
+        if !stderr.is_empty() {
+            script.push_str(&format!("printf '%b' '{}' >&2\n", stderr));
+        }
+        script.push_str(&format!("exit {exit}\n"));
+        std::fs::write(&path, script).expect("write fake tool");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake tool");
+        path
+    }
+
+    fn log_lines(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn activate_prefers_wmctrl_over_xdotool() {
+        let (dir, _guard) = scratch_dir("activate");
+        let log = dir.join("calls.log");
+        let cmds = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: Some(fake_tool(&dir, "wmctrl", &log, 0, "")),
+        };
+        cmds.activate_window("0x1").await.expect("activate");
+        assert_eq!(log_lines(&log), ["-i -a 0x1"]);
+        assert!(cmds.has_wmctrl() && cmds.has_xdotool());
+        assert!(cmds.is_usable());
+    }
+
+    #[tokio::test]
+    async fn activate_falls_back_to_xdotool_without_wmctrl() {
+        let (dir, _guard) = scratch_dir("activate-fallback");
+        let log = dir.join("calls.log");
+        let cmds = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: None,
+        };
+        cmds.activate_window("0x2").await.expect("activate");
+        assert_eq!(log_lines(&log), ["windowactivate 0x2"]);
+        assert!(!cmds.has_wmctrl());
+    }
+
+    #[tokio::test]
+    async fn close_prefers_wmctrl() {
+        let (dir, _guard) = scratch_dir("close");
+        let log = dir.join("calls.log");
+        let cmds = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: Some(fake_tool(&dir, "wmctrl", &log, 0, "")),
+        };
+        cmds.close_window("0x3").await.expect("close");
+        assert_eq!(log_lines(&log), ["-i -c 0x3"]);
+    }
+
+    #[tokio::test]
+    async fn move_resize_issues_size_then_move() {
+        let (dir, _guard) = scratch_dir("move-resize");
+        let log = dir.join("calls.log");
+        let cmds = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: None,
+        };
+        cmds.move_resize_window("0x4", 10, 20, 100, 50)
+            .await
+            .expect("move+resize");
+        assert_eq!(
+            log_lines(&log),
+            [
+                "windowsize --sync 0x4 100 50",
+                "windowmove --sync 0x4 10 20"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn minimize_uses_xdotool_and_requires_it() {
+        let (dir, _guard) = scratch_dir("minimize");
+        let log = dir.join("calls.log");
+        let cmds = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: None,
+        };
+        cmds.minimize_window("0x5").await.expect("minimize");
+        assert_eq!(log_lines(&log), ["windowminimize 0x5"]);
+
+        let no_tools = X11Commands::default();
+        let err = no_tools
+            .minimize_window("0x5")
+            .await
+            .expect_err("xdotool required");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(!no_tools.is_usable());
+    }
+
+    #[tokio::test]
+    async fn switch_workspace_prefers_wmctrl_then_xdotool() {
+        let (dir, _guard) = scratch_dir("switch");
+        let log = dir.join("calls.log");
+        let both = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: Some(fake_tool(&dir, "wmctrl", &log, 0, "")),
+        };
+        both.switch_workspace(2).await.expect("wmctrl switch");
+        assert_eq!(log_lines(&log), ["-s 2"]);
+
+        let xdotool_only = X11Commands {
+            xdotool: Some(dir.join("xdotool")),
+            wmctrl: None,
+        };
+        xdotool_only
+            .switch_workspace(3)
+            .await
+            .expect("xdotool switch");
+        assert_eq!(log_lines(&log), ["-s 2", "set_desktop 3"]);
+    }
+
+    #[tokio::test]
+    async fn move_to_workspace_requires_wmctrl() {
+        let (dir, _guard) = scratch_dir("move-ws");
+        let log = dir.join("calls.log");
+        let with_wmctrl = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 0, "")),
+            wmctrl: Some(fake_tool(&dir, "wmctrl", &log, 0, "")),
+        };
+        with_wmctrl
+            .move_to_workspace("0x6", 3)
+            .await
+            .expect("move to workspace");
+        assert_eq!(log_lines(&log), ["-i -r 0x6 -t 3"]);
+
+        let xdotool_only = X11Commands {
+            xdotool: Some(dir.join("xdotool")),
+            wmctrl: None,
+        };
+        let err = xdotool_only
+            .move_to_workspace("0x6", 3)
+            .await
+            .expect_err("wmctrl required");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_tools_all_fallbacks_report_unavailable() {
+        let cmds = X11Commands::default();
+        for result in [
+            cmds.activate_window("0x1").await,
+            cmds.close_window("0x1").await,
+            cmds.switch_workspace(1).await,
+            cmds.move_resize_window("0x1", 0, 0, 10, 10).await,
+        ] {
+            assert!(
+                matches!(result, Err(AgentShellError::BackendUnavailable(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_cli_surfaces_first_stderr_line() {
+        let (dir, _guard) = scratch_dir("failure");
+        let log = dir.join("calls.log");
+        let cmds = X11Commands {
+            xdotool: Some(fake_tool(&dir, "xdotool", &log, 1, "boom\\nmore\\n")),
+            wmctrl: None,
+        };
+        let err = cmds
+            .minimize_window("0x7")
+            .await
+            .expect_err("non-zero exit must fail");
+        assert!(matches!(err, AgentShellError::Other(_)), "{err:?}");
+        let message = err.to_string();
+        assert!(message.contains("boom"), "{message}");
+        assert!(!message.contains("more"), "{message}");
+    }
+
+    #[test]
+    fn new_reflects_probe_results_consistently() {
+        let cmds = X11Commands::new();
+        assert_eq!(cmds.is_usable(), cmds.has_xdotool() || cmds.has_wmctrl());
+    }
 }

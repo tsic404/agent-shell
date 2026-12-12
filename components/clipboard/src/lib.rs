@@ -241,6 +241,120 @@ async fn probe_tool(bin: &str, args: &[&str]) -> ComponentHealth {
 mod tests {
     use super::*;
 
+    /// 测试临时根目录：优先 TMPDIR；若被配额限制则退到 /dev/shm（Unix socket
+    /// 路径长度敏感），最后退到构建目录旁的持久目录。
+    fn scratch_root() -> std::path::PathBuf {
+        fn writable(dir: &std::path::Path) -> bool {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let probe = dir.join(format!(
+                ".agent-shell-probe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::write(&probe, b"probe") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        if let Some(root) = std::env::var_os("AGENT_SHELL_TEST_TMP") {
+            let root = std::path::PathBuf::from(root);
+            std::fs::create_dir_all(&root).expect("create AGENT_SHELL_TEST_TMP");
+            return root;
+        }
+        let shm = std::path::PathBuf::from("/dev/shm/agent-shell-tests");
+        if std::fs::create_dir_all(&shm).is_ok() && writable(&shm) {
+            return shm;
+        }
+        let tmp = std::env::temp_dir();
+        if writable(&tmp) {
+            return tmp;
+        }
+        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/agent-shell-test-tmp");
+        std::fs::create_dir_all(&fallback).expect("create fallback scratch root");
+        fallback
+    }
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// PATH 是进程全局状态：会 spawn 工具或改写环境变量的用例串行执行。
+    static PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// 极简临时目录（crate 无 dev-dependency）。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = scratch_root().join(format!(
+                "agent-shell-clipboard-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct PathGuard {
+        old: Option<OsString>,
+    }
+
+    impl PathGuard {
+        fn only(dir: &Path) -> Self {
+            let old = std::env::var_os("PATH");
+            std::env::set_var("PATH", dir);
+            Self { old }
+        }
+
+        fn prepend(dir: &Path) -> Self {
+            let old = std::env::var_os("PATH");
+            let mut paths = vec![dir.to_path_buf()];
+            if let Some(path) = &old {
+                paths.extend(std::env::split_paths(path));
+            }
+            std::env::set_var("PATH", std::env::join_paths(paths).expect("join PATH"));
+            Self { old }
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = std::fs::metadata(&path)
+            .expect("script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod script");
+        path
+    }
+
     #[test]
     fn detects_session_kind() {
         // 本进程至少有一种探测结果，不 panic；显式构造优先。
@@ -248,5 +362,242 @@ mod tests {
             WlClipboard::with_session(SessionKind::X11).session,
             SessionKind::X11
         );
+    }
+
+    #[tokio::test]
+    async fn session_detection_prefers_wayland_then_x11() {
+        let _guard = PATH_LOCK.lock().await;
+        let saved = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .map(|key| (key, std::env::var_os(key)));
+        for (key, _) in &saved {
+            std::env::remove_var(key);
+        }
+        assert_eq!(detect_session(), SessionKind::Unknown);
+        std::env::set_var("DISPLAY", ":0");
+        assert_eq!(detect_session(), SessionKind::X11);
+        std::env::set_var("WAYLAND_SOCKET", "7");
+        assert_eq!(detect_session(), SessionKind::Wayland);
+        std::env::remove_var("WAYLAND_SOCKET");
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-0");
+        assert_eq!(detect_session(), SessionKind::Wayland);
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    #[test]
+    fn availability_depends_on_detected_session() {
+        assert!(WlClipboard::with_session(SessionKind::Wayland).is_available());
+        assert!(WlClipboard::with_session(SessionKind::X11).is_available());
+        assert!(!WlClipboard::with_session(SessionKind::Unknown).is_available());
+        assert_eq!(
+            WlClipboard::with_session(SessionKind::X11).name(),
+            "wl-x-clipboard"
+        );
+        assert!(matches!(
+            WlClipboard::with_session(SessionKind::X11).component_type(),
+            ComponentType::Clipboard
+        ));
+    }
+
+    #[tokio::test]
+    async fn wayland_read_returns_tool_stdout() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("wl-read");
+        write_script(dir.path(), "wl-paste", "printf 'from-wayland'");
+        let _path = PathGuard::prepend(dir.path());
+        let clipboard = WlClipboard::with_session(SessionKind::Wayland);
+        assert_eq!(
+            clipboard.clipboard_read().await.expect("read"),
+            "from-wayland"
+        );
+    }
+
+    #[tokio::test]
+    async fn wayland_read_failure_surfaces_tool_stderr() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("wl-read-fail");
+        write_script(
+            dir.path(),
+            "wl-paste",
+            "echo 'no selection owner' >&2; exit 1",
+        );
+        let _path = PathGuard::prepend(dir.path());
+        let clipboard = WlClipboard::with_session(SessionKind::Wayland);
+        let err = clipboard.clipboard_read().await.expect_err("non-zero exit");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no selection owner")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wayland_write_streams_text_into_tool_stdin() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("wl-write");
+        write_script(dir.path(), "wl-copy", "cat > \"$0.stdin\"");
+        let _path = PathGuard::prepend(dir.path());
+        let clipboard = WlClipboard::with_session(SessionKind::Wayland);
+        clipboard
+            .clipboard_write("copied text")
+            .await
+            .expect("write");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("wl-copy.stdin")).expect("captured stdin"),
+            "copied text"
+        );
+    }
+
+    #[tokio::test]
+    async fn wayland_write_failure_is_backend_unavailable() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("wl-write-fail");
+        write_script(dir.path(), "wl-copy", "exit 3");
+        let _path = PathGuard::prepend(dir.path());
+        let clipboard = WlClipboard::with_session(SessionKind::Wayland);
+        let err = clipboard
+            .clipboard_write("text")
+            .await
+            .expect_err("non-zero exit");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("wl-copy") && m.contains("exited with")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_session_refuses_read_and_write() {
+        let _guard = PATH_LOCK.lock().await;
+        let clipboard = WlClipboard::with_session(SessionKind::Unknown);
+        for err in [
+            clipboard.clipboard_read().await.expect_err("no session"),
+            clipboard
+                .clipboard_write("text")
+                .await
+                .expect_err("no session"),
+        ] {
+            assert!(
+                matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no WAYLAND_DISPLAY or DISPLAY")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_clipboard_tool_is_backend_unavailable() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("empty-path");
+        let _path = PathGuard::only(dir.path());
+        let clipboard = WlClipboard::with_session(SessionKind::Wayland);
+        let err = clipboard
+            .clipboard_read()
+            .await
+            .expect_err("wl-paste is not installed");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("wl-paste")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn x11_read_and_write_route_through_xclip() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("xclip");
+        write_script(
+            dir.path(),
+            "xclip",
+            "if [ \"$1\" = \"-version\" ]; then exit 0; fi\n\
+             if [ \"$3\" = \"-o\" ]; then printf 'xclip-text'; else cat > \"$0.stdin\"; fi",
+        );
+        let _path = PathGuard::prepend(dir.path());
+        let clipboard = WlClipboard::with_session(SessionKind::X11);
+        assert_eq!(
+            clipboard.clipboard_read().await.expect("read"),
+            "xclip-text"
+        );
+        clipboard.clipboard_write("x11 text").await.expect("write");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("xclip.stdin")).expect("captured stdin"),
+            "x11 text"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_probes_the_session_specific_tool() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("health-ok");
+        write_script(dir.path(), "wl-paste", "exit 0");
+        write_script(dir.path(), "xclip", "exit 0");
+        let _path = PathGuard::prepend(dir.path());
+        assert!(matches!(
+            WlClipboard::with_session(SessionKind::Wayland)
+                .health()
+                .await,
+            ComponentHealth::Healthy
+        ));
+        assert!(matches!(
+            WlClipboard::with_session(SessionKind::X11).health().await,
+            ComponentHealth::Healthy
+        ));
+        assert!(matches!(
+            WlClipboard::with_session(SessionKind::Unknown)
+                .health()
+                .await,
+            ComponentHealth::Degraded(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn health_reports_failing_and_missing_tools_as_degraded() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("health-fail");
+        write_script(dir.path(), "wl-paste", "exit 2");
+        let _path = PathGuard::prepend(dir.path());
+        match WlClipboard::with_session(SessionKind::Wayland)
+            .health()
+            .await
+        {
+            ComponentHealth::Degraded(reason) => {
+                assert!(reason.contains("exited non-zero"), "{reason}")
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+
+        let empty = TempDir::new("health-missing");
+        let _path = PathGuard::only(empty.path());
+        match WlClipboard::with_session(SessionKind::X11).health().await {
+            ComponentHealth::Degraded(reason) => assert!(reason.contains("xclip"), "{reason}"),
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn x_clipboard_delegates_to_an_x11_session() {
+        let _guard = PATH_LOCK.lock().await;
+        let dir = TempDir::new("xclipboard");
+        write_script(
+            dir.path(),
+            "xclip",
+            "if [ \"$1\" = \"-version\" ]; then exit 0; fi\n\
+             if [ \"$3\" = \"-o\" ]; then printf 'delegated'; else cat > \"$0.stdin\"; fi",
+        );
+        let _path = PathGuard::prepend(dir.path());
+        let clipboard = XClipboard::new();
+        assert!(clipboard.is_available());
+        assert_eq!(clipboard.name(), "x-clipboard");
+        assert!(matches!(
+            clipboard.component_type(),
+            ComponentType::Clipboard
+        ));
+        assert_eq!(clipboard.clipboard_read().await.expect("read"), "delegated");
+        clipboard.clipboard_write("via x11").await.expect("write");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("xclip.stdin")).expect("captured stdin"),
+            "via x11"
+        );
+        assert!(matches!(clipboard.health().await, ComponentHealth::Healthy));
     }
 }

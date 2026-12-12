@@ -1107,4 +1107,706 @@ mod tests {
             SCREENCAST_CLEANUP_BUDGET
         );
     }
+
+    use crate::test_support::{
+        serve_screencast_portal, PrivateBus, ScCreate, ScOpen, ScSelect, ScStart, ScreenCastMock,
+    };
+
+    fn deadline_in(ms: u64) -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_millis(ms)
+    }
+
+    /// 提取 streams 数组首个流的 node id。
+    #[test]
+    fn extract_node_id_reads_first_stream() {
+        let streams: Vec<(u32, HashMap<String, zvariant::OwnedValue>)> =
+            vec![(7, HashMap::new()), (9, HashMap::new())];
+        let mut results = HashMap::new();
+        results.insert(
+            "streams".into(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from(streams)).unwrap(),
+        );
+        assert_eq!(extract_node_id(&results), Some(7));
+    }
+
+    /// 缺失/空数组/元素结构不符/类型不符都返回 None，由调用方判不可用。
+    #[test]
+    fn extract_node_id_rejects_malformed_streams() {
+        assert_eq!(extract_node_id(&HashMap::new()), None);
+
+        let mut empty = HashMap::new();
+        empty.insert(
+            "streams".into(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from(Vec::<(
+                u32,
+                HashMap<String, zvariant::OwnedValue>,
+            )>::new()))
+            .unwrap(),
+        );
+        assert_eq!(extract_node_id(&empty), None);
+
+        let mut wrong_type = HashMap::new();
+        wrong_type.insert(
+            "streams".into(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from("not-an-array")).unwrap(),
+        );
+        assert_eq!(extract_node_id(&wrong_type), None);
+
+        let mut wrong_first = HashMap::new();
+        wrong_first.insert(
+            "streams".into(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from(vec![(String::from("x"),)]))
+                .unwrap(),
+        );
+        assert_eq!(extract_node_id(&wrong_first), None);
+    }
+
+    /// `wait_within`：无截止时直接等待；截止过期返回带步骤标签的 Timeout。
+    #[tokio::test]
+    async fn wait_within_passes_and_times_out() {
+        let value = wait_within(
+            None,
+            "CreateSession subscription",
+            std::future::ready(Ok(5u32)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(value, 5);
+
+        let err = wait_within(
+            Some(deadline_in(30)),
+            "Start subscription",
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            AgentShellError::Timeout(msg) => {
+                assert!(msg.contains("portal Start subscription"), "{msg}")
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    /// 完整五步成功：持久化选项透传、Start 返回新 restore_token、显式 Close 幂等。
+    #[tokio::test]
+    async fn start_with_options_completes_all_steps_and_reports_token() {
+        let mock = ScreenCastMock::new();
+        mock.set_new_restore_token(Some("new-token"));
+        mock.set_node_id(42);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+        let opts = ScreenCastOptions {
+            restore_token: Some("old-token".into()),
+            persist_mode: Some(PersistMode::UntilRevoked),
+        };
+
+        let session = ScreenCastCapture::start_with_options(conn, CaptureTarget::Monitor, &opts)
+            .await
+            .expect("mock portal completes the five steps");
+        assert_eq!(session.restore_token.as_deref(), Some("new-token"));
+        assert!(session
+            .capture
+            .session_path()
+            .as_str()
+            .contains("/session/"));
+
+        let seen = mock.seen();
+        assert_eq!(seen.select_types, Some(1), "Monitor → SourceType::MONITOR");
+        assert_eq!(seen.select_multiple, Some(false));
+        assert_eq!(
+            seen.select_persist_mode,
+            Some(2),
+            "UntilRevoked → persist_mode 2"
+        );
+        assert_eq!(seen.select_restore_token.as_deref(), Some("old-token"));
+        assert!(seen
+            .create_session_handle_token
+            .expect("session_handle_token sent")
+            .starts_with("agent_shell_"));
+        assert!(seen
+            .select_session_handle
+            .expect("SelectSources targets the created session")
+            .contains("agent_shell_test_"));
+        assert!(seen
+            .start_session_handle
+            .expect("Start targets the created session")
+            .contains("agent_shell_test_"));
+        assert_eq!(mock.create_calls(), 1);
+        assert_eq!(mock.select_calls(), 1);
+        assert_eq!(mock.start_calls(), 1);
+        assert_eq!(mock.open_calls(), 1);
+
+        session.capture.close_session().await.expect("close");
+        assert_eq!(mock.session_closes(), 1);
+        session
+            .capture
+            .close_session()
+            .await
+            .expect("second close is a no-op");
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// `start` 便捷入口不带持久化选项，Window 目标映射 types=2。
+    #[tokio::test]
+    async fn start_without_options_uses_window_source_type() {
+        let mock = ScreenCastMock::new();
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+        let session = ScreenCastCapture::start(conn, CaptureTarget::Window)
+            .await
+            .expect("start succeeds");
+        assert_eq!(mock.seen().select_types, Some(2));
+        assert!(mock.seen().select_persist_mode.is_none());
+        assert!(mock.seen().select_restore_token.is_none());
+        session.close_session().await.expect("close");
+    }
+
+    /// CreateSession 用户取消：归一到 Permission，未创建任何 session。
+    #[tokio::test]
+    async fn create_session_cancel_maps_to_permission() {
+        let mock = ScreenCastMock::new();
+        mock.set_create(ScCreate::Cancel);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("cancel must fail");
+        match err {
+            AgentShellError::Permission(msg) => assert!(msg.contains("response code 1"), "{msg}"),
+            other => panic!("expected Permission, got {other:?}"),
+        }
+        assert_eq!(mock.sessions_created(), 0);
+        assert_eq!(
+            mock.request_closes(),
+            1,
+            "pending Request must be cancelled"
+        );
+    }
+
+    /// CreateSession 方法错误：D-Bus 错误原样上报，并取消已订阅的 Request。
+    #[tokio::test]
+    async fn create_session_method_error_is_dbus_error() {
+        let mock = ScreenCastMock::new();
+        mock.set_create(ScCreate::Error);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("method error must fail");
+        match err {
+            AgentShellError::DBus(msg) => {
+                assert!(msg.contains("CreateSession"), "{msg}");
+                assert!(msg.contains("mock CreateSession failure"), "{msg}");
+            }
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(
+            mock.request_closes(),
+            0,
+            "method failed before a Request object existed; Close is best-effort"
+        );
+    }
+
+    /// CreateSession AccessDenied：归一到 Permission（不重试）。
+    #[tokio::test]
+    async fn create_session_access_denied_maps_to_permission() {
+        let mock = ScreenCastMock::new();
+        mock.set_create(ScCreate::AccessDenied);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("denied must fail");
+        match err {
+            AgentShellError::Permission(msg) => assert!(msg.contains("CreateSession"), "{msg}"),
+            other => panic!("expected Permission, got {other:?}"),
+        }
+    }
+
+    /// CreateSession 无 Response：建立截止到点后取消 Request，返回 Timeout。
+    #[tokio::test]
+    async fn create_session_response_hang_times_out_and_cancels_request() {
+        let mock = ScreenCastMock::new();
+        mock.set_create(ScCreate::Hang);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(500),
+        )
+        .await
+        .err()
+        .expect("hang must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(msg.contains("CreateSession"), "{msg}"),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.request_closes(), 1);
+    }
+
+    /// CreateSession 响应缺 session_handle / 句柄非法：判 Capture 错误。
+    #[tokio::test]
+    async fn create_session_bad_results_are_capture_errors() {
+        for (behavior, needle) in [
+            (ScCreate::MissingSessionHandle, "no session_handle"),
+            (ScCreate::BadSessionHandle, "bad session_handle"),
+        ] {
+            let mock = ScreenCastMock::new();
+            mock.set_create(behavior);
+            let bus = PrivateBus::start();
+            let _server = serve_screencast_portal(&bus, mock).await;
+            let conn = bus.connect().await;
+            let err = ScreenCastCapture::start_with_options(
+                conn,
+                CaptureTarget::Monitor,
+                &ScreenCastOptions::default(),
+            )
+            .await
+            .err()
+            .expect("bad create results must fail");
+            match err {
+                AgentShellError::Capture(msg) => assert!(msg.contains(needle), "{msg}"),
+                other => panic!("expected Capture error, got {other:?}"),
+            }
+        }
+    }
+
+    /// SelectSources 取消：Permission，并关闭已创建的 session。
+    #[tokio::test]
+    async fn select_sources_cancel_maps_to_permission_and_closes_session() {
+        let mock = ScreenCastMock::new();
+        mock.set_select(ScSelect::Cancel);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("cancel must fail");
+        assert!(matches!(err, AgentShellError::Permission(_)));
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// SelectSources 方法错误同样关闭 session。
+    #[tokio::test]
+    async fn select_sources_method_error_closes_session() {
+        let mock = ScreenCastMock::new();
+        mock.set_select(ScSelect::Error);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("method error must fail");
+        match err {
+            AgentShellError::DBus(msg) => assert!(msg.contains("SelectSources"), "{msg}"),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// SelectSources 无 Response：Timeout，未完成 Request 与 Session 都被清理。
+    #[tokio::test]
+    async fn select_sources_hang_times_out_and_releases_both() {
+        let mock = ScreenCastMock::new();
+        mock.set_select(ScSelect::Hang);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(500),
+        )
+        .await
+        .err()
+        .expect("hang must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(msg.contains("SelectSources"), "{msg}"),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.request_closes(), 1);
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// Start 取消：Permission 且关闭 session。
+    #[tokio::test]
+    async fn start_cancel_maps_to_permission_and_closes_session() {
+        let mock = ScreenCastMock::new();
+        mock.set_start(ScStart::Cancel);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("cancel must fail");
+        assert!(matches!(err, AgentShellError::Permission(_)));
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// Start 无 Response（KDE target-not-found 场景）：Timeout + 双资源清理。
+    #[tokio::test]
+    async fn start_hang_times_out_and_releases_resources() {
+        let mock = ScreenCastMock::new();
+        mock.set_start(ScStart::Hang);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(500),
+        )
+        .await
+        .err()
+        .expect("hang must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(msg.contains("Start"), "{msg}"),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.request_closes(), 1);
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// Start 响应没有可用 stream：判 Capture 错误并关闭 session。
+    #[tokio::test]
+    async fn start_without_stream_node_is_capture_error() {
+        for behavior in [ScStart::OkNoStreams, ScStart::OkBadStreams] {
+            let mock = ScreenCastMock::new();
+            mock.set_start(behavior);
+            let bus = PrivateBus::start();
+            let _server = serve_screencast_portal(&bus, mock.clone()).await;
+            let conn = bus.connect().await;
+            let err = ScreenCastCapture::start_with_options(
+                conn,
+                CaptureTarget::Monitor,
+                &ScreenCastOptions::default(),
+            )
+            .await
+            .err()
+            .expect("missing streams must fail");
+            match err {
+                AgentShellError::Capture(msg) => {
+                    assert!(msg.contains("no stream node"), "{msg}")
+                }
+                other => panic!("expected Capture error, got {other:?}"),
+            }
+            assert_eq!(mock.session_closes(), 1);
+        }
+    }
+
+    /// OpenPipeWireRemote 失败：透传 DBus/权限错误并关闭 session。
+    #[tokio::test]
+    async fn open_pipewire_remote_failures_close_session() {
+        for (behavior, permission, needle) in [
+            (ScOpen::Error, false, "OpenPipeWireRemote"),
+            (ScOpen::AccessDenied, true, "OpenPipeWireRemote"),
+        ] {
+            let mock = ScreenCastMock::new();
+            mock.set_open(behavior);
+            let bus = PrivateBus::start();
+            let _server = serve_screencast_portal(&bus, mock.clone()).await;
+            let conn = bus.connect().await;
+            let err = ScreenCastCapture::start_with_options(
+                conn,
+                CaptureTarget::Monitor,
+                &ScreenCastOptions::default(),
+            )
+            .await
+            .err()
+            .expect("open remote failure must fail");
+            if permission {
+                match err {
+                    AgentShellError::Permission(msg) => assert!(msg.contains(needle), "{msg}"),
+                    other => panic!("expected Permission, got {other:?}"),
+                }
+            } else {
+                match err {
+                    AgentShellError::DBus(msg) => assert!(msg.contains(needle), "{msg}"),
+                    other => panic!("expected DBus error, got {other:?}"),
+                }
+            }
+            assert_eq!(mock.session_closes(), 1);
+        }
+    }
+
+    /// OpenPipeWireRemote 无响应：Timeout 并关闭 session。
+    #[tokio::test]
+    async fn open_pipewire_remote_hang_times_out() {
+        let mock = ScreenCastMock::new();
+        mock.set_open(ScOpen::Hang);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let err = ScreenCastCapture::start_with_deadline(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            deadline_in(500),
+        )
+        .await
+        .err()
+        .expect("hang must time out");
+        match err {
+            AgentShellError::Timeout(msg) => assert!(msg.contains("OpenPipeWireRemote"), "{msg}"),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// 三步都返回非规范 Request 路径：回退到调用后订阅仍能完成，并透传 token。
+    #[tokio::test]
+    async fn request_path_mismatches_fall_back_to_post_call_subscription() {
+        let mock = ScreenCastMock::new();
+        mock.set_create(ScCreate::MismatchOk);
+        mock.set_select(ScSelect::MismatchOk);
+        mock.set_start(ScStart::MismatchOk);
+        mock.set_new_restore_token(Some("token-after-mismatch"));
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let session = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .expect("mismatched request paths still complete");
+        assert_eq!(
+            session.restore_token.as_deref(),
+            Some("token-after-mismatch")
+        );
+        assert_eq!(mock.create_calls(), 1);
+        assert_eq!(mock.select_calls(), 1);
+        assert_eq!(mock.start_calls(), 1);
+        session.capture.close_session().await.expect("close");
+    }
+
+    /// 建立 future 被硬取消（外层预算到点）时，Drop 仍补发 Request.Close。
+    #[tokio::test]
+    async fn cancelled_startfuture_still_cancels_pending_request() {
+        let mock = ScreenCastMock::new();
+        mock.set_create(ScCreate::Hang);
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+
+        let opts = ScreenCastOptions::default();
+        let handle = tokio::spawn(async move {
+            ScreenCastCapture::start_with_options(conn, CaptureTarget::Monitor, &opts).await
+        });
+        // 等 portal 已收到 CreateSession 并注册了未完成 Request，再硬取消
+        // 建立 future，确保测的是 Drop 的补发清理而非竞态。
+        for _ in 0..200 {
+            if mock.create_calls() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mock.create_calls(), 1, "CreateSession must reach the mock");
+        handle.abort();
+        let _ = handle.await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(mock.request_closes(), 1);
+    }
+
+    /// worker 写入共享槽位后，`capture_frame` 取走该帧并返回其元数据。
+    #[tokio::test]
+    async fn capture_frame_takes_frame_from_shared_slot() {
+        let mock = ScreenCastMock::new();
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock).await;
+        let conn = bus.connect().await;
+        let session = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .expect("start succeeds");
+
+        let frame = Frame {
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            width: 2,
+            height: 1,
+            stride: 8,
+            format: PixelFormat::Bgra,
+        };
+        {
+            let (lock, cvar) = &*session.capture.latest;
+            *lock.lock().expect("frame slot") = Some(frame.clone());
+            cvar.notify_all();
+        }
+        let captured = session
+            .capture
+            .capture_frame()
+            .await
+            .expect("frame written by the worker");
+        assert_eq!(captured.data, frame.data);
+        assert_eq!(
+            (captured.width, captured.height, captured.stride),
+            (2, 1, 8)
+        );
+        assert_eq!(captured.format, PixelFormat::Bgra);
+
+        session.capture.close_session().await.expect("close");
+    }
+
+    /// 显式 shutdown：关闭 portal session 并等待 worker，重复调用无副作用。
+    #[tokio::test]
+    async fn shutdown_until_closes_session_once() {
+        let mock = ScreenCastMock::new();
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+        let session = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .expect("start succeeds");
+
+        session.capture.shutdown_until(deadline_in(300)).await;
+        assert_eq!(mock.session_closes(), 1);
+        session.capture.shutdown_until(deadline_in(300)).await;
+        assert_eq!(mock.session_closes(), 1, "second shutdown is a no-op");
+    }
+
+    /// 未显式 shutdown 的 Drop：补发有界 Session.Close。
+    #[tokio::test]
+    async fn drop_without_shutdown_closes_portal_session() {
+        let mock = ScreenCastMock::new();
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+        let session = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .expect("start succeeds");
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// `close_portal_session` 对不存在的对象报 DBus 错误。
+    #[tokio::test]
+    async fn close_missing_session_reports_dbus_error() {
+        let bus = PrivateBus::start();
+        let conn = bus.connect().await;
+        let err = close_portal_session(&conn, "/org/freedesktop/portal/desktop/session/1_1/none")
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::DBus(msg) => assert!(msg.contains("Close session"), "{msg}"),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+    }
+
+    /// 总线已断开：代理/订阅失败被包装成 DBus 错误，不 panic。
+    #[tokio::test]
+    async fn start_with_closed_bus_reports_dbus_error() {
+        let bus = PrivateBus::start();
+        let conn = bus.connect().await;
+        drop(bus);
+        let err = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .err()
+        .expect("closed bus must fail");
+        assert!(
+            matches!(err, AgentShellError::DBus(_)),
+            "expected DBus error, got {err:?}"
+        );
+    }
+
+    /// portal 服务消失后显式 Close 报 DBus 错误，closed 标志不置位。
+    #[tokio::test]
+    async fn close_session_after_portal_owner_leaves_reports_error() {
+        let mock = ScreenCastMock::new();
+        let bus = PrivateBus::start();
+        let server = serve_screencast_portal(&bus, mock).await;
+        let conn = bus.connect().await;
+        let session = ScreenCastCapture::start_with_options(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+        )
+        .await
+        .expect("start succeeds");
+        drop(server);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let err = session.capture.close_session().await.unwrap_err();
+        match err {
+            AgentShellError::DBus(msg) => assert!(msg.contains("Close session"), "{msg}"),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+    }
+
+    /// `available` 以 bus 上 portal 服务名占用为判据。
+    #[tokio::test]
+    async fn available_reflects_screencast_portal_owner() {
+        let bus = PrivateBus::start();
+        let conn = bus.connect().await;
+        assert!(!ScreenCastCapture::available(&conn).await);
+        let _server = serve_screencast_portal(&bus, ScreenCastMock::new()).await;
+        assert!(ScreenCastCapture::available(&conn).await);
+    }
 }

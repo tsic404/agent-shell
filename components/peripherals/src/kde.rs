@@ -417,4 +417,86 @@ mod tests {
             "got {err:?}"
         );
     }
+
+    #[test]
+    fn kxkbrc_skips_comments_malformed_lines_and_unknown_keys() {
+        let content = "# head\r\n\
+                       [Layout\r\n\
+                       no equals sign here\r\n\
+                       [Layout]\r\n\
+                       # inner\r\n\
+                       Weird=1\r\n\
+                       LayoutList = us , ru\r\n\
+                       VariantList=\r\n";
+        let layouts = parse_kxkbrc(content);
+        assert_eq!(layouts.len(), 2);
+        assert_eq!(layouts[0].layout, "us");
+        assert_eq!(layouts[1].layout, "ru");
+        assert_eq!(layouts[0].variant, None);
+    }
+
+    #[test]
+    fn kxkbrc_drops_empty_codes_but_keeps_their_original_index() {
+        let layouts = parse_kxkbrc("[Layout]\nLayoutList=us,,de\n");
+        assert_eq!(
+            layouts
+                .iter()
+                .map(|l| (l.index, l.layout.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "us"), (2, "de")]
+        );
+    }
+
+    #[test]
+    fn kxkbrc_ignores_layout_list_outside_layout_section() {
+        let content = "[Layout]\nUse=true\n[Other]\nLayoutList=de\n";
+        assert!(parse_kxkbrc(content).is_empty());
+    }
+
+    #[tokio::test]
+    async fn kde_layouts_section_without_layout_list_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kxkbrc");
+        std::fs::write(&file, "[Layout]\nUse=true\n").unwrap();
+        let err = layouts(&file).await.unwrap_err();
+        let AgentShellError::BackendUnavailable(msg) = &err else {
+            panic!("expected BackendUnavailable, got {err:?}");
+        };
+        assert!(msg.contains("no [Layout] list"), "got {msg}");
+    }
+
+    #[tokio::test]
+    async fn kde_layouts_unreadable_path_is_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = layouts(dir.path()).await.unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+        assert!(err.to_string().contains("read"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn kwin_list_touch_failure_reports_dbus_error() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let bus = TestBus::start();
+        // 私有 bus 上没有 org.kde.KWin：代理可建，但 ListTouch 调用必须失败。
+        let conn = bus.connect().await;
+        let err = touchpad(Some(&conn)).await.unwrap_err();
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(err.to_string().contains("ListTouch"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn kwin_missing_device_object_reports_path_and_property() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let bus = TestBus::start();
+        // 管理器列出 event9，却没有注册对应 InputDevice 对象。
+        let conn = fake_kwin(&bus, vec!["event9".into()], Vec::new()).await;
+        let err = touchpad(Some(&conn)).await.unwrap_err();
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("/org/kde/KWin/InputDevice/event9"),
+            "got {msg}"
+        );
+        assert!(msg.contains("name"), "got {msg}");
+    }
 }

@@ -271,7 +271,12 @@ mod tests {
         let _guard = crate::testsupport::fork_guard().await;
         let dir = tempfile::tempdir().unwrap();
         let bin = stub_gsettings(dir.path(), "echo \"'bogus'\"");
-        let err = touchpad(&bin).await.unwrap_err();
+        let err = match touchpad(&bin).await {
+            // 并行测试的 fork 可能短暂继承写 fd，导致 execve 命中 ETXTBSY；
+            // 这是环境竞态，不是被测错误，重试一次取真实结果。
+            Err(e) if e.to_string().contains("Text file busy") => touchpad(&bin).await.unwrap_err(),
+            other => other.unwrap_err(),
+        };
         assert!(
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "got {err:?}"
@@ -287,5 +292,79 @@ mod tests {
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn quoted_strings_decodes_backslash_escapes_and_stops_at_end() {
+        assert_eq!(
+            quoted_strings("'a\\'b' 'c'"),
+            vec!["a'b".to_string(), "c".to_string()]
+        );
+        // 未闭合的字符串照常产出已读内容，不 panic。
+        assert_eq!(quoted_strings("'tail"), vec!["tail".to_string()]);
+        assert!(quoted_strings("no quotes").is_empty());
+    }
+
+    #[test]
+    fn gvariant_sources_skips_unterminated_and_single_item_groups() {
+        assert!(parse_gvariant_sources("('xkb', 'us'").is_empty());
+        assert!(parse_gvariant_sources("[('xkb')]").is_empty());
+        assert_eq!(
+            parse_gvariant_sources("garbage ('xkb', 'us') tail"),
+            vec![("xkb".to_string(), "us".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn layouts_empty_sources_is_unavailable() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_gsettings(
+            dir.path(),
+            "case \"$3\" in\n\
+             sources) echo '[]' ;;\n\
+             *) exit 1 ;;\nesac",
+        );
+        let err = layouts(&bin).await.unwrap_err();
+        let AgentShellError::BackendUnavailable(msg) = &err else {
+            panic!("expected BackendUnavailable, got {err:?}");
+        };
+        assert!(msg.contains("sources is empty"), "got {msg}");
+    }
+
+    #[tokio::test]
+    async fn layouts_survives_unreadable_mru_sources() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_gsettings(
+            dir.path(),
+            "case \"$3\" in\n\
+             sources) echo \"[('xkb', 'us'), ('xkb', 'ru')]\" ;;\n\
+             mru-sources) echo 'mru unavailable' >&2; exit 1 ;;\n\
+             *) exit 1 ;;\nesac",
+        );
+        let result = layouts(&bin).await.unwrap();
+        assert_eq!(result.layouts.len(), 2);
+        // MRU 读不到不应丢掉整份布局列表，只退化为无生效序号。
+        assert_eq!(result.active_index, None);
+    }
+
+    #[tokio::test]
+    async fn touchpad_unexpected_natural_scroll_names_the_key() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_gsettings(
+            dir.path(),
+            "case \"$3\" in\n\
+             send-events) echo \"'enabled'\" ;;\n\
+             natural-scroll) echo \"'maybe'\" ;;\n\
+             tap-to-click) echo true ;;\n\
+             *) exit 1 ;;\nesac",
+        );
+        let err = touchpad(&bin).await.unwrap_err();
+        let AgentShellError::BackendUnavailable(msg) = &err else {
+            panic!("expected BackendUnavailable, got {err:?}");
+        };
+        assert!(msg.contains("natural-scroll"), "got {msg}");
     }
 }

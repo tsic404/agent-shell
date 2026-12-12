@@ -597,6 +597,7 @@ impl VirtualDesktopManagement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use wayland_client::globals::BindError;
 
     #[test]
@@ -649,5 +650,238 @@ mod tests {
             vec!["a".to_string(), "b".to_string()]
         );
         assert_eq!(split_uuid_list("single"), vec!["single".to_string()]);
+    }
+
+    // ─────────── 无合成器也可构造的协议句柄（socketpair + registry.bind） ───────────
+
+    struct NoopData;
+
+    impl wayland_client::backend::ObjectData for NoopData {
+        fn event(
+            self: Arc<Self>,
+            _backend: &wayland_client::backend::Backend,
+            _msg: wayland_client::backend::protocol::Message<
+                wayland_client::backend::ObjectId,
+                std::os::unix::io::OwnedFd,
+            >,
+        ) -> Option<Arc<dyn wayland_client::backend::ObjectData>> {
+            None
+        }
+
+        fn destroyed(&self, _id: wayland_client::backend::ObjectId) {}
+    }
+
+    fn fake_connection() -> Connection {
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        // 保持对端存活：请求写入 socketpair 缓冲区即可，无服务器读端也不 EPIPE。
+        std::mem::forget(server);
+        Connection::from_socket(client).expect("wayland connection from socketpair")
+    }
+
+    /// 在 socketpair 连接上直接 `registry.bind` 出三份协议句柄——
+    /// 不需要真实合成器；绑定的版本即 `advertised_version`。
+    fn fake_protocols(window_version: u32) -> (KWinProtocols, Connection) {
+        let conn = fake_connection();
+        let queue = make_queue(&conn);
+        let qh = queue.handle();
+        let registry: wayland_client::protocol::wl_registry::WlRegistry = conn
+            .display()
+            .send_constructor(
+                wayland_client::protocol::wl_display::Request::GetRegistry {},
+                Arc::new(NoopData),
+            )
+            .expect("create registry");
+        let manager: OrgKdePlasmaWindowManagement = registry
+            .bind::<OrgKdePlasmaWindowManagement, (), KWinWaylandState>(1, window_version, &qh, ());
+        let input: OrgKdeKwinFakeInput = registry
+            .bind::<OrgKdeKwinFakeInput, (), KWinWaylandState>(
+                2,
+                min_versions::FAKE_INPUT_MAX,
+                &qh,
+                (),
+            );
+        let vd: OrgKdePlasmaVirtualDesktopManagement = registry
+            .bind::<OrgKdePlasmaVirtualDesktopManagement, (), KWinWaylandState>(
+                3,
+                min_versions::VIRTUAL_DESKTOP_MAX,
+                &qh,
+                (),
+            );
+        (
+            KWinProtocols {
+                queue: std::sync::Mutex::new(queue),
+                state: std::sync::Mutex::new(KWinWaylandState::default()),
+                window_mgmt: Some(WindowManagement {
+                    manager,
+                    advertised_version: window_version,
+                }),
+                fake_input: Some(FakeInput {
+                    input,
+                    authenticated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                }),
+                vd_mgmt: Some(VirtualDesktopManagement { manager: vd }),
+                bind_failures: Vec::new(),
+            },
+            conn,
+        )
+    }
+
+    #[test]
+    fn bound_count_reports_each_bound_protocol() {
+        let (mut protocols, _conn) = fake_protocols(18);
+        assert_eq!(protocols.bound_count(), 3);
+        assert!(protocols.bind_failures().is_empty());
+        protocols.window_mgmt = None;
+        assert_eq!(protocols.bound_count(), 2);
+        protocols.fake_input = None;
+        assert_eq!(protocols.bound_count(), 1);
+        protocols.vd_mgmt = None;
+        assert_eq!(protocols.bound_count(), 0);
+    }
+
+    /// fake_input 未认证时任何注入都必须 Permission；确认送达后同一组调用放行。
+    #[test]
+    fn fake_input_gates_injection_on_authentication() {
+        let (protocols, _conn) = fake_protocols(18);
+        let input = protocols.fake_input.as_ref().expect("fake input bound");
+        assert_eq!(input.version(), min_versions::FAKE_INPUT_MAX);
+        assert!(!input.is_authenticated());
+
+        for result in [
+            input.axis(0, 1.0),
+            input.pointer_motion(1.0, 1.0),
+            input.pointer_move_absolute(10.0, 20.0),
+            input.button(0x110, 1),
+            input.keyboard_key(30, 1),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(agent_shell_core::error::AgentShellError::Permission(_))
+                ),
+                "unauthenticated injection must be rejected: {result:?}"
+            );
+        }
+
+        input.authenticate("test");
+        assert!(!input.is_authenticated(), "send alone is not confirmation");
+        input.confirm_authenticated();
+        assert!(input.is_authenticated());
+        // 已认证路径全部成功（请求仅入队，不依赖服务器回包）。
+        input.axis(1, -2.0).expect("axis");
+        input.pointer_motion(-1.0, 1.0).expect("motion");
+        input.pointer_move_absolute(100.0, 200.0).expect("absolute");
+        input.button(0x110, 0).expect("button");
+        input.keyboard_key(30, 0).expect("key");
+    }
+
+    /// stacking order 请求按公布版本分派：v12 无请求（回退 uuid 缓存），
+    /// v17+ 才发 `get_stacking_order`。
+    #[test]
+    fn stacking_order_request_is_version_gated() {
+        let (v12, _conn) = fake_protocols(12);
+        let wm12 = v12.window_mgmt.as_ref().expect("wm");
+        let qh12 = v12.queue_handle();
+        assert!(wm12.request_stacking_order(&qh12).is_none());
+
+        let (v17, _conn) = fake_protocols(17);
+        let wm17 = v17.window_mgmt.as_ref().expect("wm");
+        let qh17 = v17.queue_handle();
+        assert!(wm17.request_stacking_order(&qh17).is_some());
+    }
+
+    /// window_mgmt 未绑定：不做 roundtrip，直接返回 None（上层回退 Scripting）。
+    #[test]
+    fn stacking_order_uuids_without_window_management_is_none() {
+        let (mut protocols, _conn) = fake_protocols(17);
+        protocols.window_mgmt = None;
+        assert_eq!(
+            protocols
+                .stacking_order_uuids()
+                .expect("unbound is not an error"),
+            None
+        );
+    }
+
+    /// v12-16 的 `stacking_order_uuid_changed` 事件缓存进持久派发状态。
+    #[test]
+    fn stacking_order_uuid_changed_caches_uuid_list() {
+        use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::Event;
+
+        let (protocols, conn) = fake_protocols(12);
+        let wm = protocols.window_mgmt.as_ref().expect("wm");
+        let qh = protocols.queue_handle();
+        let mut state = KWinWaylandState::default();
+
+        <KWinWaylandState as Dispatch<OrgKdePlasmaWindowManagement, ()>>::event(
+            &mut state,
+            &wm.manager,
+            Event::StackingOrderUuidChanged {
+                uuids: ";a;b;;c".to_string(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.uuid_changed,
+            Some(vec!["a".to_string(), "b".to_string(), "c".to_string()])
+        );
+    }
+
+    /// v17 `window(uuid)` × N + `done` 回包按序收集进回包槽。
+    #[test]
+    fn stacking_order_window_events_collect_into_snapshot() {
+        use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_stacking_order::Event;
+
+        let (protocols, conn) = fake_protocols(17);
+        let wm = protocols.window_mgmt.as_ref().expect("wm");
+        let qh = protocols.queue_handle();
+        let order = wm
+            .request_stacking_order(&qh)
+            .expect("v17 stacking order proxy");
+        let mut state = KWinWaylandState {
+            stacking: Some(Vec::new()),
+            uuid_changed: None,
+        };
+        for uuid in ["u-1", "u-2"] {
+            <KWinWaylandState as Dispatch<OrgKdePlasmaStackingOrder, ()>>::event(
+                &mut state,
+                &order,
+                Event::Window {
+                    uuid: uuid.to_string(),
+                },
+                &(),
+                &conn,
+                &qh,
+            );
+        }
+        <KWinWaylandState as Dispatch<OrgKdePlasmaStackingOrder, ()>>::event(
+            &mut state,
+            &order,
+            Event::Done,
+            &(),
+            &conn,
+            &qh,
+        );
+        assert_eq!(
+            state.stacking,
+            Some(vec!["u-1".to_string(), "u-2".to_string()])
+        );
+    }
+
+    /// 按 uuid 取的窗口对象与按 id 取的虚拟桌面对象继承绑定版本——
+    /// 上层可据此判断 `get_stacking_order`/桌面管理请求是否可用。
+    #[test]
+    fn child_proxies_inherit_bound_versions() {
+        let (protocols, _conn) = fake_protocols(18);
+        let qh = protocols.queue_handle();
+        let wm = protocols.window_mgmt.as_ref().expect("window mgmt");
+        let window = wm.get_window_by_uuid(&qh, "u-1");
+        assert_eq!(window.version(), 18);
+
+        let vd = protocols.vd_mgmt.as_ref().expect("vd mgmt");
+        let desktop = vd.get_virtual_desktop(&qh, "d-1");
+        assert_eq!(desktop.version(), min_versions::VIRTUAL_DESKTOP_MAX);
     }
 }

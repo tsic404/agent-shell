@@ -587,4 +587,346 @@ mod tests {
         assert!(SCREENSHOT_TIMEOUT < Duration::from_secs(5));
         assert!(SCREENSHOT_TIMEOUT_INTERACTIVE < Duration::from_secs(5));
     }
+
+    use crate::test_support::{
+        sample_png, serve_screenshot_portal, PrivateBus, ScreenshotMock, ShotBehavior,
+    };
+
+    fn test_budget(call: Duration, total: Duration, attempts: u32) -> ScreenshotBudget {
+        ScreenshotBudget {
+            call,
+            deadline: tokio::time::Instant::now() + total,
+            attempts,
+        }
+    }
+
+    /// 非交互成功：Request 先订阅、Response 带 file URI，落盘路径内容与门户
+    /// 产物逐字节一致。
+    #[tokio::test]
+    async fn capture_returns_portal_png_bytes() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(1), Duration::from_secs(2), 2),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Captured(path) => {
+                assert_eq!(std::fs::read(&path).unwrap(), png);
+                assert!(path.starts_with(dir.path()));
+            }
+            other => panic!("expected Captured, got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(mock.interactive_calls(), 0);
+    }
+
+    /// `capture()` 便捷入口把成功尝试转成 `Ok(path)`。
+    #[tokio::test]
+    async fn capture_convenience_wrapper_returns_path() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+        let path = portal.capture(false).await.expect("capture succeeds");
+        assert!(path.exists());
+    }
+
+    /// 瞬态方法错误按 §19 短退避重试，耗尽尝试次数后返回最后的 DBus 错误。
+    #[tokio::test]
+    async fn capture_retries_transient_method_error_then_surfaces_it() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Error);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(1), Duration::from_secs(2), 2),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Unavailable(AgentShellError::DBus(msg)) => {
+                assert!(msg.contains("mock portal backend failure"), "{msg}")
+            }
+            other => panic!("expected Unavailable(DBus), got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 2, "transient errors must use both attempts");
+    }
+
+    /// AccessDenied 归一到 Permission，语义明确不重试。
+    #[tokio::test]
+    async fn capture_permission_error_is_not_retried() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::AccessDenied);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(1), Duration::from_secs(2), 2),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Unavailable(AgentShellError::Permission(msg)) => {
+                assert!(msg.contains("mock denied"), "{msg}")
+            }
+            other => panic!("expected Unavailable(Permission), got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 1);
+    }
+
+    /// Response code=1（用户取消）归一到 Permission 且不重试，避免二次弹窗。
+    #[tokio::test]
+    async fn capture_cancel_response_is_permission_without_retry() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Cancel);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(1), Duration::from_secs(2), 2),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Unavailable(AgentShellError::Permission(msg)) => {
+                assert!(msg.contains("response code 1"), "{msg}")
+            }
+            other => panic!("expected Unavailable(Permission), got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 1);
+    }
+
+    /// 成功响应缺 `uri`：产物不可用，守卫已解除（不再 Close）。
+    #[tokio::test]
+    async fn capture_missing_uri_is_capture_error() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::NoUri);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(1), Duration::from_secs(2), 1),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Unavailable(AgentShellError::Capture(msg)) => {
+                assert!(msg.contains("no uri in response"), "{msg}")
+            }
+            other => panic!("expected Unavailable(Capture), got {other:?}"),
+        }
+        assert_eq!(
+            mock.request_closes(),
+            0,
+            "terminal Response disarms the guard"
+        );
+    }
+
+    /// 非 file:// URI：报可读 Capture 错误，而非把 URL 当本地路径。
+    #[tokio::test]
+    async fn capture_bad_uri_is_capture_error() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::BadUri);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(1), Duration::from_secs(2), 1),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Unavailable(AgentShellError::Capture(msg)) => {
+                assert!(msg.contains("bad uri"), "{msg}")
+            }
+            other => panic!("expected Unavailable(Capture), got {other:?}"),
+        }
+    }
+
+    /// 方法调用在该级预算内不返回：交互级报「等待确认」，非交互级报不可用。
+    #[tokio::test]
+    async fn method_hang_distinguishes_confirmation_from_unavailable() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Hang);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let interactive = portal
+            .capture_with_budget(
+                true,
+                test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
+            )
+            .await;
+        match interactive {
+            ScreenshotAttempt::AwaitingConfirmation(AgentShellError::Timeout(msg)) => {
+                assert!(msg.contains("did not return"), "{msg}")
+            }
+            other => panic!("expected AwaitingConfirmation, got {other:?}"),
+        }
+
+        let non_interactive = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
+            )
+            .await;
+        match non_interactive {
+            ScreenshotAttempt::Unavailable(AgentShellError::Timeout(msg)) => {
+                assert!(msg.contains("did not return"), "{msg}")
+            }
+            other => panic!("expected Unavailable(Timeout), got {other:?}"),
+        }
+
+        // 两次尝试的 Request 都在守卫 Drop 里被有界取消。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(mock.request_closes(), 2);
+    }
+
+    /// 后端不按 handle_token 返回路径：重定向到实际 Request 路径后仍成功落盘。
+    #[tokio::test]
+    async fn response_path_mismatch_retargets_and_succeeds() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        mock.set_behavior(ShotBehavior::WrongPathSuccess);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_secs(2), Duration::from_secs(3), 1),
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Captured(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Captured after retarget, got {other:?}"),
+        }
+    }
+
+    /// 被放弃的 Request 晚到成功 Response 时，守卫删掉门户落盘的 PNG。
+    #[tokio::test]
+    async fn abandoned_request_cleanup_removes_late_png() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::HangWithLateFile);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
+            )
+            .await;
+        assert!(matches!(attempt, ScreenshotAttempt::Unavailable(_)));
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let late = mock.late_files();
+        assert_eq!(late.len(), 1);
+        assert!(
+            !late[0].exists(),
+            "late portal artifact must be removed by the guard"
+        );
+        assert_eq!(mock.request_closes(), 1);
+    }
+
+    /// 整级预算已过期：不发起方法调用，直接报带预算标签的 Timeout。
+    #[tokio::test]
+    async fn expired_level_budget_reports_timeout_before_calling_portal() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                ScreenshotBudget {
+                    call: Duration::from_millis(10),
+                    deadline: tokio::time::Instant::now() - Duration::from_millis(1),
+                    attempts: 1,
+                },
+            )
+            .await;
+        match attempt {
+            ScreenshotAttempt::Unavailable(AgentShellError::Timeout(msg)) => {
+                assert!(msg.contains("budget"), "{msg}");
+            }
+            other => panic!("expected Unavailable(Timeout), got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 0, "expired budget must not reach the portal");
+    }
+
+    /// 总线已断开：代理/订阅失败被包装成 Unavailable，不 panic 也不重试出产物。
+    #[tokio::test]
+    async fn capture_with_closed_bus_reports_unavailable() {
+        let bus = PrivateBus::start();
+        let conn = bus.connect().await;
+        let portal = ScreenshotPortal::with_connection(conn);
+        drop(bus);
+        let attempt = portal
+            .capture_with_budget(
+                false,
+                test_budget(Duration::from_millis(300), Duration::from_secs(1), 2),
+            )
+            .await;
+        assert!(
+            matches!(attempt, ScreenshotAttempt::Unavailable(_)),
+            "expected Unavailable, got {attempt:?}"
+        );
+    }
+
+    /// `ScreenshotBudget::standard` 按交互与否取超时与尝试次数。
+    #[test]
+    fn standard_budget_tracks_interactive_limits() {
+        let plain = ScreenshotBudget::standard(false);
+        assert_eq!(plain.call, SCREENSHOT_TIMEOUT);
+        assert_eq!(plain.attempts, SCREENSHOT_MAX_ATTEMPTS);
+        let interactive = ScreenshotBudget::standard(true);
+        assert_eq!(interactive.call, SCREENSHOT_TIMEOUT_INTERACTIVE);
+        assert_eq!(interactive.attempts, 1);
+        assert!(interactive.deadline > tokio::time::Instant::now());
+    }
+
+    /// `available()` 以 bus 上的服务名占用为判据。
+    #[tokio::test]
+    async fn available_reflects_portal_owner_presence() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let portal = ScreenshotPortal::with_connection(bus.connect().await);
+        assert!(!portal.available().await, "no owner before the mock starts");
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        assert!(portal.available().await, "mock claims the portal service");
+    }
 }

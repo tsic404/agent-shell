@@ -742,4 +742,367 @@ mod tests {
             "event stream line must report connected: {line}"
         );
     }
+
+    #[test]
+    fn parse_clients_non_array_root_yields_empty() {
+        assert!(parse_clients(&json!({"address": "0x1"})).is_empty());
+        assert!(parse_clients(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn parse_clients_projects_monitor_desktop_file_and_pin() {
+        let v = json!([{
+            "address": "0xfe01",
+            "title": "Editor",
+            "class": "editor",
+            "initialClass": "org.example.Editor",
+            "at": [0, 0],
+            "size": [100, 100],
+            "monitor": 3,
+            "pinned": true,
+            "fullscreen": 3,
+            "mapped": true
+        }]);
+        let w = &parse_clients(&v)[0];
+        assert_eq!(w.monitor_id.as_ref().unwrap().native_id, "3");
+        assert_eq!(w.desktop_file.as_deref(), Some("org.example.Editor"));
+        assert!(w.keep_above);
+        assert!(w.states.contains(&WindowState::FullScreen));
+        assert!(w.workspace_id.is_none(), "no workspace object → None");
+    }
+
+    #[test]
+    fn parse_clients_non_array_geometry_fields_default_to_zero() {
+        let v = json!([{
+            "address": "0x2",
+            "at": "not-an-array",
+            "size": {"width": 10},
+            "mapped": true
+        }]);
+        let w = &parse_clients(&v)[0];
+        assert_eq!(w.geometry, Rect::default());
+    }
+
+    /// 裸 socket 假合成器：只应答 `wl_display.sync`，不公布任何 global。
+    fn spawn_bare_wayland_socket() -> std::os::unix::net::UnixStream {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone"));
+            let mut writer = server;
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("word"));
+                let size = (word >> 16) as usize;
+                let opcode = word & 0xffff;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if object == 1 && opcode == 0 && body.len() >= 4 {
+                    let callback = u32::from_le_bytes(body[0..4].try_into().expect("id"));
+                    let mut out = Vec::with_capacity(24);
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 0).to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 1).to_le_bytes());
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    if writer.write_all(&out).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        client
+    }
+
+    const CLIENTS_JSON: &str = r#"[{"address":"0xabc123","title":"Terminal","class":"foot","initialClass":"foot","pid":42,"at":[10,20],"size":[800,600],"workspace":{"id":2,"name":"web"},"monitor":0,"fullscreen":2,"mapped":true,"pinned":true}]"#;
+    const ACTIVE_JSON: &str = r#"{"address":"0xabc123","title":"Terminal","class":"foot","pid":42,"at":[10,20],"size":[800,600],"workspace":{"id":2},"monitor":0,"fullscreen":0,"mapped":true}"#;
+    const MONITORS_JSON: &str = r#"[{"id":0,"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.5,"focused":true,"activeWorkspace":{"id":2}}]"#;
+    const WORKSPACES_JSON: &str =
+        r#"[{"id":1,"name":"one","monitorID":0},{"id":2,"name":"web","monitorID":0}]"#;
+
+    use std::sync::Mutex as StdMutex;
+
+    /// 假 hyprctl 请求 socket：按命令文本回固定 JSON；假事件 socket 推送
+    /// openwindow + workspacev2 两帧后保持连接。
+    fn start_fake_hypr_sockets(base: &std::path::Path, his: &str) -> Arc<StdMutex<Vec<String>>> {
+        let dir = base.join("hypr").join(his);
+        std::fs::create_dir_all(&dir).expect("create instance dir");
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let listener = tokio::net::UnixListener::bind(dir.join(".socket.sock")).expect("bind ctl");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut command = String::new();
+                if tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut command)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                recorded.lock().unwrap().push(command.clone());
+                let reply = if command.starts_with("clients -j") {
+                    CLIENTS_JSON
+                } else if command.starts_with("activewindow -j") {
+                    ACTIVE_JSON
+                } else if command.starts_with("monitors -j") {
+                    MONITORS_JSON
+                } else if command.starts_with("workspaces -j") {
+                    WORKSPACES_JSON
+                } else if command.starts_with("activeworkspace -j") {
+                    r#"{"id":2}"#
+                } else if command.starts_with("version -j") {
+                    r#"{"tag":"v"}"#
+                } else {
+                    "ok"
+                };
+                tokio::io::AsyncWriteExt::write_all(&mut stream, reply.as_bytes())
+                    .await
+                    .ok();
+            }
+        });
+        let events = tokio::net::UnixListener::bind(dir.join(".socket2.sock")).expect("bind evt");
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((mut stream, _)) = events.accept().await else {
+                    break;
+                };
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut stream,
+                    b"openwindow>>abc123,2,foot,Terminal\nworkspacev2>>2,web\n",
+                )
+                .await
+                .ok();
+                held.push(stream);
+            }
+        });
+        requests
+    }
+
+    struct EnvGuard {
+        his: Option<std::ffi::OsString>,
+        runtime: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.his.take() {
+                Some(v) => std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", v),
+                None => std::env::remove_var("HYPRLAND_INSTANCE_SIGNATURE"),
+            }
+            match self.runtime.take() {
+                Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                None => std::env::remove_var("XDG_RUNTIME_DIR"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compositor_end_to_end_over_fake_hyprctl_sockets() {
+        let base =
+            std::env::temp_dir().join(format!("agent-shell-hypr-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let requests = start_fake_hypr_sockets(&base, "t1");
+        let _guard = EnvGuard {
+            his: std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+            runtime: std::env::var_os("XDG_RUNTIME_DIR"),
+        };
+        std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "t1");
+        std::env::set_var("XDG_RUNTIME_DIR", &base);
+
+        let conn = wayland_client::Connection::from_socket(spawn_bare_wayland_socket())
+            .expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        let comp = HyprlandCompositor::connect_with(ds).expect("assemble compositor");
+
+        // 协议绑定全缺时的 doctor / health / capabilities。
+        let lines = comp.doctor_lines();
+        assert!(
+            lines[0].contains("HYPRLAND_INSTANCE_SIGNATURE=t1"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("0/11 globals bound (none)"), "{lines:?}");
+        assert!(matches!(comp.health().await, ComponentHealth::Degraded(_)));
+        let caps = comp.capabilities();
+        assert!(caps.window_management);
+        assert!(caps.workspace_management);
+        assert!(caps.monitor_layout);
+        assert!(!caps.window_events);
+        assert!(!caps.native_input);
+        assert!(caps.native_capture);
+        assert!(caps.virtual_desktops);
+
+        // 窗口列表：clients -j 快照校准缓存。
+        let windows = comp.list_windows().await.expect("clients");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id.native_id, "abc123");
+        assert_eq!(windows[0].geometry.width, 800);
+        assert!(windows[0].states.contains(&WindowState::FullScreen));
+        assert_eq!(comp.window_cache().len(), 1);
+
+        // activewindow -j：权威焦点窗口。
+        let active = comp
+            .get_active_window()
+            .await
+            .expect("activewindow")
+            .expect("one active window");
+        assert_eq!(active.id.native_id, "abc123");
+
+        // 缓存命中不产生 IPC；未知 id 回落快照后报 WindowNotFound。
+        let cached_id = WindowId {
+            native_id: "abc123".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        };
+        assert_eq!(
+            comp.get_window_info(&cached_id).await.unwrap().title,
+            "Terminal"
+        );
+        let missing = WindowId {
+            native_id: "ffff".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        };
+        assert!(matches!(
+            comp.get_window_info(&missing).await,
+            Err(AgentShellError::WindowNotFound(_))
+        ));
+
+        // 窗口操作矩阵。
+        comp.focus_window(&cached_id).await.expect("focus");
+        comp.move_window(&cached_id, 10, 20).await.expect("move");
+        comp.resize_window(&cached_id, 300, 200)
+            .await
+            .expect("resize");
+        comp.maximize_window(&cached_id).await.expect("maximize");
+        comp.close_window(&cached_id).await.expect("close");
+        comp.set_window_geometry(
+            &cached_id,
+            Rect {
+                x: 5,
+                y: 6,
+                width: 300,
+                height: 200,
+            },
+        )
+        .await
+        .expect("set geometry");
+        assert!(matches!(
+            comp.minimize_window(&cached_id).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.unminimize_window(&cached_id).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+
+        // 工作区与监视器。
+        let spaces = comp.list_workspaces().await.expect("workspaces");
+        assert_eq!(spaces.len(), 2);
+        assert_eq!(spaces[0].name, "one");
+        assert!(!spaces[0].is_active);
+        assert!(spaces[1].is_active, "activeworkspace id=2 marks second");
+        comp.activate_workspace(&WorkspaceId {
+            native_id: "3".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        })
+        .await
+        .expect("activate numeric");
+        comp.activate_workspace(&WorkspaceId {
+            native_id: "web".into(),
+            de_type: DesktopEnvironment::Hyprland,
+        })
+        .await
+        .expect("non-numeric falls back to 1");
+        comp.move_window_to_workspace(
+            &cached_id,
+            &WorkspaceId {
+                native_id: "4".into(),
+                de_type: DesktopEnvironment::Hyprland,
+            },
+        )
+        .await
+        .expect("move to workspace");
+
+        let monitors = comp.list_monitors().await.expect("monitors");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].name, "eDP-1");
+        assert_eq!(monitors[0].scale, 1.5);
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].workspace_id.as_ref().unwrap().native_id, "2");
+
+        // 事件流：socket2 帧映射为统一事件。
+        let stream = comp.subscribe().await.expect("subscribe");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("no hang")
+            .expect("event");
+        assert!(matches!(
+            first,
+            agent_shell_core::event::DesktopEvent::WindowOpened { .. }
+        ));
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("no hang")
+            .expect("event");
+        match second {
+            agent_shell_core::event::DesktopEvent::WorkspaceChanged { info, .. } => {
+                assert_eq!(info.id.native_id, "2");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 异步 doctor：hyprctl 连通性 + 事件流 connected。
+        let async_lines = comp.doctor_lines_async().await;
+        assert!(
+            async_lines[0].contains("hyprctl socket : OK"),
+            "{async_lines:?}"
+        );
+        assert!(
+            async_lines[0].contains("1 windows, 1 monitors, 2 workspaces"),
+            "{async_lines:?}"
+        );
+        assert!(
+            async_lines[1].contains("事件流") && async_lines[1].contains("connected"),
+            "{async_lines:?}"
+        );
+
+        // 命令序列逐条核对（hyprctl 线格式契约）。
+        let recorded = requests.lock().unwrap();
+        for expected in [
+            "dispatch focuswindow address:0xabc123",
+            "dispatch setfloating address:0xabc123",
+            "dispatch movewindowpixel exact 10 20,address:0xabc123",
+            "dispatch resizewindowpixel exact 300 200,address:0xabc123",
+            "dispatch fullscreen 1,address:0xabc123",
+            "dispatch closewindow address:0xabc123",
+            "dispatch movewindowpixel exact 5 6,address:0xabc123",
+            "dispatch workspace 3",
+            "dispatch workspace 1",
+            "dispatch movetoworkspacesilent 4,address:0xabc123",
+            "monitors -j",
+            "workspaces -j",
+            "activeworkspace -j",
+            "activewindow -j",
+        ] {
+            assert!(
+                recorded.iter().any(|c| c == expected),
+                "missing command {expected:?} in {recorded:?}"
+            );
+        }
+        assert!(
+            recorded.iter().filter(|c| *c == "clients -j").count() >= 2,
+            "{recorded:?}"
+        );
+        drop(recorded);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

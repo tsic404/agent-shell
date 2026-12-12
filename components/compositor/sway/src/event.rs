@@ -559,4 +559,400 @@ mod tests {
             DesktopEvent::WorkspaceChanged { .. }
         ));
     }
+    fn window_container(id: u64) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "name": "win",
+            "app_id": "app",
+            "pid": 77,
+            "visible": true,
+            "rect": {"x": 1, "y": 2, "width": 3, "height": 4},
+            "geometry": {"x": 1, "y": 2, "width": 3, "height": 4}
+        })
+    }
+
+    fn cache_with(id: u64) -> SharedWindowCache {
+        let cache: SharedWindowCache = Arc::new(RwLock::new(Vec::new()));
+        cache
+            .write()
+            .push(parse_window_info(&window_container(id)).unwrap());
+        cache
+    }
+
+    #[test]
+    fn parse_window_info_falls_back_to_x11_class_and_object_workspace() {
+        let c: serde_json::Value = serde_json::from_str(
+            r#"{"id": 7, "app_id": null, "window": 99, "pid": 12,
+                "name": "xterm",
+                "window_properties": {"class": "XTerm"},
+                "workspace": {"name": "3"},
+                "output": "DP-1",
+                "focus": ["a", "b", "c"],
+                "rect": {"x": 5, "y": 6, "width": 700, "height": 500}}"#,
+        )
+        .unwrap();
+        let w = parse_window_info(&c).expect("X11 window");
+        assert_eq!(w.app_id, "XTerm");
+        assert_eq!(w.pid, 12);
+        assert_eq!(w.workspace_id.unwrap().native_id, "3");
+        assert_eq!(w.monitor_id.unwrap().native_id, "DP-1");
+        assert_eq!(w.stacking_order, 3);
+        assert_eq!(w.frame_geometry.width, 700);
+        // 无 geometry 字段时内容几何归零（rect 仅作外框）。
+        assert_eq!(w.geometry, Rect::default());
+    }
+
+    #[test]
+    fn parse_window_info_requires_numeric_id_even_with_app_id() {
+        let c: serde_json::Value =
+            serde_json::from_str(r#"{"app_id": "foot", "name": "no id"}"#).unwrap();
+        assert!(parse_window_info(&c).is_none());
+    }
+
+    #[test]
+    fn states_of_maps_visibility_focus_and_maximize_flags() {
+        let hidden: serde_json::Value = serde_json::from_str(
+            r#"{"id": 1, "app_id": "a", "visible": false, "focused": true,
+                "fullscreen_mode": 2, "maximized": true}"#,
+        )
+        .unwrap();
+        let states = states_of(&hidden);
+        assert!(states.contains(&WindowState::Hidden));
+        assert!(states.contains(&WindowState::Normal));
+        assert!(states.contains(&WindowState::FullScreen));
+        assert!(states.contains(&WindowState::Maximized));
+
+        // maximized 用数值 0 表示未最大化；fullscreen_mode 0 同理。
+        let plain: serde_json::Value =
+            serde_json::from_str(r#"{"maximized": 0, "fullscreen_mode": 0}"#).unwrap();
+        assert!(states_of(&plain).is_empty());
+    }
+
+    #[test]
+    fn parse_workspace_info_prefers_current_object() {
+        let ev: serde_json::Value = serde_json::from_str(
+            r#"{"change": "focus",
+                "current": {"name": "5", "num": 5, "focused": false},
+                "name": "ignored"}"#,
+        )
+        .unwrap();
+        let info = parse_workspace_info(&ev).expect("workspace");
+        assert_eq!(info.id.native_id, "5");
+        assert_eq!(info.name, "5");
+        assert_eq!(info.number, 5);
+        assert!(!info.is_active);
+    }
+
+    #[test]
+    fn parse_workspace_info_falls_back_to_top_level_name_and_defaults() {
+        let ev: serde_json::Value = serde_json::from_str(r#"{"name": "scratch"}"#).unwrap();
+        let info = parse_workspace_info(&ev).expect("fallback name");
+        assert_eq!(info.id.native_id, "scratch");
+        assert_eq!(info.number, 0);
+        assert!(info.is_active, "missing focused defaults to active");
+    }
+
+    #[test]
+    fn parse_workspace_info_without_any_name_is_none() {
+        let ev: serde_json::Value = serde_json::from_str(r#"{"change": "focus"}"#).unwrap();
+        assert!(parse_workspace_info(&ev).is_none());
+    }
+
+    #[test]
+    fn workspace_empty_event_emits_empty_list_changed() {
+        let cache: SharedWindowCache = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame: serde_json::Value =
+            serde_json::from_str(r#"{"change": "empty", "current": {"name": "2"}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WORKSPACE, &frame, &cache, &tx);
+        match rx.try_recv().expect("event") {
+            DesktopEvent::WorkspaceListChanged { workspaces, .. } => {
+                assert!(workspaces.is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_unknown_change_and_window_without_change_are_ignored() {
+        let cache: SharedWindowCache = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ws: serde_json::Value =
+            serde_json::from_str(r#"{"change": "move", "current": {"name": "1"}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WORKSPACE, &ws, &cache, &tx);
+        let win: serde_json::Value =
+            serde_json::from_str(r#"{"container": {"id": 1, "app_id": "a"}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &win, &cache, &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn window_new_without_usable_container_is_ignored() {
+        let cache: SharedWindowCache = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // 缺 id → 无法定位；缺 app_id/window → 纯容器节点。
+        let no_id: serde_json::Value =
+            serde_json::from_str(r#"{"change": "new", "container": {"app_id": "a"}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &no_id, &cache, &tx);
+        let split: serde_json::Value =
+            serde_json::from_str(r#"{"change": "new", "container": {"id": 2}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &split, &cache, &tx);
+        assert!(cache.read().is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn focus_event_clears_hidden_and_emits_focused_window() {
+        let cache = cache_with(42);
+        cache.write()[0].states = vec![WindowState::Hidden];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame: serde_json::Value =
+            serde_json::from_str(r#"{"change": "focus", "container": {"id": 42}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &frame, &cache, &tx);
+        let states = &cache.read()[0].states;
+        assert!(!states.contains(&WindowState::Hidden));
+        assert!(states.contains(&WindowState::Normal));
+        match rx.try_recv().expect("event") {
+            DesktopEvent::WindowFocused { info, .. } => {
+                assert_eq!(info.id.native_id, "42");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn focus_event_for_uncached_window_emits_nothing() {
+        let cache: SharedWindowCache = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame: serde_json::Value =
+            serde_json::from_str(r#"{"change": "focus", "container": {"id": 1234}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &frame, &cache, &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(cache.read().is_empty());
+    }
+
+    #[test]
+    fn move_event_refreshes_geometry_and_emits_moved() {
+        let cache = cache_with(42);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame: serde_json::Value = serde_json::from_str(
+            r#"{"change": "move", "container": {"id": 42, "name": "moved",
+                "geometry": {"x": 30, "y": 40, "width": 500, "height": 400}}}"#,
+        )
+        .unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &frame, &cache, &tx);
+        let cached = cache.read()[0].clone();
+        assert_eq!(
+            cached.geometry,
+            Rect {
+                x: 30,
+                y: 40,
+                width: 500,
+                height: 400
+            }
+        );
+        assert_eq!(cached.title, "moved");
+        match rx.try_recv().expect("event") {
+            DesktopEvent::WindowMoved { id, geometry, .. } => {
+                assert_eq!(id.native_id, "42");
+                assert_eq!(geometry.width, 500);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn title_event_emits_metadata_with_new_title_and_app_id() {
+        let cache = cache_with(42);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame: serde_json::Value = serde_json::from_str(
+            r#"{"change": "title", "container": {"id": 42, "name": "renamed", "app_id": "editor"}}"#,
+        )
+        .unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &frame, &cache, &tx);
+        assert_eq!(cache.read()[0].title, "renamed");
+        match rx.try_recv().expect("event") {
+            DesktopEvent::WindowMetadataChanged {
+                id, title, app_id, ..
+            } => {
+                assert_eq!(id.native_id, "42");
+                assert_eq!(title.as_deref(), Some("renamed"));
+                assert_eq!(app_id.as_deref(), Some("editor"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn state_only_changes_refresh_cache_without_emitting_event() {
+        let cache = cache_with(42);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for change in ["floating_node", "fullscreen_mode", "mark"] {
+            let frame: serde_json::Value = serde_json::from_str(&format!(
+                r#"{{"change": "{change}", "container": {{"id": 42, "name": "{change}",
+                    "geometry": {{"x": 1, "y": 1, "width": 2, "height": 2}}}}}}"#
+            ))
+            .unwrap();
+            pump_frame(crate::ipc::EVENT_WINDOW, &frame, &cache, &tx);
+        }
+        assert_eq!(cache.read()[0].title, "mark", "last refresh wins");
+        assert!(rx.try_recv().is_err(), "no standalone event variant");
+    }
+
+    #[test]
+    fn close_event_for_absent_window_still_emits_closed() {
+        let cache: SharedWindowCache = Arc::new(RwLock::new(Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let frame: serde_json::Value =
+            serde_json::from_str(r#"{"change": "close", "container": {"id": 555}}"#).unwrap();
+        pump_frame(crate::ipc::EVENT_WINDOW, &frame, &cache, &tx);
+        match rx.try_recv().expect("event") {
+            DesktopEvent::WindowClosed { id, .. } => assert_eq!(id.native_id, "555"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_from_container_ignores_missing_id_and_absent_entries() {
+        let cache = cache_with(42);
+        let no_id: serde_json::Value = serde_json::from_str(r#"{"name": "x"}"#).unwrap();
+        refresh_from_container(&cache, &no_id);
+        let other: serde_json::Value = serde_json::from_str(r#"{"id": 99, "name": "y"}"#).unwrap();
+        refresh_from_container(&cache, &other);
+        assert_eq!(cache.read()[0].title, "win");
+    }
+
+    #[test]
+    fn current_window_returns_clone_for_known_id_only() {
+        let cache = cache_with(42);
+        let known = WindowId {
+            native_id: "42".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+        let unknown = WindowId {
+            native_id: "43".into(),
+            de_type: DesktopEnvironment::Sway,
+        };
+        assert_eq!(current_window(&cache, &known).unwrap().title, "win");
+        assert!(current_window(&cache, &unknown).is_none());
+    }
+
+    /// 假事件服务端：接受一条 SUBSCRIBE，回执后按序推送事件帧，最后断开。
+    async fn spawn_event_server(
+        accept_body: &'static str,
+        frames: Vec<(u32, &'static str)>,
+    ) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-shell-sway-events-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind fake event socket");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept subscribe");
+            let (ty, body) = crate::ipc::read_message(&mut stream)
+                .await
+                .expect("subscribe request");
+            assert_eq!(ty, 100, "SUBSCRIBE request type");
+            assert_eq!(body, SUBSCRIBED_EVENTS);
+            crate::ipc::write_message(&mut stream, crate::ipc::IpcCommand::Subscribe, accept_body)
+                .await
+                .expect("write subscribe reply");
+            for (reply_type, body) in frames {
+                let mut frame = Vec::new();
+                frame.extend_from_slice(b"i3-ipc");
+                frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                frame.extend_from_slice(&reply_type.to_le_bytes());
+                frame.extend_from_slice(body.as_bytes());
+                tokio::io::AsyncWriteExt::write_all(&mut stream, &frame)
+                    .await
+                    .expect("write event frame");
+            }
+            drop(stream);
+        });
+        path
+    }
+
+    #[tokio::test]
+    async fn spawn_streams_frames_into_events_and_cache() {
+        let path = spawn_event_server(
+            r#"{"success": true}"#,
+            vec![
+                (
+                    crate::ipc::EVENT_WINDOW,
+                    r#"{"change":"new","container":{"id":7,"app_id":"foot","name":"term","rect":{"x":0,"y":0,"width":10,"height":10}}}"#,
+                ),
+                (
+                    crate::ipc::EVENT_WORKSPACE,
+                    r#"{"change":"focus","current":{"name":"2","num":2,"focused":true}}"#,
+                ),
+            ],
+        )
+        .await;
+        let ipc = crate::ipc::SwayIpc::with_socket_path(&path);
+        let (stream, cache) = SwayEventStream::spawn(&ipc)
+            .await
+            .expect("spawn event stream");
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("no hang")
+            .expect("first event");
+        match first {
+            DesktopEvent::WindowOpened { info, .. } => {
+                assert_eq!(info.id.native_id, "7");
+                assert_eq!(info.app_id, "foot");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next_event())
+            .await
+            .expect("no hang")
+            .expect("second event");
+        match second {
+            DesktopEvent::WorkspaceChanged { info, .. } => {
+                assert_eq!(info.id.native_id, "2");
+                assert_eq!(info.number, 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            cache.read().len(),
+            1,
+            "new-window frame updates shared cache"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_subscription_that_reports_failure() {
+        let path = spawn_event_server(r#"{"success": false}"#, Vec::new()).await;
+        let ipc = crate::ipc::SwayIpc::with_socket_path(&path);
+        let err = match SwayEventStream::spawn(&ipc).await {
+            Ok(_) => panic!("rejected subscription must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn spawn_without_server_maps_connect_error() {
+        let path = std::env::temp_dir().join("agent-shell-sway-events-missing.sock");
+        let _ = std::fs::remove_file(&path);
+        let ipc = crate::ipc::SwayIpc::with_socket_path(&path);
+        let err = match SwayEventStream::spawn(&ipc).await {
+            Ok(_) => panic!("no server must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+    }
 }

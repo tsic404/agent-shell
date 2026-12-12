@@ -403,4 +403,58 @@ mod tests {
             );
         }
     }
+
+    /// 总线名解析：字面量正常名通过，非法名归为探测失败原因。
+    #[test]
+    fn well_known_accepts_service_names_and_reports_bad_literals() {
+        let name = well_known(BUS_SERVICE).expect("valid bus name");
+        assert_eq!(name.as_str(), BUS_SERVICE);
+        let err = well_known("not a bus name").expect_err("invalid bus name");
+        assert!(err.contains("bad bus name"), "{err}");
+    }
+
+    /// 只有「拉起后未注册即退出」类错误才追加 broker 环境提示。
+    #[test]
+    fn activation_left_unregistered_matches_both_bus_error_names() {
+        assert!(activation_left_unregistered(&method_error(
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+        )));
+        assert!(activation_left_unregistered(&method_error(
+            "org.freedesktop.DBus.Error.Spawn.ChildExited"
+        )));
+        assert!(!activation_left_unregistered(&method_error(
+            "org.freedesktop.DBus.Error.AccessDenied"
+        )));
+    }
+
+    /// 有界调用：正常结果透传，错误保留调用上下文，超时归一为专用文案。
+    #[tokio::test]
+    async fn bounded_passes_results_and_normalizes_errors_and_timeouts() {
+        let value = bounded(
+            std::future::ready(Ok::<_, &str>(7)),
+            Duration::from_millis(10),
+            "NameHasOwner",
+        )
+        .await
+        .expect("ready result");
+        assert_eq!(value, 7);
+
+        let err = bounded(
+            std::future::ready(Err::<(), _>("bus down")),
+            Duration::from_millis(10),
+            "NameHasOwner",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "NameHasOwner: bus down");
+
+        let err = bounded(
+            std::future::pending::<Result<(), &str>>(),
+            Duration::from_millis(1),
+            "ListActivatableNames",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "ListActivatableNames timed out");
+    }
 }

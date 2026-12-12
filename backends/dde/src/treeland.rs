@@ -372,3 +372,101 @@ mod tests {
         }
     }
 }
+
+/// treeland_* 协议绑定路径：假 Wayland 服务端公布 globals，验证
+/// 小步绑定的成功/版本不足/缺席三条分支与 doctor 计数。
+#[cfg(test)]
+mod bindings {
+    use super::*;
+    use crate::compositor::{TREELAND_FOREIGN_TOPLEVEL, TREELAND_WINDOW_MANAGEMENT};
+    use crate::test_support::fake_wayland;
+
+    #[test]
+    fn probe_binds_both_advertised_protocols() {
+        let fake = fake_wayland(vec![
+            (TREELAND_FOREIGN_TOPLEVEL, 2),
+            (TREELAND_WINDOW_MANAGEMENT, 1),
+        ]);
+        assert_eq!(fake.global_count(), 2);
+
+        let bindings = TreelandBindings::probe(&fake).expect("probe succeeds");
+        assert!(bindings.foreign_toplevel.is_some());
+        assert!(bindings.window_management.is_some());
+        assert_eq!(bindings.bound_count(), 2);
+        assert!(
+            bindings.bind_failures().is_empty(),
+            "unexpected failures: {:?}",
+            bindings.bind_failures()
+        );
+
+        // 队列保活：句柄可取，flush（roundtrip）可完成。
+        let _qh = bindings.queue_handle();
+        bindings.flush_queue().expect("roundtrip on fake display");
+
+        let line = doctor_line(&bindings);
+        assert!(line.starts_with('✓'), "got: {line}");
+        assert!(line.contains("2/2 globals bound"), "got: {line}");
+        assert!(!line.contains('('), "clean state lists no failures: {line}");
+    }
+
+    #[test]
+    fn version_below_minimum_is_recorded_as_bind_failure() {
+        // 公布 version=0：低于 `1..=2` 下界，bind 必须报 UnsupportedVersion
+        // 并记入 bind_failures，而不是 panic。
+        let fake = fake_wayland(vec![
+            (TREELAND_FOREIGN_TOPLEVEL, 0),
+            (TREELAND_WINDOW_MANAGEMENT, 1),
+        ]);
+        let bindings = TreelandBindings::probe(&fake).expect("probe succeeds");
+        assert!(bindings.foreign_toplevel.is_none());
+        assert!(bindings.window_management.is_some());
+        assert_eq!(bindings.bound_count(), 1);
+        let failures = bindings.bind_failures();
+        assert_eq!(failures.len(), 1, "only the version-poor global fails");
+        assert_eq!(failures[0].0, TREELAND_FOREIGN_TOPLEVEL);
+        assert!(
+            !failures[0].1.is_empty(),
+            "failure reason must be preserved"
+        );
+
+        let line = doctor_line(&bindings);
+        assert!(line.starts_with('⚠'), "got: {line}");
+        assert!(line.contains("1/2 globals bound"), "got: {line}");
+        assert!(
+            line.contains(&format!("({}: ", TREELAND_FOREIGN_TOPLEVEL)),
+            "got: {line}"
+        );
+    }
+
+    #[test]
+    fn absent_treeland_globals_bind_nothing() {
+        let fake = fake_wayland(vec![("wl_compositor", 4)]);
+        let bindings = TreelandBindings::probe(&fake).expect("probe succeeds");
+        assert_eq!(bindings.bound_count(), 0);
+        assert_eq!(bindings.bind_failures().len(), 2);
+        let line = doctor_line(&bindings);
+        assert!(line.starts_with('✗'), "got: {line}");
+        assert!(line.contains("0/2 globals bound"), "got: {line}");
+    }
+
+    #[test]
+    fn desktop_state_encodes_protocol_enum_values() {
+        assert_eq!(u32::from(DesktopState::Normal), 0);
+        assert_eq!(u32::from(DesktopState::Show), 1);
+        assert_eq!(u32::from(DesktopState::PreviewShow), 2);
+    }
+
+    #[test]
+    fn toplevel_registry_lookup_reports_not_implemented_until_t3b() {
+        let registry = ToplevelRegistry::default();
+        let err = registry.lookup(7).expect_err("aggregation not landed");
+        assert!(
+            matches!(err, AgentShellError::NotImplemented(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            format!("{err}").contains("T3b"),
+            "error must name the pending task: {err}"
+        );
+    }
+}

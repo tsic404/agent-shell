@@ -234,6 +234,7 @@ fn map_raw_to_core(raw: RawEvent) -> Option<agent_shell_core::event::DesktopEven
 mod tests {
     use super::*;
     use agent_shell_core::event::DesktopEvent;
+    use agent_shell_core::EventStream as _;
 
     /// window_mgmt 绑定版本契约：get_window_by_uuid 需 v12（v12 才可按 uuid
     /// 建窗口对象以接收 unmapped），生成接口上界 v18。二次绑定依赖「同一
@@ -273,5 +274,164 @@ mod tests {
             id: "uuid-1".to_string()
         })
         .is_none());
+    }
+
+    struct NoopData;
+
+    impl wayland_client::backend::ObjectData for NoopData {
+        fn event(
+            self: std::sync::Arc<Self>,
+            _backend: &wayland_client::backend::Backend,
+            _msg: wayland_client::backend::protocol::Message<
+                wayland_client::backend::ObjectId,
+                std::os::unix::io::OwnedFd,
+            >,
+        ) -> Option<std::sync::Arc<dyn wayland_client::backend::ObjectData>> {
+            None
+        }
+
+        fn destroyed(&self, _id: wayland_client::backend::ObjectId) {}
+    }
+
+    /// socketpair 上的 window_mgmt 句柄（无需真实合成器）。
+    fn fake_manager() -> (
+        Connection,
+        OrgKdePlasmaWindowManagement,
+        QueueHandle<WaylandEventState>,
+        wayland_client::EventQueue<WaylandEventState>,
+    ) {
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        std::mem::forget(server);
+        let conn = Connection::from_socket(client).expect("connection");
+        let queue = conn.new_event_queue::<WaylandEventState>();
+        let qh = queue.handle();
+        let registry: wayland_client::protocol::wl_registry::WlRegistry = conn
+            .display()
+            .send_constructor(
+                wayland_client::protocol::wl_display::Request::GetRegistry {},
+                std::sync::Arc::new(NoopData),
+            )
+            .expect("registry");
+        let manager =
+            registry.bind::<OrgKdePlasmaWindowManagement, (), WaylandEventState>(1, 18, &qh, ());
+        (conn, manager, qh, queue)
+    }
+
+    /// `window_with_uuid` → KWinWindowAdded 并保活窗口对象；窗口 `unmapped`
+    /// → KWinWindowRemoved 并移除保活；未知窗口的 unmapped 不产出事件。
+    #[test]
+    fn dispatch_maps_window_lifecycle_events() {
+        use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window::Event as WindowEvent;
+        use wayland_protocols_plasma::plasma_window_management::client::org_kde_plasma_window_management::Event as ManagerEvent;
+
+        let (conn, manager, qh, _queue) = fake_manager();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = WaylandEventState {
+            tx,
+            manager: manager.clone(),
+            windows: HashMap::new(),
+        };
+
+        <WaylandEventState as Dispatch<OrgKdePlasmaWindowManagement, ()>>::event(
+            &mut state,
+            &manager,
+            ManagerEvent::WindowWithUuid {
+                id: 7,
+                uuid: "u-1".to_string(),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(state.windows.contains_key("u-1"));
+        match rx.try_recv().expect("window added event") {
+            RawEvent::KWinWindowAdded { id } => assert_eq!(id, "u-1"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let window = state.windows.get("u-1").expect("window proxy").clone();
+        <WaylandEventState as Dispatch<OrgKdePlasmaWindow, ()>>::event(
+            &mut state,
+            &window,
+            WindowEvent::Unmapped,
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(!state.windows.contains_key("u-1"));
+        match rx.try_recv().expect("window removed event") {
+            RawEvent::KWinWindowRemoved { id } => assert_eq!(id, "u-1"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 已移除（未知）窗口的 unmapped：不产出重复移除事件。
+        <WaylandEventState as Dispatch<OrgKdePlasmaWindow, ()>>::event(
+            &mut state,
+            &window,
+            WindowEvent::Unmapped,
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn raw_source_yields_once_then_empty() {
+        use futures::StreamExt as _;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = WaylandRawSource::new(rx);
+        assert_eq!(source.source_name(), "kwin-wayland-native");
+        assert_eq!(source.source_kind(), EventSource::KWinWayland);
+        let mut events = source.events();
+        tx.send(RawEvent::KWinWindowRemoved {
+            id: "u-9".to_string(),
+        })
+        .expect("send");
+        match events.next().await.expect("raw event") {
+            RawEvent::KWinWindowRemoved { id } => assert_eq!(id, "u-9"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        drop(tx);
+        assert!(events.next().await.is_none());
+        // 二次取流为空（一次性语义）。
+        assert!(source.events().next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn event_stream_skips_added_and_maps_removed() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stream = WaylandEventStream::new(rx);
+        tx.send(RawEvent::KWinWindowAdded {
+            id: "u-1".to_string(),
+        })
+        .expect("send");
+        tx.send(RawEvent::KWinWindowRemoved {
+            id: "u-2".to_string(),
+        })
+        .expect("send");
+        let evt = stream.next_event().await.expect("removed maps");
+        match evt {
+            DesktopEvent::WindowClosed { id, source, .. } => {
+                assert_eq!(id.native_id, "u-2");
+                assert_eq!(source, agent_shell_core::event::EventSource::KWinWayland);
+            }
+            other => panic!("expected WindowClosed, got {other:?}"),
+        }
+        drop(tx);
+        assert!(stream.next_event().await.is_none());
+    }
+
+    #[test]
+    fn monitor_take_rx_is_one_shot() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut monitor = WaylandEventMonitor {
+            rx: Some(rx),
+            _thread: std::thread::spawn(|| {}),
+        };
+        assert!(monitor.take_rx().is_some());
+        assert!(monitor.take_rx().is_none());
+        drop(tx);
     }
 }

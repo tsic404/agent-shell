@@ -295,4 +295,70 @@ mod tests {
         .is_none());
         assert!(map_raw_to_core(RawEvent::KWinActiveWindowChanged { id: None }).is_none());
     }
+
+    #[tokio::test]
+    async fn raw_source_yields_once_then_empty() {
+        use futures::StreamExt as _;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let source = EwmhRawSource::new(rx);
+        assert_eq!(source.source_name(), "kwin-ewmh");
+        assert_eq!(source.source_kind(), EventSource::KWinX11);
+        let mut events = source.events();
+        tx.send(RawEvent::KWinWindowRemoved {
+            id: "9".to_string(),
+        })
+        .expect("send");
+        match events.next().await.expect("raw event") {
+            RawEvent::KWinWindowRemoved { id } => assert_eq!(id, "9"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        drop(tx);
+        assert!(events.next().await.is_none());
+        // 二次取流为空（一次性语义）。
+        assert!(source.events().next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn event_stream_skips_unmappable_and_maps_removed() {
+        use agent_shell_core::EventStream as _;
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stream = EwmhEventStream::new(rx);
+        tx.send(RawEvent::KWinWindowAdded {
+            id: "1".to_string(),
+        })
+        .expect("send");
+        tx.send(RawEvent::KWinActiveWindowChanged {
+            id: Some("2".to_string()),
+        })
+        .expect("send");
+        tx.send(RawEvent::KWinWindowRemoved {
+            id: "3".to_string(),
+        })
+        .expect("send");
+
+        let evt = stream.next_event().await.expect("removed maps");
+        match evt {
+            agent_shell_core::event::DesktopEvent::WindowClosed { id, source, .. } => {
+                assert_eq!(id.native_id, "3");
+                assert_eq!(source, agent_shell_core::event::EventSource::KWinX11);
+            }
+            other => panic!("expected WindowClosed, got {other:?}"),
+        }
+        drop(tx);
+        assert!(stream.next_event().await.is_none());
+    }
+
+    #[test]
+    fn monitor_take_rx_is_one_shot() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut monitor = EwmhEventMonitor {
+            rx: Some(rx),
+            _thread: std::thread::spawn(|| {}),
+        };
+        assert!(monitor.take_rx().is_some());
+        assert!(monitor.take_rx().is_none());
+        drop(tx);
+    }
 }

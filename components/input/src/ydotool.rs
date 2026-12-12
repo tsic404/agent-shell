@@ -334,4 +334,194 @@ mod tests {
         let err = y.type_text("hi", 10).await.unwrap_err();
         assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
     }
+
+    /// 可执行假 ydotool：脚本体由用例给出，避免依赖真机 ydotoold。
+    fn fake_bin(dir: &tempfile::TempDir, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write fake binary");
+        let mut perms = std::fs::metadata(&path).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    fn capture_script(dir: &tempfile::TempDir, capture: &std::path::Path) -> std::path::PathBuf {
+        fake_bin(
+            dir,
+            "ydotool",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0\n", capture.display()),
+        )
+    }
+
+    fn captured(capture: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(capture)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fake_binary_receives_every_subcommand() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let capture = dir.path().join("args");
+        let y = YdotoolInput {
+            bin: Some(capture_script(&dir, &capture)),
+        };
+        let combo = KeyCombo {
+            keys: vec![Key::Char('a')],
+            modifiers: ModifierMask::CTRL,
+        };
+        y.send_key(&combo).await.expect("send_key");
+        y.type_text("hi", 25).await.expect("type_text");
+        y.mouse_move(10, 20).await.expect("mouse_move");
+        y.mouse_click(MouseButton::Middle).await.expect("click");
+        y.mouse_scroll(2, -1).await.expect("scroll");
+        y.mouse_scroll(0, 0).await.expect("zero scroll");
+
+        let lines = captured(&capture);
+        assert_eq!(lines[0], "key 29:1 30:1 30:0 29:0");
+        assert_eq!(lines[1], "type -d 25 hi");
+        assert_eq!(lines[2], "mousemove -a -x 10 -y 20");
+        assert_eq!(lines[3], "click 0xc1");
+        assert_eq!(
+            &lines[4..],
+            &["click 0xc3", "click 0xc6", "click 0xc6"],
+            "vertical then horizontal clicks, one per step"
+        );
+        assert_eq!(lines.len(), 7, "zero scroll emits nothing");
+    }
+
+    #[tokio::test]
+    async fn failing_binary_is_retried_and_reports_diagnostic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let y = YdotoolInput {
+            bin: Some(fake_bin(
+                &dir,
+                "ydotool",
+                "echo 'ydotoold socket missing' >&2\nexit 1\n",
+            )),
+        };
+        let combo = KeyCombo {
+            keys: vec![Key::Named(KeyName::Return)],
+            modifiers: ModifierMask::NONE,
+        };
+        let started = std::time::Instant::now();
+        let err = y.send_key(&combo).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m)
+                if m.contains("ydotool key failed after 3 attempts")
+                    && m.contains("ydotoold socket missing")),
+            "got: {err:?}"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "retries use 50ms+100ms backoff"
+        );
+
+        let stdout_only = YdotoolInput {
+            bin: Some(fake_bin(
+                &dir,
+                "ydotool-stdout",
+                "echo 'Please check if ydotoold is running'\nexit 1\n",
+            )),
+        };
+        let err = stdout_only.type_text("x", 0).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m)
+                if m.contains("Please check if ydotoold is running")),
+            "stdout diagnostics must be surfaced: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_binary_times_out_inside_one_second() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = fake_bin(&dir, "ydotool", "sleep 2\nexit 0\n");
+        let started = std::time::Instant::now();
+        let err = run_once(&bin, &["key"]).await.expect_err("timeout");
+        assert_eq!(err, "timed out after 1s");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn missing_binary_path_reports_spawn_error() {
+        let err = run_once(std::path::Path::new("/nonexistent/ydotool"), &["key"])
+            .await
+            .expect_err("spawn must fail");
+        assert!(
+            err.contains("No such file") || err.contains("os error"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn availability_and_health_reflect_binary_and_uinput() {
+        use agent_shell_core::component::ComponentHealth;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let absent = YdotoolInput { bin: None };
+        assert!(!absent.is_available().await);
+        let absent_health = absent.health().await;
+        assert!(matches!(
+            &absent_health,
+            ComponentHealth::Degraded(m) if m.contains("binary or /dev/uinput missing")
+        ));
+
+        let ok = YdotoolInput {
+            bin: Some(fake_bin(&dir, "ydotool-ok", "exit 0\n")),
+        };
+        let has_uinput = std::path::Path::new("/dev/uinput").exists();
+        assert_eq!(ok.is_available().await, has_uinput);
+        if has_uinput {
+            assert!(matches!(ok.health().await, ComponentHealth::Healthy));
+        } else {
+            let ok_health = ok.health().await;
+            assert!(matches!(
+                &ok_health,
+                ComponentHealth::Degraded(m) if m.contains("binary or /dev/uinput missing")
+            ));
+        }
+
+        let failing = YdotoolInput {
+            bin: Some(fake_bin(&dir, "ydotool-fail", "echo boom >&2\nexit 1\n")),
+        };
+        let health = failing.health().await;
+        if has_uinput {
+            assert!(
+                matches!(&health, ComponentHealth::Degraded(m)
+                    if m.contains("ydotool --help") && m.contains("boom")),
+                "got: {health:?}"
+            );
+        } else {
+            assert!(matches!(health, ComponentHealth::Degraded(_)));
+        }
+    }
+
+    #[test]
+    fn click_mask_covers_every_button() {
+        let cases = [
+            (MouseButton::Left, "0xc0"),
+            (MouseButton::Middle, "0xc1"),
+            (MouseButton::Right, "0xc2"),
+            (MouseButton::Back, "0xc7"),
+            (MouseButton::Forward, "0xc8"),
+        ];
+        for (button, mask) in cases {
+            assert_eq!(YdotoolInput::click_mask(button), mask);
+        }
+    }
+
+    #[test]
+    fn non_move_operations_are_always_supported() {
+        let y = YdotoolInput { bin: None };
+        let combo = KeyCombo {
+            keys: vec![Key::Named(KeyName::Return)],
+            modifiers: ModifierMask::NONE,
+        };
+        assert!(y.supports(Op::Key(&combo)));
+        assert!(y.supports(Op::Text("x", 0)));
+        assert!(y.supports(Op::Click(MouseButton::Left)));
+        assert!(y.supports(Op::Scroll(0, 1)));
+    }
 }

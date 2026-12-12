@@ -1253,4 +1253,457 @@ mod tests {
         // 远大于任何实际 PID 的值——不存在对应 /proc/<pid>/stat
         assert!(process_start_time(u32::MAX).is_none());
     }
+
+    // ── 覆盖补充：类型转换、超时映射与准入闸 ──
+
+    #[test]
+    fn zvariant_to_json_preserves_scalars_and_stringifies_containers() {
+        use zbus::zvariant::Value as ZValue;
+        let cases: Vec<(ZValue<'static>, serde_json::Value)> = vec![
+            (ZValue::from("hi"), serde_json::json!("hi")),
+            (ZValue::from(true), serde_json::json!(true)),
+            (ZValue::from(7u8), serde_json::json!(7)),
+            (ZValue::from(-7i16), serde_json::json!(-7)),
+            (ZValue::from(7u16), serde_json::json!(7)),
+            (ZValue::from(-7i32), serde_json::json!(-7)),
+            (ZValue::from(7u32), serde_json::json!(7)),
+            (ZValue::from(-7i64), serde_json::json!(-7)),
+            (ZValue::from(7u64), serde_json::json!(7)),
+            (ZValue::from(0.5f64), serde_json::json!(0.5)),
+        ];
+        for (zv, expected) in cases {
+            assert_eq!(super::zvariant_to_json(&zv), expected, "{zv:?}");
+        }
+        let array = ZValue::new(vec![1u8, 2, 3]);
+        assert_eq!(
+            super::zvariant_to_json(&array),
+            serde_json::Value::String(array.to_string()),
+            "container values fall back to their Display text"
+        );
+    }
+
+    #[test]
+    fn command_timeout_for_maps_test_methods_to_subsecond_budget() {
+        assert_eq!(
+            command_timeout_for("TestSlowMethod"),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            command_timeout_for("TestSpawnSleep"),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(command_timeout_for("JournalQuery"), JOURNAL_QUERY_TIMEOUT);
+        assert_eq!(command_timeout_for("Mount"), COMMAND_TIMEOUT);
+        assert_eq!(command_timeout_for("NotARealMethod"), COMMAND_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_semaphore_reports_closed_gate() {
+        let sem = tokio::sync::Semaphore::new(1);
+        sem.close();
+        let err = dispatch_with_semaphore("Hello", vec![], &sem)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "blocking semaphore closed");
+    }
+
+    // ── 覆盖补充：调用者凭证解析（私有总线，无真实系统 D-Bus） ──
+
+    #[tokio::test]
+    async fn resolve_unix_process_subject_describes_caller_process() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let client = bus.connect().await;
+        let caller = client.unique_name().expect("client unique name").as_str();
+        let (kind, details) = super::resolve_unix_process_subject(&server, caller)
+            .await
+            .expect("resolve caller credentials");
+        assert_eq!(kind, "unix-process");
+        assert_eq!(details.len(), 3);
+        assert_eq!(
+            u32::try_from(details.get("pid").expect("pid detail")).expect("pid is u32"),
+            std::process::id()
+        );
+        assert_eq!(
+            i32::try_from(details.get("uid").expect("uid detail")).expect("uid is i32") as u32,
+            unsafe { libc::geteuid() }
+        );
+        assert!(
+            u64::try_from(details.get("start-time").expect("start-time detail"))
+                .expect("start-time is u64")
+                > 0
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_unix_process_subject_rejects_invalid_and_unknown_callers() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let err = super::resolve_unix_process_subject(&server, "not a bus name")
+            .await
+            .expect_err("invalid caller name must be rejected");
+        match &err {
+            zbus::fdo::Error::AuthFailed(msg) => {
+                assert!(msg.contains("invalid caller name"), "{msg}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let err = super::resolve_unix_process_subject(&server, ":99999.42")
+            .await
+            .expect_err("unknown caller must be rejected");
+        match &err {
+            zbus::fdo::Error::AuthFailed(msg) => {
+                assert!(msg.contains("caller credentials"), "{msg}")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn check_polkit_skips_empty_action_without_bus_traffic() {
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        super::check_polkit(&conn, "", "")
+            .await
+            .expect("empty action id is a no-op");
+    }
+
+    #[tokio::test]
+    async fn check_polkit_fails_closed_when_authority_is_unreachable() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let client = bus.connect().await;
+        let caller = client.unique_name().expect("client unique name").as_str();
+        let err = super::check_polkit(&server, caller, "com.agentshell.job.status")
+            .await
+            .expect_err("missing polkit service must deny");
+        let msg = err.to_string();
+        assert!(msg.contains("polkit check"), "{msg}");
+    }
+
+    // ── 覆盖补充：polkit 授权结果分支（私有总线上的假 Authority） ──
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug, Clone)]
+    struct RecordedAuth {
+        subject_kind: String,
+        subject_pid: u32,
+        subject_uid: i32,
+        start_time: u64,
+        action_id: String,
+        details_len: usize,
+        flags: u32,
+        cancellation_id: String,
+    }
+
+    struct FakePolkit {
+        allow: std::sync::Arc<AtomicBool>,
+        calls: std::sync::Arc<parking_lot::Mutex<Vec<RecordedAuth>>>,
+    }
+
+    #[zbus_macros::interface(name = "org.freedesktop.PolicyKit1.Authority")]
+    impl FakePolkit {
+        #[zbus(name = "CheckAuthorization")]
+        async fn check_authorization(
+            &self,
+            subject: (
+                String,
+                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+            ),
+            action_id: String,
+            details: std::collections::HashMap<String, String>,
+            flags: u32,
+            cancellation_id: String,
+        ) -> zbus::fdo::Result<(bool, bool, std::collections::HashMap<String, String>)> {
+            let pid = subject
+                .1
+                .get("pid")
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let uid = subject
+                .1
+                .get("uid")
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let start_time = subject
+                .1
+                .get("start-time")
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            self.calls.lock().push(RecordedAuth {
+                subject_kind: subject.0,
+                subject_pid: pid,
+                subject_uid: uid,
+                start_time,
+                action_id,
+                details_len: details.len(),
+                flags,
+                cancellation_id,
+            });
+            let allow = self.allow.load(Ordering::SeqCst);
+            Ok((allow, false, std::collections::HashMap::new()))
+        }
+    }
+
+    async fn start_fake_polkit(
+        bus: &TestBus,
+        allow: std::sync::Arc<AtomicBool>,
+        calls: std::sync::Arc<parking_lot::Mutex<Vec<RecordedAuth>>>,
+    ) -> zbus::Connection {
+        zbus::connection::Builder::address(bus.addr.as_str())
+            .expect("dbus-daemon address must parse")
+            .name("org.freedesktop.PolicyKit1")
+            .expect("well-known name must parse")
+            .serve_at(
+                "/org/freedesktop/PolicyKit1/Authority",
+                FakePolkit { allow, calls },
+            )
+            .expect("serve fake polkit authority")
+            .build()
+            .await
+            .expect("fake polkit connection")
+    }
+
+    /// 注册 rootd 接口并返回服务端连接与指向它的客户端代理。
+    async fn rootd_proxy(bus: &TestBus) -> (zbus::Connection, zbus::Proxy<'static>) {
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at("/org/agentshell/Rootd", RootdInterface::new())
+            .await
+            .expect("register RootdInterface");
+        let dest = server
+            .unique_name()
+            .expect("server unique name")
+            .to_string();
+        let client = bus.connect().await;
+        let proxy = zbus::Proxy::new_owned(
+            client,
+            dest,
+            "/org/agentshell/Rootd",
+            "org.agentshell.Rootd",
+        )
+        .await
+        .expect("rootd proxy");
+        (server, proxy)
+    }
+
+    fn assert_auth_failed(err: &zbus::Error, needle: &str) {
+        match err {
+            zbus::Error::MethodError(name, detail, _) => {
+                assert_eq!(name.as_str(), "org.freedesktop.DBus.Error.AuthFailed");
+                let detail = detail.as_deref().unwrap_or("");
+                assert!(detail.contains(needle), "{detail:?}");
+            }
+            other => panic!("expected AuthFailed method error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn authorized_polkit_allows_job_status_and_reports_unix_process_subject() {
+        let bus = TestBus::start().await;
+        let allow = std::sync::Arc::new(AtomicBool::new(true));
+        let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let _polkit = start_fake_polkit(&bus, allow, calls.clone()).await;
+        let (_server, proxy) = rootd_proxy(&bus).await;
+
+        let out: String = proxy
+            .call("JobStatus", &("job-does-not-exist",))
+            .await
+            .expect("authorized JobStatus");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("job status json");
+        assert_eq!(v["found"], serde_json::json!(false));
+
+        let value: String = proxy
+            .call("SysctlGet", &("kernel/ostype",))
+            .await
+            .expect("authorized SysctlGet");
+        assert_eq!(value, "Linux");
+
+        let journal: String = proxy
+            .call(
+                "JournalQuery",
+                &(r#"{"unit":"agent-shell-nonexistent-xyz","limit":10}"#,),
+            )
+            .await
+            .expect("authorized JournalQuery");
+        assert_eq!(journal, "");
+
+        let recorded = calls.lock().clone();
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        assert_eq!(recorded[0].subject_kind, "unix-process");
+        assert_eq!(recorded[0].subject_pid, std::process::id());
+        assert_eq!(recorded[0].subject_uid as u32, unsafe { libc::geteuid() });
+        assert!(recorded[0].start_time > 0);
+        assert_eq!(recorded[0].action_id, "com.agentshell.job.status");
+        assert_eq!(recorded[0].details_len, 0);
+        assert_eq!(recorded[0].flags, 1);
+        assert_eq!(recorded[0].cancellation_id, "");
+        assert_eq!(recorded[1].action_id, "com.agentshell.sysctl.get");
+        assert_eq!(recorded[2].action_id, "com.agentshell.system-log.view");
+    }
+
+    #[tokio::test]
+    async fn denied_polkit_blocks_job_status_with_auth_failed() {
+        let bus = TestBus::start().await;
+        let allow = std::sync::Arc::new(AtomicBool::new(false));
+        let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let _polkit = start_fake_polkit(&bus, allow, calls.clone()).await;
+        let (_server, proxy) = rootd_proxy(&bus).await;
+
+        let err = proxy
+            .call::<_, _, String>("JobStatus", &("job-1",))
+            .await
+            .expect_err("denied action must fail");
+        assert_auth_failed(&err, "polkit denied action: com.agentshell.job.status");
+        assert_eq!(calls.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interface_methods_fail_closed_without_polkit_service() {
+        let bus = TestBus::start().await;
+        let (_server, proxy) = rootd_proxy(&bus).await;
+        let expected = "polkit check";
+
+        let packages = vec!["curl".to_string()];
+        let err = proxy
+            .call::<_, _, String>("PackageInstall", &(packages.clone(),))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, String>("PackageRemove", &(packages.clone(),))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, String>("PackageUpdate", &(packages,))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, String>("PackageRefresh", &())
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+
+        for method in [
+            "ServiceStart",
+            "ServiceStop",
+            "ServiceRestart",
+            "ServiceEnable",
+            "ServiceDisable",
+            "ServiceReload",
+        ] {
+            let err = proxy
+                .call::<_, _, ()>(method, &("nginx.service",))
+                .await
+                .unwrap_err();
+            assert_auth_failed(&err, expected);
+        }
+        let err = proxy
+            .call::<_, _, ()>("DaemonReload", &())
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+
+        let err = proxy
+            .call::<_, _, String>("JournalQuery", &(r#"{"unit":"nginx"}"#,))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, String>("SysctlGet", &("kernel/ostype",))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, ()>(
+                "SysctlSet",
+                &("kernel/hostname", zbus::zvariant::Value::from("x")),
+            )
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, ()>("HostnameSet", &("myhost",))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, ()>("ProcessKill", &(1234i32, 9i32))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, ()>(
+                "Mount",
+                &("/dev/sda1", "/mnt/data", "ext4", vec!["ro".to_string()]),
+            )
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, ()>("Unmount", &("/mnt/data",))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+        let err = proxy
+            .call::<_, _, String>("JobStatus", &("job-1",))
+            .await
+            .unwrap_err();
+        assert_auth_failed(&err, expected);
+    }
+
+    #[tokio::test]
+    async fn hello_and_set_token_interface_methods_bypass_polkit() {
+        let iface = RootdInterface::default();
+        let hello = iface.hello().await.expect("hello without polkit");
+        let v: serde_json::Value = serde_json::from_str(&hello).expect("hello json");
+        assert_eq!(
+            v["security_model"],
+            serde_json::json!(crate::SECURITY_MODEL_VERSION)
+        );
+        assert!(v["version"]
+            .as_str()
+            .expect("version string")
+            .contains(env!("CARGO_PKG_VERSION")));
+
+        iface
+            .set_token("secret-token-123".to_string())
+            .await
+            .expect("set token without polkit");
+        assert_eq!(crate::get_token().as_deref(), Some("secret-token-123"));
+    }
+
+    #[tokio::test]
+    async fn call_method_skips_polkit_for_methods_without_action() {
+        let bus = TestBus::start().await;
+        let server = bus.connect().await;
+        let r = RootdInterface::new()
+            .call_method(&server, "", "Hello", vec![])
+            .await
+            .expect("Hello carries no polkit action");
+        assert_eq!(
+            r["security_model"],
+            serde_json::json!(crate::SECURITY_MODEL_VERSION)
+        );
+    }
+
+    #[tokio::test]
+    async fn next_signal_returns_none_for_unmatched_stream_until_deadline() {
+        let other =
+            zbus::Message::signal("/org/agentshell/Rootd", "org.agentshell.Rootd", "JobDone")
+                .expect("signal builder")
+                .build(&("job-1".to_string(), true))
+                .expect("signal build");
+        let items: Vec<zbus::Result<zbus::Message>> = vec![Ok(other)];
+        let mut stream = futures_util::stream::iter(items);
+        let mut transport_errors = 0;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let msg = next_signal(&mut stream, "JobProgress", deadline, &mut transport_errors).await;
+        assert!(msg.is_none(), "no matching member must yield None");
+        assert_eq!(transport_errors, 0);
+    }
 }

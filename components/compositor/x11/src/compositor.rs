@@ -580,4 +580,675 @@ mod tests {
             "got: {err:?}"
         );
     }
+
+    fn ewmh_atoms(hidden: u32, vert: u32, horz: u32, full: u32) -> EwmhAtoms {
+        EwmhAtoms {
+            _NET_CLIENT_LIST: 0,
+            _NET_CLIENT_LIST_STACKING: 0,
+            _NET_ACTIVE_WINDOW: 0,
+            _NET_CURRENT_DESKTOP: 0,
+            _NET_NUMBER_OF_DESKTOPS: 0,
+            _NET_DESKTOP_NAMES: 0,
+            _NET_DESKTOP_GEOMETRY: 0,
+            _NET_DESKTOP_VIEWPORT: 0,
+            _NET_WORKAREA: 0,
+            _NET_SUPPORTED: 0,
+            _NET_SUPPORTING_WM_CHECK: 0,
+            _NET_CLOSE_WINDOW: 0,
+            _NET_MOVERESIZE_WINDOW: 0,
+            _NET_WM_NAME: 0,
+            _NET_WM_STATE: 0,
+            _NET_WM_STATE_MAXIMIZED_VERT: vert,
+            _NET_WM_STATE_MAXIMIZED_HORZ: horz,
+            _NET_WM_STATE_HIDDEN: hidden,
+            _NET_WM_STATE_FULLSCREEN: full,
+            _NET_WM_STATE_ABOVE: 0,
+            _NET_WM_DESKTOP: 0,
+            _NET_WM_WINDOW_TYPE: 0,
+            _NET_WM_WINDOW_TYPE_NORMAL: 0,
+            _NET_WM_WINDOW_TYPE_DIALOG: 0,
+            _NET_WM_WINDOW_TYPE_DOCK: 0,
+            _NET_WM_WINDOW_TYPE_DESKTOP: 0,
+            _NET_WM_WINDOW_TYPE_MENU: 0,
+            _NET_WM_WINDOW_TYPE_TOOLTIP: 0,
+            _NET_WM_WINDOW_TYPE_SPLASH: 0,
+            _NET_WM_WINDOW_TYPE_UTILITY: 0,
+            _NET_WM_WINDOW_TYPE_NOTIFICATION: 0,
+            _NET_WM_PID: 0,
+            UTF8_STRING: 0,
+            WM_CLASS: 0,
+        }
+    }
+
+    #[test]
+    fn states_from_atoms_maps_each_ewmh_state() {
+        let atoms = ewmh_atoms(1, 2, 3, 4);
+        assert_eq!(states_from_atoms(&[], &atoms), vec![WindowState::Normal]);
+        assert_eq!(
+            states_from_atoms(&[99], &atoms),
+            vec![WindowState::Normal],
+            "unrelated atoms do not imply a state"
+        );
+        assert_eq!(
+            states_from_atoms(&[1], &atoms),
+            vec![WindowState::Minimized]
+        );
+        assert_eq!(
+            states_from_atoms(&[2], &atoms),
+            vec![WindowState::Maximized]
+        );
+        assert_eq!(
+            states_from_atoms(&[3], &atoms),
+            vec![WindowState::Maximized],
+            "horizontal maximize alone is still Maximized"
+        );
+        assert_eq!(
+            states_from_atoms(&[4], &atoms),
+            vec![WindowState::FullScreen]
+        );
+    }
+
+    #[test]
+    fn states_from_atoms_orders_combined_states_by_projection_order() {
+        let atoms = ewmh_atoms(10, 20, 21, 30);
+        // 输入顺序打乱不影响输出：Hidden → Maximized → FullScreen。
+        assert_eq!(
+            states_from_atoms(&[30, 21, 10], &atoms),
+            vec![
+                WindowState::Minimized,
+                WindowState::Maximized,
+                WindowState::FullScreen
+            ]
+        );
+    }
+}
+
+/// 私有 Xvfb 显示上的 EWMH 契约用例。
+///
+/// 上面 `tests` 只锚定纯函数；本模块覆盖 [`X11Compositor`] 的 17 个
+/// [`CompositorComponent`] 方法：用 x11rb 直接搭出 EWMH ground truth
+/// （`_NET_CLIENT_LIST*`、`_NET_ACTIVE_WINDOW`、`_NET_WM_*`），再断言组件
+/// 读回与请求结果。用例自己拉起 Xvfb 并通过 `connect_to` 显式连接，不读
+/// 宿主 `DISPLAY`。
+#[cfg(test)]
+mod live_ewmh_tests {
+    use super::*;
+    use agent_shell_displayserver_x11::test_fixture::PrivateDisplay;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask,
+        PropMode, Window, WindowClass,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    type Conn = x11rb::rust_connection::RustConnection;
+
+    fn set32(conn: &Conn, window: Window, property: u32, type_: u32, values: &[u32]) {
+        conn.change_property32(PropMode::REPLACE, window, property, type_, values)
+            .expect("change_property32");
+        conn.flush().expect("flush");
+    }
+
+    fn set8(conn: &Conn, window: Window, property: u32, type_: u32, bytes: &[u8]) {
+        conn.change_property8(PropMode::REPLACE, window, property, type_, bytes)
+            .expect("change_property8");
+        conn.flush().expect("flush");
+    }
+
+    fn delete_prop(conn: &Conn, window: Window, property: u32) {
+        conn.delete_property(window, property)
+            .expect("delete_property");
+        conn.flush().expect("flush");
+    }
+
+    fn create_window(conn: &Conn, root: Window, x: i16, y: i16, w: u16, h: u16) -> Window {
+        let window = conn.generate_id().expect("window id");
+        conn.create_window(
+            x11rb::COPY_FROM_PARENT as u8,
+            window,
+            root,
+            x,
+            y,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &Default::default(),
+        )
+        .expect("create_window");
+        conn.flush().expect("flush");
+        window
+    }
+
+    fn id_of(window: Window) -> WindowId {
+        WindowId {
+            native_id: format!("0x{window:x}"),
+            de_type: DesktopEnvironment::X11Generic,
+        }
+    }
+
+    fn workspace(native: &str) -> WorkspaceId {
+        WorkspaceId {
+            native_id: native.to_string(),
+            de_type: DesktopEnvironment::X11Generic,
+        }
+    }
+
+    /// 等待指定类型的 ClientMessage：本连接已在 root 上选择
+    /// SUBSTRUCTURE_REDIRECT，组件发出的 EWMH 请求由夹具收到。
+    fn wait_client_message(conn: &Conn, message_type: u32) -> ClientMessageEvent {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let event = conn.poll_for_event().expect("poll_for_event");
+            if let Some(x11rb::protocol::Event::ClientMessage(message)) = event {
+                assert_eq!(message.format, 32, "ClientMessage 必须是 32 位格式");
+                if message.type_ == message_type {
+                    return message;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "未在预算内收到 ClientMessage（type={message_type}）"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_ewmh_operations_cover_window_and_workspace_contract() {
+        // 只连私有 Xvfb：继承的 `DISPLAY` 可能指向真实桌面会话。
+        let Some(fixture) = PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let display = fixture.connect();
+        let compositor = X11Compositor::with_display_server(display);
+        let display = compositor.display_server();
+        let conn = display.connection();
+        let root = display.root_window();
+        let atoms = display.atoms();
+
+        // 本连接接收发往 root 的 EWMH ClientMessage：断言请求内容而不是只看 Ok。
+        conn.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+        )
+        .expect("select SUBSTRUCTURE_REDIRECT");
+        conn.flush().expect("flush");
+
+        let win1 = create_window(conn, root, 10, 20, 300, 200);
+        let win2 = create_window(conn, root, 400, 50, 320, 240);
+
+        let unknown_type = conn
+            .intern_atom(false, b"AGENT_SHELL_TEST_UNKNOWN_WINDOW_TYPE")
+            .expect("intern unknown atom")
+            .reply()
+            .expect("intern reply")
+            .atom;
+
+        // root：客户列表/层叠序/活动窗口 + 三工作区、两个名字（第三个走兜底）。
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[win1],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[win1, win2],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW.into(),
+            &[win2],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_NUMBER_OF_DESKTOPS,
+            AtomEnum::CARDINAL.into(),
+            &[3],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CURRENT_DESKTOP,
+            AtomEnum::CARDINAL.into(),
+            &[1],
+        );
+        set8(
+            conn,
+            root,
+            atoms._NET_DESKTOP_NAMES,
+            atoms.UTF8_STRING,
+            b"Main\0Work\0",
+        );
+
+        // win1：标题/类名/PID/工作区 2/HIDDEN+VERT+ABOVE/DOCK。
+        set8(conn, win1, atoms._NET_WM_NAME, atoms.UTF8_STRING, b"editor");
+        set8(
+            conn,
+            win1,
+            atoms.WM_CLASS,
+            AtomEnum::STRING.into(),
+            b"editor\0Editor\0",
+        );
+        set32(
+            conn,
+            win1,
+            atoms._NET_WM_PID,
+            AtomEnum::CARDINAL.into(),
+            &[4242],
+        );
+        set32(
+            conn,
+            win1,
+            atoms._NET_WM_DESKTOP,
+            AtomEnum::CARDINAL.into(),
+            &[2],
+        );
+        set32(
+            conn,
+            win1,
+            atoms._NET_WM_STATE,
+            AtomEnum::ATOM.into(),
+            &[
+                atoms._NET_WM_STATE_HIDDEN,
+                atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                atoms._NET_WM_STATE_ABOVE,
+            ],
+        );
+        set32(
+            conn,
+            win1,
+            atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM.into(),
+            &[atoms._NET_WM_WINDOW_TYPE_DOCK],
+        );
+
+        // win2：终端，所有工作区可见（0xFFFF_FFFF），未知窗口类型。
+        set8(
+            conn,
+            win2,
+            atoms._NET_WM_NAME,
+            atoms.UTF8_STRING,
+            b"terminal",
+        );
+        set8(
+            conn,
+            win2,
+            atoms.WM_CLASS,
+            AtomEnum::STRING.into(),
+            b"terminal\0Terminal\0",
+        );
+        set32(
+            conn,
+            win2,
+            atoms._NET_WM_PID,
+            AtomEnum::CARDINAL.into(),
+            &[777],
+        );
+        set32(
+            conn,
+            win2,
+            atoms._NET_WM_DESKTOP,
+            AtomEnum::CARDINAL.into(),
+            &[u32::MAX],
+        );
+        set32(
+            conn,
+            win2,
+            atoms._NET_WM_WINDOW_TYPE,
+            AtomEnum::ATOM.into(),
+            &[unknown_type],
+        );
+
+        // 身份与能力：构造成功即可用；native_input 跟随 XTest 探测。
+        assert_eq!(compositor.name(), "x11-compositor");
+        assert_eq!(compositor.component_type(), ComponentType::Compositor);
+        assert!(compositor.is_available());
+        let caps = compositor.capabilities();
+        assert!(caps.window_management);
+        assert!(caps.workspace_management);
+        assert!(caps.monitor_layout);
+        assert!(caps.virtual_desktops);
+        assert!(!caps.window_events, "X11 无合成器级事件流");
+        assert_eq!(caps.native_input, display.is_xtest_available());
+
+        // doctor 报告：六行，EWMH 原子计数以 _NET_SUPPORTED 为准。
+        let doctor = compositor.doctor_lines();
+        assert_eq!(doctor.len(), 6, "{doctor:?}");
+        assert!(doctor[0].contains("X11 连接"), "{:?}", doctor[0]);
+        assert!(doctor[1].contains("EWMH 协议"), "{:?}", doctor[1]);
+        assert!(doctor[1].contains("atoms supported"), "{:?}", doctor[1]);
+        assert!(doctor[4].contains("CLI 保底"), "{:?}", doctor[4]);
+        assert!(doctor[5].contains("事件流"), "{:?}", doctor[5]);
+
+        match compositor.health().await {
+            ComponentHealth::Healthy => {}
+            ComponentHealth::Degraded(reason) => {
+                assert!(!reason.is_empty(), "降级必须给出原因");
+            }
+            other => panic!("X11 连接可用时不得 Unavailable: {other:?}"),
+        }
+
+        // 列表/层叠序/活动窗口 → WindowInfo 投影。
+        let windows = compositor.list_windows().await.expect("list_windows");
+        assert_eq!(windows.len(), 2, "{windows:?}");
+        assert_eq!(windows[0].id, id_of(win1));
+        assert_eq!(windows[0].stacking_order, 0);
+        assert_eq!(windows[0].title, "editor");
+        assert_eq!(
+            windows[0].app_id, "editor",
+            "WM_CLASS 首个非空段（instance）"
+        );
+        assert_eq!(windows[0].pid, 4242);
+        assert_eq!(
+            windows[0].geometry,
+            Rect {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200
+            }
+        );
+        assert_eq!(
+            windows[0].states,
+            vec![WindowState::Minimized, WindowState::Maximized],
+            "HIDDEN 先于 MAXIMIZED（投影顺序）"
+        );
+        assert_eq!(windows[0].window_type, WindowType::Dock);
+        assert!(windows[0].keep_above);
+        assert_eq!(
+            windows[0]
+                .workspace_id
+                .as_ref()
+                .map(|w| w.native_id.as_str()),
+            Some("2")
+        );
+        assert!(windows[0].monitor_id.is_none(), "X11 无 monitor 绑定");
+        assert_eq!(windows[1].id, id_of(win2));
+        assert_eq!(windows[1].stacking_order, 1);
+        assert_eq!(windows[1].title, "terminal");
+        assert_eq!(
+            windows[1].app_id, "terminal",
+            "WM_CLASS 首个非空段（instance）"
+        );
+        assert_eq!(windows[1].pid, 777);
+        assert_eq!(windows[1].states, vec![WindowState::Normal]);
+        assert_eq!(windows[1].window_type, WindowType::Unknown);
+        assert!(
+            windows[1].workspace_id.is_none(),
+            "0xFFFF_FFFF → 所有工作区"
+        );
+        assert!(!windows[1].keep_above);
+
+        let active = compositor
+            .get_active_window()
+            .await
+            .expect("get_active_window")
+            .expect("_NET_ACTIVE_WINDOW 已设置");
+        assert_eq!(active.id, id_of(win2));
+        assert_eq!(active.stacking_order, 0, "单窗口查询的层叠序固定为 0");
+
+        let info = compositor
+            .get_window_info(&id_of(win1))
+            .await
+            .expect("get_window_info");
+        assert_eq!(info.title, "editor");
+        assert_eq!(info.geometry.width, 300);
+
+        // `_NET_WM_WINDOW_TYPE` 全类型映射（首个已知类型优先，未知 → Unknown）。
+        for (atom, expected) in [
+            (atoms._NET_WM_WINDOW_TYPE_NORMAL, WindowType::Normal),
+            (atoms._NET_WM_WINDOW_TYPE_DIALOG, WindowType::Dialog),
+            (atoms._NET_WM_WINDOW_TYPE_DOCK, WindowType::Dock),
+            (atoms._NET_WM_WINDOW_TYPE_DESKTOP, WindowType::Desktop),
+            (atoms._NET_WM_WINDOW_TYPE_MENU, WindowType::DropdownMenu),
+            (atoms._NET_WM_WINDOW_TYPE_TOOLTIP, WindowType::Tooltip),
+            (atoms._NET_WM_WINDOW_TYPE_SPLASH, WindowType::Splash),
+        ] {
+            set32(
+                conn,
+                win1,
+                atoms._NET_WM_WINDOW_TYPE,
+                AtomEnum::ATOM.into(),
+                &[atom],
+            );
+            assert_eq!(
+                compositor
+                    .get_window_info(&id_of(win1))
+                    .await
+                    .expect("get_window_info")
+                    .window_type,
+                expected
+            );
+        }
+
+        // 工作区：数量/当前位/名字兜底。
+        let workspaces = compositor.list_workspaces().await.expect("list_workspaces");
+        assert_eq!(workspaces.len(), 3, "{workspaces:?}");
+        assert_eq!(workspaces[0].name, "Main");
+        assert_eq!(workspaces[0].number, 1);
+        assert!(!workspaces[0].is_active);
+        assert_eq!(workspaces[1].name, "Work");
+        assert!(workspaces[1].is_active);
+        assert_eq!(workspaces[2].name, "Desktop 3", "缺名字时按序兜底");
+        assert_eq!(workspaces[2].number, 3);
+        assert_eq!(workspaces[0].id, workspace("0"));
+
+        // 监视器：RandR 主输出投影为单 monitor。
+        let monitors = compositor.list_monitors().await.expect("list_monitors");
+        assert_eq!(monitors.len(), 1);
+        assert_eq!(monitors[0].name, "PRIMARY");
+        assert!(monitors[0].is_primary);
+        assert_eq!(monitors[0].scale, 1.0);
+        assert_eq!(
+            monitors[0].geometry,
+            display.primary_output_geometry().expect("primary geometry")
+        );
+
+        // 窗口操作：断言的不是「返回 Ok」，而是夹具（root 重定向）实际收到的
+        // 目标与参数——无 WM 的 Xvfb 不会应用请求，但请求本身可核查。
+        compositor
+            .move_window(&id_of(win1), 40, 50)
+            .await
+            .expect("move_window");
+        let moved = wait_client_message(conn, atoms._NET_MOVERESIZE_WINDOW);
+        assert_eq!(moved.window, win1, "请求目标是 win1");
+        let moved = moved.data.as_data32();
+        assert_eq!(
+            moved[0],
+            agent_shell_displayserver_x11::moveresize_flags::X
+                | agent_shell_displayserver_x11::moveresize_flags::Y,
+            "flags 只标记 x/y"
+        );
+        assert_eq!(moved[1], 40, "x 参数");
+        assert_eq!(moved[2], 50, "y 参数");
+        compositor
+            .resize_window(&id_of(win1), 320, 240)
+            .await
+            .expect("resize_window");
+        compositor
+            .set_window_geometry(
+                &id_of(win1),
+                Rect {
+                    x: 12,
+                    y: 24,
+                    width: 200,
+                    height: 100,
+                },
+            )
+            .await
+            .expect("set_window_geometry");
+        compositor
+            .maximize_window(&id_of(win1))
+            .await
+            .expect("maximize_window");
+        let vert = wait_client_message(conn, atoms._NET_WM_STATE);
+        let vert = vert.data.as_data32();
+        assert_eq!(
+            vert[0],
+            agent_shell_displayserver_x11::wm_state_action::ADD,
+            "_NET_WM_STATE 动作"
+        );
+        assert_eq!(vert[1], atoms._NET_WM_STATE_MAXIMIZED_VERT);
+        assert_eq!(vert[2], 0, "单原子请求不携带第二状态");
+        let horz = wait_client_message(conn, atoms._NET_WM_STATE);
+        let horz = horz.data.as_data32();
+        assert_eq!(horz[0], agent_shell_displayserver_x11::wm_state_action::ADD);
+        assert_eq!(horz[1], atoms._NET_WM_STATE_MAXIMIZED_HORZ);
+        compositor
+            .minimize_window(&id_of(win1))
+            .await
+            .expect("minimize_window");
+        compositor
+            .close_window(&id_of(win1))
+            .await
+            .expect("close_window");
+
+        // 聚焦：ground truth 已指向 win2 → 回读确认在首个轮询即通过。
+        compositor
+            .focus_window(&id_of(win2))
+            .await
+            .expect("focus_window");
+        // 还原：win2 的 _NET_WM_STATE 不含 HIDDEN → 清除请求后立即确认。
+        compositor
+            .unminimize_window(&id_of(win2))
+            .await
+            .expect("unminimize_window");
+
+        // 工作区操作 + 非法标识的分级错误。
+        compositor
+            .activate_workspace(&workspace("2"))
+            .await
+            .expect("activate_workspace");
+        compositor
+            .move_window_to_workspace(&id_of(win1), &workspace("1"))
+            .await
+            .expect("move_window_to_workspace");
+
+        let err = compositor
+            .activate_workspace(&workspace("not-a-number"))
+            .await
+            .expect_err("非法工作区标识必须报错");
+        assert!(err.to_string().contains("invalid workspace id"), "{err}");
+
+        let err = compositor
+            .focus_window(&WindowId {
+                native_id: "0xzz".to_string(),
+                de_type: DesktopEnvironment::X11Generic,
+            })
+            .await
+            .expect_err("非法窗口标识必须报错");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err}");
+
+        let err = compositor
+            .move_window(
+                &WindowId {
+                    native_id: "not-hex".to_string(),
+                    de_type: DesktopEnvironment::X11Generic,
+                },
+                0,
+                0,
+            )
+            .await
+            .expect_err("非法窗口标识必须报错");
+        assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err}");
+
+        // 回退面：无 `_NET_CLIENT_LIST_STACKING` 时用 `_NET_CLIENT_LIST`。
+        delete_prop(conn, root, atoms._NET_CLIENT_LIST_STACKING);
+        let fallback = compositor
+            .list_windows()
+            .await
+            .expect("list_windows fallback");
+        assert_eq!(fallback.len(), 1, "stacking 缺失 → 初始映射序");
+        assert_eq!(fallback[0].id, id_of(win1));
+
+        // 无活动窗口：`_NET_ACTIVE_WINDOW` 缺失 → None（不是错误）。
+        delete_prop(conn, root, atoms._NET_ACTIVE_WINDOW);
+        assert!(compositor
+            .get_active_window()
+            .await
+            .expect("get_active_window")
+            .is_none());
+
+        // `_NET_CURRENT_DESKTOP` 缺失 → 按 0 报告（工作区仍可枚举）。
+        delete_prop(conn, root, atoms._NET_CURRENT_DESKTOP);
+        let workspaces = compositor
+            .list_workspaces()
+            .await
+            .expect("list_workspaces without current desktop");
+        assert!(workspaces[0].is_active, "{workspaces:?}");
+
+        // WM 不确认聚焦：回读轮询到预算后必须报 Timeout（不能静默成功）。
+        set32(
+            conn,
+            root,
+            atoms._NET_ACTIVE_WINDOW,
+            AtomEnum::WINDOW.into(),
+            &[win1],
+        );
+        let err = compositor
+            .focus_window(&id_of(win2))
+            .await
+            .expect_err("未获确认的聚焦必须报错");
+        assert!(matches!(err, AgentShellError::Timeout(_)), "{err}");
+
+        // WM 不移除 HIDDEN：还原回读同样以 Timeout 暴露。
+        set32(
+            conn,
+            win2,
+            atoms._NET_WM_STATE,
+            AtomEnum::ATOM.into(),
+            &[atoms._NET_WM_STATE_HIDDEN],
+        );
+        let err = compositor
+            .unminimize_window(&id_of(win2))
+            .await
+            .expect_err("未获确认的还原必须报错");
+        assert!(matches!(err, AgentShellError::Timeout(_)), "{err}");
+        delete_prop(conn, win2, atoms._NET_WM_STATE);
+
+        // 事件流显式未实现（capabilities().window_events=false）。
+        let err = match compositor.subscribe().await {
+            Ok(_) => panic!("X11 无原生事件流，subscribe 必须报 NotImplemented"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AgentShellError::NotImplemented(_)), "{err}");
+
+        // 清理：先删窗口属性再销毁窗口，root 属性一并复位。
+        for window in [win1, win2] {
+            for property in [
+                atoms._NET_WM_NAME,
+                atoms.WM_CLASS,
+                atoms._NET_WM_PID,
+                atoms._NET_WM_DESKTOP,
+                atoms._NET_WM_STATE,
+                atoms._NET_WM_WINDOW_TYPE,
+            ] {
+                delete_prop(conn, window, property);
+            }
+            conn.destroy_window(window).expect("destroy_window");
+        }
+        for property in [
+            atoms._NET_CLIENT_LIST,
+            atoms._NET_CLIENT_LIST_STACKING,
+            atoms._NET_ACTIVE_WINDOW,
+            atoms._NET_NUMBER_OF_DESKTOPS,
+            atoms._NET_CURRENT_DESKTOP,
+            atoms._NET_DESKTOP_NAMES,
+        ] {
+            delete_prop(conn, root, property);
+        }
+        conn.flush().expect("flush");
+        display.sync().expect("sync");
+    }
 }
