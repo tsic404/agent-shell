@@ -119,4 +119,10 @@ mod tests {
             .unwrap_or_default();
         assert!(names.is_empty());
     }
+
+    #[test]
+    fn atom_count_matches_interned_ewmh_set() {
+        // doctor 分母：atom_manager! 实际 intern 的字段数（34）。
+        assert_eq!(super::ewmh_atom_count(), 34);
+    }
 }

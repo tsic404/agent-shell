@@ -167,3 +167,184 @@ fn assemble_clipboard(session: SessionType) -> Option<Box<dyn ClipboardComponent
     };
     Some(Box::new(WlClipboard::with_session(kind)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::GNOME_POWER_SERVICE;
+    use crate::test_support::{claim_name, EnvSandbox, TestBus};
+    use agent_shell_core::component::ComponentType;
+
+    macro_rules! require_bus {
+        () => {
+            match TestBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn session_type_prefers_wayland_env_and_falls_back_to_x11() {
+        let env = EnvSandbox::clean();
+        assert_eq!(
+            SessionType::from_env(),
+            SessionType::X11,
+            "no display variables → X11 fallback"
+        );
+        drop(env);
+
+        let mut env = EnvSandbox::clean();
+        env.set("WAYLAND_DISPLAY", "wayland-0");
+        assert_eq!(SessionType::from_env(), SessionType::Wayland);
+        drop(env);
+
+        let mut env = EnvSandbox::clean();
+        env.set("WAYLAND_SOCKET", "3");
+        assert_eq!(
+            SessionType::from_env(),
+            SessionType::Wayland,
+            "WAYLAND_SOCKET is the fd-passing Wayland indicator"
+        );
+    }
+
+    #[tokio::test]
+    async fn assembly_without_session_bus_keeps_unconditional_gnome_wrappers() {
+        let mut env = EnvSandbox::clean();
+        env.point_at_dead_bus();
+
+        let registry = GnomeBackend::new(SessionType::X11)
+            .assemble()
+            .await
+            .expect("GNOME assembler must not fail without a bus");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no DISPLAY → Mutter slot empty"
+        );
+        assert!(registry.power.is_none(), "gsd probe and UPower both fail");
+        assert!(registry.notification.is_none());
+        assert!(registry.capture.is_none());
+        assert!(registry.a11y.is_none());
+        assert!(registry.display_layout.is_none());
+        assert!(registry.init_system.is_none());
+        assert!(registry.session_manager.is_none());
+
+        let appearance = registry
+            .component(ComponentType::Appearance)
+            .expect("gnome appearance wrapper is unconditional");
+        assert_eq!(appearance.name(), "gnome-appearance");
+        assert_eq!(appearance.component_type(), ComponentType::Appearance);
+        let launcher = registry
+            .component(ComponentType::Launcher)
+            .expect("gnome launcher wrapper is unconditional");
+        assert_eq!(launcher.name(), "gnome-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert_eq!(
+            registry
+                .component(ComponentType::Clipboard)
+                .map(|c| c.name()),
+            Some("wl-x-clipboard")
+        );
+    }
+
+    #[tokio::test]
+    async fn x11_assembly_with_session_bus_falls_back_to_upower() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+
+        let registry = GnomeBackend::new(SessionType::X11)
+            .assemble()
+            .await
+            .expect("GNOME backend assembles against an empty bus");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no DISPLAY → Mutter X11 slot empty"
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Power)
+                .map(|c| (c.name(), c.component_type())),
+            Some(("upower-power", ComponentType::Power)),
+            "gsd.Power absent → UPower fallback"
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Notification)
+                .map(|c| c.name()),
+            Some("freedesktop-notification")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Appearance)
+                .map(|c| c.name()),
+            Some("gnome-appearance")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Launcher)
+                .map(|c| c.name()),
+            Some("gnome-launcher")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Clipboard)
+                .map(|c| c.name()),
+            Some("wl-x-clipboard")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::InitSystem)
+                .map(|c| c.name()),
+            Some("systemd")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::SessionManager)
+                .map(|c| c.name()),
+            Some("logind")
+        );
+    }
+
+    #[tokio::test]
+    async fn wayland_assembly_prefers_gsd_power_when_service_is_registered() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+        let owner = bus.connect().await;
+        claim_name(&owner, GNOME_POWER_SERVICE).await;
+
+        let registry = GnomeBackend::new(SessionType::Wayland)
+            .assemble()
+            .await
+            .expect("GNOME backend assembles with gsd.Power present");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no WAYLAND_DISPLAY → Mutter Wayland slot empty"
+        );
+        let power = registry
+            .component(ComponentType::Power)
+            .expect("gsd.Power wins over UPower");
+        assert_eq!(power.name(), "gnome-gsd-power");
+        assert_eq!(power.component_type(), ComponentType::Power);
+        assert!(power.is_available());
+        assert_eq!(
+            registry
+                .component(ComponentType::Appearance)
+                .map(|c| c.name()),
+            Some("gnome-appearance")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Clipboard)
+                .map(|c| c.name()),
+            Some("wl-x-clipboard")
+        );
+    }
+}

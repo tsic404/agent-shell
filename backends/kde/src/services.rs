@@ -332,3 +332,156 @@ impl agent_shell_core::component::LauncherComponent for KdeLauncher {
         self.0.launch_uri(uri).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{EnvSandbox, TempDir};
+
+    #[tokio::test]
+    async fn powerdevil_probe_reports_session_bus_failure() {
+        let mut env = EnvSandbox::clean();
+        env.point_at_dead_bus();
+
+        let err = match KdePowerDevil::try_new().await {
+            Ok(_) => panic!("unreachable session bus must surface as DBus error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(err.to_string().contains("session bus"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn appearance_reads_starred_color_scheme_from_cli_output() {
+        let dir = TempDir::new("kde-appearance-parse");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        dir.write_script(
+            "plasma-apply-colorscheme",
+            "printf '%s\\n' 'Breeze' '* BreezeDark'\n",
+        );
+        assert_eq!(
+            KdeAppearance.get_color_scheme().await.expect("dark scheme"),
+            ColorScheme::Dark
+        );
+
+        dir.write_script(
+            "plasma-apply-colorscheme",
+            "printf '%s\\n' '* BreezeLight' 'Breeze'\n",
+        );
+        assert_eq!(
+            KdeAppearance
+                .get_color_scheme()
+                .await
+                .expect("light scheme"),
+            ColorScheme::Light
+        );
+
+        dir.write_script("plasma-apply-colorscheme", "printf '%s\\n' 'Breeze'\n");
+        let err = KdeAppearance
+            .get_color_scheme()
+            .await
+            .expect_err("unmarked scheme list cannot be classified");
+        assert!(err.to_string().contains("cannot infer"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn appearance_maps_color_scheme_choices_to_cli_names() {
+        let dir = TempDir::new("kde-appearance-set");
+        let log = dir.path.join("calls.log");
+        dir.write_script(
+            "plasma-apply-colorscheme",
+            &format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        );
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        KdeAppearance
+            .set_color_scheme(ColorScheme::Dark)
+            .await
+            .expect("dark scheme applies");
+        KdeAppearance
+            .set_color_scheme(ColorScheme::Light)
+            .await
+            .expect("light scheme applies");
+        KdeAppearance
+            .set_color_scheme(ColorScheme::NoPreference)
+            .await
+            .expect("no-preference applies as dark");
+
+        let calls = std::fs::read_to_string(&log).expect("cli log written");
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec!["BreezeDark", "BreezeLight", "BreezeDark"]
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_wallpaper_failure_carries_cli_stderr() {
+        let dir = TempDir::new("kde-wallpaper-fail");
+        dir.write_script(
+            "plasma-apply-wallpaperimage",
+            "printf '%s\\n' 'no wallpaper backend' >&2\nexit 3\n",
+        );
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        let err = KdeAppearance
+            .set_wallpaper("/tmp/wall.png")
+            .await
+            .expect_err("non-zero CLI exit must surface");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(msg)
+                if msg.contains("plasma-apply-wallpaperimage") && msg.contains("no wallpaper backend")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_wallpaper_without_cli_is_backend_unavailable() {
+        let dir = TempDir::new("kde-wallpaper-missing");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        let err = KdeAppearance
+            .set_wallpaper("/tmp/wall.png")
+            .await
+            .expect_err("missing plasma CLI must surface");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_health_tracks_cli_availability() {
+        let dir = TempDir::new("kde-appearance-health");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        dir.write_script("plasma-apply-colorscheme", "exit 0\n");
+        assert_eq!(KdeAppearance.health().await, ComponentHealth::Healthy);
+
+        dir.write_script("plasma-apply-colorscheme", "exit 1\n");
+        assert_eq!(
+            KdeAppearance.health().await,
+            ComponentHealth::Degraded("plasma-apply-colorscheme unavailable".into())
+        );
+
+        std::fs::remove_file(dir.path.join("plasma-apply-colorscheme")).expect("remove fake cli");
+        assert_eq!(
+            KdeAppearance.health().await,
+            ComponentHealth::Degraded("plasma-apply-colorscheme unavailable".into()),
+            "missing binary must degrade the same way as a failing one"
+        );
+    }
+
+    #[test]
+    fn launcher_reports_kde_identity_and_delegated_availability() {
+        let launcher = KdeLauncher::default();
+        assert_eq!(launcher.name(), "kde-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert!(launcher.is_available());
+    }
+}

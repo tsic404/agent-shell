@@ -280,3 +280,558 @@ impl NotificationComponent for PortalNotification {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试临时根目录：优先 TMPDIR；若被配额限制则退到 /dev/shm（Unix socket
+    /// 路径长度敏感），最后退到构建目录旁的持久目录。
+    fn scratch_root() -> std::path::PathBuf {
+        fn writable(dir: &std::path::Path) -> bool {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let probe = dir.join(format!(
+                ".agent-shell-probe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::write(&probe, b"probe") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        if let Some(root) = std::env::var_os("AGENT_SHELL_TEST_TMP") {
+            let root = std::path::PathBuf::from(root);
+            std::fs::create_dir_all(&root).expect("create AGENT_SHELL_TEST_TMP");
+            return root;
+        }
+        let shm = std::path::PathBuf::from("/dev/shm/agent-shell-tests");
+        if std::fs::create_dir_all(&shm).is_ok() && writable(&shm) {
+            return shm;
+        }
+        let tmp = std::env::temp_dir();
+        if writable(&tmp) {
+            return tmp;
+        }
+        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/agent-shell-test-tmp");
+        std::fs::create_dir_all(&fallback).expect("create fallback scratch root");
+        fallback
+    }
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zbus::zvariant::Value;
+
+    /// 独立私有 session bus：不与宿主会话或并行用例共享总线/环境变量。
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::process::Stdio;
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = scratch_root().join(format!(
+                "agent-shell-notif-bus-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create private bus dir");
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address=unix:path={}", dir.join("bus").display()))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for notification tests");
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("piped stdout"))
+                .read_line(&mut line)
+                .expect("read private bus address");
+            let addr = line.trim().to_string();
+            assert!(
+                addr.starts_with("unix:path="),
+                "unexpected address: {addr:?}"
+            );
+            Self { addr, child, dir }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn claim(server: &zbus::Connection, name: &str) {
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(name.to_string()).expect("valid well-known name");
+        server.request_name(name).await.expect("claim bus name");
+    }
+
+    fn freedesktop(conn: zbus::Connection) -> FreedesktopNotification {
+        FreedesktopNotification {
+            conn,
+            available: true,
+        }
+    }
+
+    fn portal(conn: zbus::Connection) -> PortalNotification {
+        PortalNotification {
+            conn,
+            counter: AtomicU32::new(1),
+            available: true,
+        }
+    }
+
+    fn spec(urgency: NotificationUrgency) -> NotificationSpec {
+        NotificationSpec {
+            summary: "Build done".to_string(),
+            body: Some("all green".to_string()),
+            urgency,
+            icon: Some("dialog-ok".to_string()),
+            timeout_ms: Some(5000),
+            actions: vec![
+                ("open".to_string(), "Open".to_string()),
+                ("dismiss".to_string(), "Dismiss".to_string()),
+            ],
+        }
+    }
+
+    // ── 纯函数 ────────────────────────────────────────────────
+
+    #[test]
+    fn urgency_value_maps_each_level_to_spec_code() {
+        assert_eq!(urgency_value(NotificationUrgency::Low), 0);
+        assert_eq!(urgency_value(NotificationUrgency::Normal), 1);
+        assert_eq!(urgency_value(NotificationUrgency::Critical), 2);
+    }
+
+    #[test]
+    fn build_hints_always_carries_urgency_and_desktop_entry() {
+        for (urgency, code) in [
+            (NotificationUrgency::Low, 0u8),
+            (NotificationUrgency::Normal, 1),
+            (NotificationUrgency::Critical, 2),
+        ] {
+            let hints = build_hints(&spec(urgency));
+            assert_eq!(
+                hints
+                    .get("urgency")
+                    .and_then(|v| v.downcast_ref::<u8>().ok()),
+                Some(code),
+                "urgency hint for {urgency:?}"
+            );
+            assert_eq!(
+                hints
+                    .get("desktop-entry")
+                    .and_then(|v| v.downcast_ref::<String>().ok())
+                    .as_deref(),
+                Some("agent-shell")
+            );
+        }
+    }
+
+    #[test]
+    fn actions_flat_interleaves_keys_and_labels() {
+        assert_eq!(
+            actions_flat(&spec(NotificationUrgency::Normal)),
+            vec![
+                "open".to_string(),
+                "Open".to_string(),
+                "dismiss".to_string(),
+                "Dismiss".to_string()
+            ]
+        );
+        let mut without_actions = spec(NotificationUrgency::Normal);
+        without_actions.actions.clear();
+        assert!(actions_flat(&without_actions).is_empty());
+    }
+
+    #[test]
+    fn portal_body_maps_title_body_and_priority() {
+        for (urgency, priority) in [
+            (NotificationUrgency::Low, "low"),
+            (NotificationUrgency::Normal, "normal"),
+            (NotificationUrgency::Critical, "urgent"),
+        ] {
+            let body = PortalNotification::spec_to_portal_body(&spec(urgency));
+            assert_eq!(
+                text(dict_get(&body, "title")).as_deref(),
+                Some("Build done")
+            );
+            assert_eq!(text(dict_get(&body, "body")).as_deref(), Some("all green"));
+            assert_eq!(text(dict_get(&body, "priority")).as_deref(), Some(priority));
+        }
+
+        let mut no_body = spec(NotificationUrgency::Normal);
+        no_body.body = None;
+        let body = PortalNotification::spec_to_portal_body(&no_body);
+        assert!(
+            dict_get(&body, "body").is_none(),
+            "absent body must not be sent as an empty field"
+        );
+    }
+
+    // ── freedesktop 总线用例 ──────────────────────────────────
+
+    #[derive(Clone)]
+    struct NotifyCall {
+        app_name: String,
+        replaces_id: u32,
+        app_icon: String,
+        summary: String,
+        body: String,
+        actions: Vec<String>,
+        urgency: Option<u8>,
+        desktop_entry: Option<String>,
+        expire_timeout: i32,
+    }
+
+    struct FakeNotifications {
+        calls: Arc<Mutex<Vec<NotifyCall>>>,
+        closed: Arc<Mutex<Vec<u32>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.Notifications")]
+    impl FakeNotifications {
+        #[allow(clippy::too_many_arguments)]
+        fn notify(
+            &self,
+            app_name: String,
+            replaces_id: u32,
+            app_icon: String,
+            summary: String,
+            body: String,
+            actions: Vec<String>,
+            hints: HashMap<String, Value<'_>>,
+            expire_timeout: i32,
+        ) -> u32 {
+            self.calls.lock().expect("calls mutex").push(NotifyCall {
+                app_name,
+                replaces_id,
+                app_icon,
+                summary,
+                body,
+                actions,
+                urgency: hints
+                    .get("urgency")
+                    .and_then(|v| v.downcast_ref::<u8>().ok()),
+                desktop_entry: hints
+                    .get("desktop-entry")
+                    .and_then(|v| v.downcast_ref::<String>().ok()),
+                expire_timeout,
+            });
+            42
+        }
+
+        fn close_notification(&self, id: u32) {
+            self.closed.lock().expect("closed mutex").push(id);
+        }
+    }
+
+    async fn notifications_server(
+        bus: &TestBus,
+    ) -> (
+        zbus::Connection,
+        Arc<Mutex<Vec<NotifyCall>>>,
+        Arc<Mutex<Vec<u32>>>,
+    ) {
+        let server = bus.connect().await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(Mutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/Notifications",
+                FakeNotifications {
+                    calls: calls.clone(),
+                    closed: closed.clone(),
+                },
+            )
+            .await
+            .expect("register notifications object");
+        claim(&server, OWNER_NAME).await;
+        (server, calls, closed)
+    }
+
+    #[tokio::test]
+    async fn freedesktop_notify_sends_spec_fields_and_returns_service_id() {
+        let bus = TestBus::start();
+        let (_server, calls, _closed) = notifications_server(&bus).await;
+        let component = freedesktop(bus.connect().await);
+        assert!(component.is_available());
+        assert_eq!(component.name(), "freedesktop-notification");
+        assert!(matches!(
+            component.component_type(),
+            ComponentType::Notification
+        ));
+
+        let id = component
+            .send_notification(&spec(NotificationUrgency::Normal))
+            .await
+            .expect("Notify");
+        assert_eq!(id, 42, "service-returned id must be surfaced");
+
+        let calls = calls.lock().expect("calls mutex");
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.app_name, "agent-shell");
+        assert_eq!(call.replaces_id, 0);
+        assert_eq!(call.app_icon, "dialog-ok");
+        assert_eq!(call.summary, "Build done");
+        assert_eq!(call.body, "all green");
+        assert_eq!(call.actions, vec!["open", "Open", "dismiss", "Dismiss"]);
+        assert_eq!(call.urgency, Some(1));
+        assert_eq!(call.desktop_entry.as_deref(), Some("agent-shell"));
+        assert_eq!(call.expire_timeout, 5000);
+    }
+
+    #[tokio::test]
+    async fn freedesktop_critical_notification_is_persistent_and_fills_defaults() {
+        let bus = TestBus::start();
+        let (_server, calls, _closed) = notifications_server(&bus).await;
+        let component = freedesktop(bus.connect().await);
+        let mut critical = spec(NotificationUrgency::Critical);
+        critical.timeout_ms = Some(100);
+        critical.icon = None;
+        critical.body = None;
+        component
+            .send_notification(&critical)
+            .await
+            .expect("Notify");
+        let calls = calls.lock().expect("calls mutex");
+        let call = &calls[0];
+        assert_eq!(call.expire_timeout, 0, "critical urgency must not expire");
+        assert_eq!(call.app_icon, "dialog-information");
+        assert_eq!(call.body, "");
+        assert_eq!(call.urgency, Some(2));
+    }
+
+    #[tokio::test]
+    async fn freedesktop_notify_maps_call_failure_to_dbus_error() {
+        let bus = TestBus::start();
+        let component = freedesktop(bus.connect().await);
+        let err = component
+            .send_notification(&spec(NotificationUrgency::Normal))
+            .await
+            .expect_err("no notifications service");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("Notifications Notify")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn freedesktop_close_notification_forwards_id() {
+        let bus = TestBus::start();
+        let (_server, _calls, closed) = notifications_server(&bus).await;
+        let component = freedesktop(bus.connect().await);
+        component
+            .close_notification(7)
+            .await
+            .expect("CloseNotification");
+        assert_eq!(*closed.lock().expect("closed mutex"), vec![7]);
+    }
+
+    #[tokio::test]
+    async fn freedesktop_health_reports_owner_and_missing_owner_states() {
+        let bus = TestBus::start();
+        let (_server, _calls, _closed) = notifications_server(&bus).await;
+        let component = freedesktop(bus.connect().await);
+        assert!(matches!(component.health().await, ComponentHealth::Healthy));
+
+        let bus = TestBus::start();
+        let component = freedesktop(bus.connect().await);
+        match component.health().await {
+            ComponentHealth::Degraded(reason) => {
+                assert!(
+                    reason.contains("no org.freedesktop.Notifications owner"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    // ── portal 总线用例 ───────────────────────────────────────
+
+    #[derive(Clone)]
+    struct PortalCall {
+        id: String,
+        body: Value<'static>,
+    }
+
+    struct FakePortal {
+        added: Arc<Mutex<Vec<PortalCall>>>,
+        removed: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.portal.Notification")]
+    impl FakePortal {
+        fn add_notification(&self, id: String, notification: Value<'_>) {
+            self.added.lock().expect("added mutex").push(PortalCall {
+                id,
+                body: notification
+                    .try_to_owned()
+                    .expect("notification body must be ownable")
+                    .into(),
+            });
+        }
+
+        fn remove_notification(&self, id: String) {
+            self.removed.lock().expect("removed mutex").push(id);
+        }
+    }
+
+    async fn portal_server(
+        bus: &TestBus,
+    ) -> (
+        zbus::Connection,
+        Arc<Mutex<Vec<PortalCall>>>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let server = bus.connect().await;
+        let added = Arc::new(Mutex::new(Vec::new()));
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                "/org/freedesktop/portal/desktop",
+                FakePortal {
+                    added: added.clone(),
+                    removed: removed.clone(),
+                },
+            )
+            .await
+            .expect("register portal notification object");
+        claim(&server, PORTAL_OWNER).await;
+        (server, added, removed)
+    }
+
+    #[tokio::test]
+    async fn portal_notifications_allocate_incrementing_ids_and_carry_body() {
+        let bus = TestBus::start();
+        let (_server, added, _removed) = portal_server(&bus).await;
+        let component = portal(bus.connect().await);
+        assert_eq!(component.name(), "portal-notification");
+        assert!(matches!(
+            component.component_type(),
+            ComponentType::Notification
+        ));
+
+        let first = component
+            .send_notification(&spec(NotificationUrgency::Low))
+            .await
+            .expect("AddNotification");
+        let second = component
+            .send_notification(&spec(NotificationUrgency::Critical))
+            .await
+            .expect("AddNotification");
+        assert_eq!((first, second), (1, 2));
+
+        let added = added.lock().expect("added mutex");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].id, "agent-shell-1");
+        assert_eq!(added[1].id, "agent-shell-2");
+        assert_eq!(
+            text(dict_get(&added[0].body, "title")).as_deref(),
+            Some("Build done")
+        );
+        assert_eq!(
+            text(dict_get(&added[0].body, "priority")).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            text(dict_get(&added[1].body, "priority")).as_deref(),
+            Some("urgent")
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_add_notification_failure_is_mapped_to_dbus_error() {
+        let bus = TestBus::start();
+        let component = portal(bus.connect().await);
+        let err = component
+            .send_notification(&spec(NotificationUrgency::Normal))
+            .await
+            .expect_err("no portal service");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("AddNotification")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_close_notification_removes_prefixed_id() {
+        let bus = TestBus::start();
+        let (_server, _added, removed) = portal_server(&bus).await;
+        let component = portal(bus.connect().await);
+        component
+            .close_notification(9)
+            .await
+            .expect("RemoveNotification");
+        assert_eq!(
+            *removed.lock().expect("removed mutex"),
+            vec!["agent-shell-9".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn portal_health_maps_owner_presence_to_healthy_and_unavailable() {
+        let bus = TestBus::start();
+        let (_server, _added, _removed) = portal_server(&bus).await;
+        let component = portal(bus.connect().await);
+        assert!(matches!(component.health().await, ComponentHealth::Healthy));
+
+        let bus = TestBus::start();
+        let component = portal(bus.connect().await);
+        assert!(matches!(
+            component.health().await,
+            ComponentHealth::Unavailable
+        ));
+    }
+
+    // ── Value 树读取辅助 ──────────────────────────────────────
+
+    fn dict_get<'a>(value: &'a Value<'a>, key: &str) -> Option<&'a Value<'a>> {
+        match value {
+            Value::Value(inner) => dict_get(inner, key),
+            Value::Dict(dict) => dict.iter().find_map(|(k, v)| {
+                (k.downcast_ref::<String>().ok().as_deref() == Some(key)).then_some(v)
+            }),
+            _ => None,
+        }
+    }
+
+    fn text(value: Option<&Value<'_>>) -> Option<String> {
+        fn unwrap<'a>(value: &'a Value<'a>) -> &'a Value<'a> {
+            match value {
+                Value::Value(inner) => unwrap(inner),
+                other => other,
+            }
+        }
+        value
+            .map(unwrap)
+            .and_then(|v| v.downcast_ref::<String>().ok())
+    }
+}

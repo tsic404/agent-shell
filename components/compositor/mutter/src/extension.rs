@@ -384,6 +384,7 @@ fn empty_focus_placeholder() -> agent_shell_core::types::WindowInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_shell_core::EventStream;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
@@ -497,11 +498,9 @@ mod tests {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let harness = manifest_dir.join("tests/extension_late_daemon_bus_name.mjs");
         let extension_js = manifest_dir.join("src/extension.js");
-        let output = match std::process::Command::new("node")
-            .arg(&harness)
-            .arg(&extension_js)
-            .output()
-        {
+        let mut command = std::process::Command::new("node");
+        command.arg(&harness).arg(&extension_js);
+        let output = match run_guarded(command) {
             Ok(output) => output,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if std::env::var_os("AGENT_SHELL_REQUIRE_JS_SYNTAX_CHECK").is_some() {
@@ -545,12 +544,30 @@ mod tests {
         lists_option(stdout) || lists_option(stderr)
     }
 
+    /// fork/exec 闸门（crate 级共享）：并行测试里其它线程打开着的写 fd 会被
+    /// fork 继承，让刚写好的桩脚本在 `execve` 时偶发 `Text file busy`。
+    /// `install.rs` 的桩脚本 spawn 与各 `TestBus` 的 dbus-daemon spawn 共用
+    /// 同一把锁（[`crate::fork_guard`]），避免把环境竞态记成产品失败。
+    fn run_guarded(mut command: std::process::Command) -> std::io::Result<std::process::Output> {
+        // 只覆盖 `fork` → `exec` 窗口；子进程已 exec 后 fd 即关闭，不能把整个
+        // 子进程运行期也串行化（否则超时用例的预算会被无关用例的运行时挤占）。
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        let child = {
+            let _guard = crate::fork_guard::lock();
+            command.spawn()?
+        };
+        child.wait_with_output()
+    }
+
     /// 要求开关：置位后没有可用校验器即失败，避免 CI 静默失去校验。
     const JS_SYNTAX_REQUIRE_ENV: &str = "AGENT_SHELL_REQUIRE_JS_SYNTAX_CHECK";
 
     /// gjs 是否支持 `--check-syntax`：以 `--help` 的选项清单为准。
     fn gjs_supports_check_syntax(gjs_bin: &Path) -> bool {
-        match std::process::Command::new(gjs_bin).arg("--help").output() {
+        let mut command = std::process::Command::new(gjs_bin);
+        command.arg("--help");
+        match run_guarded(command) {
             Ok(out) => help_advertises_check_syntax(&out.stdout, &out.stderr),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => panic!("failed to run gjs --help: {e}"),
@@ -565,16 +582,19 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        let mut child = match Command::new(node_bin)
-            .args(["--input-type=module", "--check"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(e) => panic!("failed to run node --check: {e}"),
+        let mut child = {
+            let _fork_guard = crate::fork_guard::lock();
+            match Command::new(node_bin)
+                .args(["--input-type=module", "--check"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("failed to run node --check: {e}"),
+            }
         };
         // 写入失败不单独报错：node 拒绝该命令行时由退出码与 stderr 说明原因。
         if let Some(mut stdin) = child.stdin.take() {
@@ -613,11 +633,9 @@ mod tests {
         node_bin: &Path,
     ) -> JsSyntaxVerdict {
         if gjs_supports_check_syntax(gjs_bin) {
-            let out = std::process::Command::new(gjs_bin)
-                .args(["-m", "--check-syntax"])
-                .arg(js_path)
-                .output()
-                .expect("failed to run gjs --check-syntax");
+            let mut command = std::process::Command::new(gjs_bin);
+            command.args(["-m", "--check-syntax"]).arg(js_path);
+            let out = run_guarded(command).expect("failed to run gjs --check-syntax");
             return if out.status.success() {
                 JsSyntaxVerdict::Passed
             } else {
@@ -710,6 +728,9 @@ exit 1
     /// 写入可执行的替身程序。
     fn write_executable(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
+        // 写桩与 chmod 都在闸门内：并行 fork 继承写 fd 会让紧随其后的
+        // `execve` 命中 ETXTBSY（见 crate::fork_guard）。
+        let _fork_guard = crate::fork_guard::lock();
         std::fs::write(path, body).expect("write stub program");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod stub program");
@@ -804,10 +825,9 @@ exit 1
     fn extension_js_dispatch_branches_are_executable() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js");
         let dir = prepare_dispatch_harness(&fixture);
-        let out = std::process::Command::new("node")
-            .arg(dir.join("harness.mjs"))
-            .current_dir(&dir)
-            .output();
+        let mut command = std::process::Command::new("node");
+        command.arg(dir.join("harness.mjs")).current_dir(&dir);
+        let out = run_guarded(command);
         let out = match out {
             Ok(out) => out,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -933,6 +953,193 @@ exit 1
         assert_eq!(
             iface.as_ref().expect("static interface").as_str(),
             AGENTSHELL_IFACE
+        );
+    }
+
+    struct TestBus {
+        addr: String,
+        _child: std::process::Child,
+    }
+
+    impl TestBus {
+        async fn start() -> Self {
+            use std::process::Stdio;
+            let mut child = {
+                let _fork_guard = crate::fork_guard::lock();
+                std::process::Command::new("dbus-daemon")
+                    .args(["--session", "--nofork", "--print-address=1"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("dbus-daemon must be installed for extension signal tests")
+            };
+            let stdout = child.stdout.take().expect("piped stdout");
+            use std::io::Read as _;
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut addr = String::new();
+            let mut byte = [0u8; 1];
+            while reader.read_exact(&mut byte).is_ok() {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                addr.push(byte[0] as char);
+            }
+            assert!(addr.starts_with("unix:"), "unexpected address {addr:?}");
+            Self {
+                addr,
+                _child: child,
+            }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self._child.id() as i32, libc::SIGTERM) };
+            let _ = self._child.wait();
+        }
+    }
+
+    async fn next(events: &ExtensionEventStream) -> agent_shell_core::event::DesktopEvent {
+        tokio::time::timeout(Duration::from_secs(5), events.next_event())
+            .await
+            .expect("no hang")
+            .expect("event")
+    }
+
+    /// 三个信号成员映射为统一事件；坏 JSON 与未知成员被跳过而不中断流。
+    #[tokio::test]
+    async fn event_stream_maps_extension_signals() {
+        use agent_shell_core::event::DesktopEvent;
+
+        let bus = TestBus::start().await;
+        let conn = bus.connect().await;
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .build();
+        let stream = zbus::MessageStream::for_match_rule(rule, &conn, None)
+            .await
+            .expect("register signal match rule");
+        let events = ExtensionEventStream {
+            inner: tokio::sync::Mutex::new(stream),
+        };
+        let emitter = bus.connect().await;
+        let window_json = r#"{"id":42,"title":"T","appId":"a","pid":7}"#;
+
+        // 坏 JSON 先被跳过；随后合法 WindowOpened 被取出。
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "WindowOpened",
+                &("not-json",),
+            )
+            .await
+            .expect("emit garbage");
+        // 非本接口 + 未知成员同样被跳过。
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                "org.example.Unrelated",
+                "WindowOpened",
+                &(window_json,),
+            )
+            .await
+            .expect("emit unrelated interface");
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "SomethingElse",
+                &("",),
+            )
+            .await
+            .expect("emit unknown member");
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "WindowOpened",
+                &(window_json,),
+            )
+            .await
+            .expect("emit open");
+        match next(&events).await {
+            DesktopEvent::WindowOpened { info, .. } => assert_eq!(info.id.native_id, "42"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 空 ActiveWindowChanged = 无焦点占位。
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "ActiveWindowChanged",
+                &("",),
+            )
+            .await
+            .expect("emit empty focus");
+        match next(&events).await {
+            DesktopEvent::WindowFocused { info, .. } => assert!(info.id.native_id.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // WindowClosed(u) → Closed 事件。
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "WindowClosed",
+                &(77u32,),
+            )
+            .await
+            .expect("emit close");
+        match next(&events).await {
+            DesktopEvent::WindowClosed { id, .. } => assert_eq!(id.native_id, "77"),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // 有载荷的 ActiveWindowChanged → Focused。
+        emitter
+            .emit_signal(
+                None::<&str>,
+                AGENTSHELL_PATH,
+                AGENTSHELL_IFACE,
+                "ActiveWindowChanged",
+                &(window_json,),
+            )
+            .await
+            .expect("emit focus");
+        match next(&events).await {
+            DesktopEvent::WindowFocused { info, .. } => assert_eq!(info.id.native_id, "42"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_focus_placeholder_uses_empty_native_id() {
+        let info = empty_focus_placeholder();
+        assert!(info.id.native_id.is_empty());
+        assert_eq!(
+            info.states,
+            vec![agent_shell_core::types::WindowState::Normal]
+        );
+        assert_eq!(
+            info.window_type,
+            agent_shell_core::types::WindowType::Unknown
         );
     }
 }

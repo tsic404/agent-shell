@@ -772,4 +772,90 @@ mod tests {
         );
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn parse_monitor_defaults_for_minimal_output() {
+        let m: Value = serde_json::from_str(r#"{"name": "DP-9"}"#).unwrap();
+        let info = parse_monitor(&m).expect("named output");
+        assert_eq!(info.name, "DP-9");
+        assert_eq!(info.scale, 1.0);
+        assert!(!info.is_primary);
+        assert_eq!(info.geometry, Rect::default());
+        assert_eq!(info.physical_geometry, Rect::default());
+        assert!(info.workspace_id.is_none());
+    }
+
+    #[test]
+    fn monitor_rect_tolerates_missing_and_partial_fields() {
+        assert_eq!(monitor_rect(None), Rect::default());
+        let partial: Value = serde_json::from_str(r#"{"x": 5, "width": 7}"#).unwrap();
+        assert_eq!(
+            monitor_rect(Some(&partial)),
+            Rect {
+                x: 5,
+                y: 0,
+                width: 7,
+                height: 0
+            }
+        );
+    }
+
+    #[test]
+    fn collect_windows_stops_at_depth_guard() {
+        // 叶子窗口埋在第 70 层，超过 MAX_DEPTH=64 → 不收集。
+        let mut node = serde_json::json!({"id": 1, "app_id": "deep", "name": "deep"});
+        for i in 0..70 {
+            node = serde_json::json!({"id": 10_000 + i, "nodes": [node]});
+        }
+        let mut out = Vec::new();
+        collect_windows(&node, 0, &mut out);
+        assert!(out.is_empty(), "depth guard must cut the walk");
+    }
+
+    #[test]
+    fn collect_windows_collects_shallow_floating_and_tiling_nodes() {
+        let tree: Value = serde_json::from_str(
+            r#"{"id": 1, "nodes": [
+                {"id": 2, "nodes": [
+                    {"id": 3, "app_id": "a", "name": "A"}
+                ]},
+                {"id": 4, "floating_nodes": [
+                    {"id": 5, "app_id": "b", "name": "B"}
+                ]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        collect_windows(&tree, 0, &mut out);
+        let ids: Vec<&str> = out.iter().map(|w| w.id.native_id.as_str()).collect();
+        assert_eq!(ids, ["3", "5"]);
+    }
+
+    #[test]
+    fn scratchpad_hidden_requires_non_none_scratchpad_state() {
+        let tree: Value = serde_json::from_str(
+            r#"{"id": 1, "name": "__i3_scratch", "nodes": [
+                {"id": 9, "app_id": "x", "scratchpad_state": "none"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(
+            !scratchpad_hidden(&tree, "9"),
+            "state=none means the container is not stashed"
+        );
+    }
+
+    #[test]
+    fn scratchpad_hidden_stops_at_depth_guard() {
+        let mut node = serde_json::json!({
+            "id": 7,
+            "app_id": "x",
+            "scratchpad_state": "fresh"
+        });
+        for i in 0..70 {
+            node = serde_json::json!({"id": 20_000 + i, "nodes": [node]});
+        }
+        let tree = serde_json::json!({"id": 1, "name": "__i3_scratch", "nodes": [node]});
+        assert!(!scratchpad_hidden(&tree, "7"), "depth guard must apply");
+    }
 }

@@ -17,6 +17,9 @@ pub mod version;
 mod assemble;
 mod dde_compositor;
 
+#[cfg(test)]
+mod test_support;
+
 pub use compositor::{detect_compositor, CompositorKind};
 pub use dde_compositor::{Compositor, DdeCompositor};
 pub use treeland::{doctor_line as treeland_doctor_line, TreelandBindings};

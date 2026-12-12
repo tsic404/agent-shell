@@ -349,4 +349,134 @@ mod tests {
         let r = ctl.request("clients -j").await;
         assert!(r.is_err());
     }
+
+    use std::sync::Arc;
+    use std::sync::Mutex as StdMutex;
+
+    /// 假 hyprctl 服务端：按序处理 `replies.len()` 条「连接即求值」请求，
+    /// 记录每条命令文本并按序回写响应。
+    fn serve(
+        dir: &Path,
+        his: &str,
+        replies: Vec<&'static str>,
+    ) -> (PathBuf, Arc<StdMutex<Vec<String>>>) {
+        let sock = dir.join("hypr").join(his).join(".socket.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind fake hyprctl socket");
+        let recorded = Arc::new(StdMutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded);
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.expect("read command");
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8(buf).expect("utf8 command"));
+                stream.write_all(reply.as_bytes()).await.ok();
+            }
+        });
+        (sock, recorded)
+    }
+
+    #[tokio::test]
+    async fn clients_request_parses_json_array() {
+        let (dir, his) = temp_his("clients");
+        let (sock, commands) = serve(&dir, &his, vec![r#"[{"address":"0xabc"}]"#]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        let v = ctl.clients().await.expect("clients -j");
+        assert_eq!(v[0]["address"], "0xabc");
+        assert_eq!(commands.lock().unwrap().as_slice(), ["clients -j"]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_and_keyword_prefix_their_commands() {
+        let (dir, his) = temp_his("dispatch");
+        let (sock, commands) = serve(&dir, &his, vec!["ok", "ok"]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        ctl.dispatch("workspace 2").await.expect("dispatch ok");
+        ctl.set_keyword("misc:focus_follows_mouse 1")
+            .await
+            .expect("keyword ok");
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            [
+                "dispatch workspace 2".to_string(),
+                "/keyword misc:focus_follows_mouse 1".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatch_non_ok_reply_maps_to_backend_unavailable() {
+        let (dir, his) = temp_his("reject");
+        let (sock, _) = serve(&dir, &his, vec!["invalid dispatcher\n"]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        let err = ctl.dispatch("bogus").await.expect_err("non-ok must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("invalid dispatcher"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn window_ops_emit_expected_dispatch_sequence() {
+        let (dir, his) = temp_his("ops");
+        let (sock, commands) = serve(&dir, &his, vec!["ok", "ok", "ok", "ok", "ok", "ok", "ok"]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        ctl.focus_window("aa").await.expect("focus");
+        ctl.move_window("aa", 10, 20).await.expect("move");
+        ctl.resize_window("aa", 100, 50).await.expect("resize");
+        ctl.close_window("aa").await.expect("close");
+        ctl.activate_workspace(3).await.expect("workspace");
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            [
+                "dispatch focuswindow address:0xaa",
+                "dispatch setfloating address:0xaa",
+                "dispatch movewindowpixel exact 10 20,address:0xaa",
+                "dispatch setfloating address:0xaa",
+                "dispatch resizewindowpixel exact 100 50,address:0xaa",
+                "dispatch closewindow address:0xaa",
+                "dispatch workspace 3",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn monitors_workspaces_and_version_use_json_suffix() {
+        let (dir, his) = temp_his("queries");
+        let (sock, commands) = serve(&dir, &his, vec!["[]", "[]", r#"{"tag":"v"}"#]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        assert!(ctl.monitors().await.expect("monitors").is_array());
+        assert!(ctl.workspaces().await.expect("workspaces").is_array());
+        assert_eq!(ctl.version().await.expect("version")["tag"], "v");
+        assert_eq!(
+            commands.lock().unwrap().as_slice(),
+            ["monitors -j", "workspaces -j", "version -j"]
+        );
+    }
+
+    #[tokio::test]
+    async fn ping_uses_minimal_activewindow_command() {
+        let (dir, his) = temp_his("ping");
+        let (sock, commands) = serve(&dir, &his, vec!["{}"]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        let ms = ctl.ping_ms().await.expect("ping");
+        assert!(ms >= 0.0, "{ms}");
+        assert_eq!(commands.lock().unwrap().as_slice(), ["activewindow -j"]);
+    }
+
+    #[tokio::test]
+    async fn non_json_reply_maps_to_backend_unavailable() {
+        let (dir, his) = temp_his("badjson");
+        let (sock, _) = serve(&dir, &his, vec!["not-json"]);
+        let ctl = Hyprctl::with_paths(sock, dir.join("hypr").join(&his).join(".socket2.sock"), his);
+        let err = ctl.clients().await.expect_err("bad json must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("bad json"), "{err}");
+    }
 }

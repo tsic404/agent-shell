@@ -15,5 +15,8 @@ pub use pipewire::PipeWireAudioServer;
 pub use pulseaudio::PulseAudioAudioServer;
 pub use router::{AudioChannel, DePriorityRouter};
 
+#[cfg(test)]
+mod testsupport;
+
 /// 组件名（doctor 报告用）。
 pub const COMPONENT_NAME: &str = "audio";

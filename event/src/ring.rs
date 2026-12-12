@@ -118,3 +118,84 @@ mod tests {
         assert_eq!(EventRing::default().capacity(), 1000);
     }
 }
+
+#[cfg(test)]
+mod ring_behaviour_tests {
+    use super::*;
+    use crate::EventSource;
+    use agent_shell_core::types::{DesktopEnvironment, WindowId};
+    use std::time::Instant;
+
+    fn closed(native: &str) -> DesktopEvent {
+        DesktopEvent::WindowClosed {
+            id: WindowId {
+                native_id: native.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            source: EventSource::Sway,
+            occurred_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn empty_ring_reports_zero_length_and_empty_snapshot() {
+        let ring = EventRing::new(4);
+        assert!(ring.is_empty());
+        assert_eq!(ring.len(), 0);
+        assert_eq!(ring.capacity(), 4);
+        assert!(ring.snapshot().is_empty());
+    }
+
+    #[test]
+    fn snapshot_returns_events_in_push_order() {
+        let ring = EventRing::new(4);
+        ring.push(closed("a"));
+        ring.push(closed("b"));
+        ring.push(closed("c"));
+
+        assert!(!ring.is_empty());
+        assert_eq!(ring.len(), 3);
+        let ids: Vec<String> = ring
+            .snapshot()
+            .into_iter()
+            .map(|event| match event {
+                DesktopEvent::WindowClosed { id, .. } => id.native_id,
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"], "快照须从旧到新");
+    }
+
+    #[test]
+    fn capacity_is_clamped_to_at_least_one() {
+        let ring = EventRing::new(0);
+        assert_eq!(ring.capacity(), 1);
+        ring.push(closed("first"));
+        ring.push(closed("second"));
+        assert_eq!(ring.len(), 1, "容量 1 时新事件挤掉旧事件");
+        assert!(matches!(
+            &ring.snapshot()[0],
+            DesktopEvent::WindowClosed { id, .. } if id.native_id == "second"
+        ));
+    }
+
+    #[test]
+    fn clone_shares_the_same_storage() {
+        let ring = EventRing::new(5);
+        let clone = ring.clone();
+        clone.push(closed("shared"));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(clone.len(), 1);
+        assert_eq!(ring.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn debug_reports_only_length() {
+        let ring = EventRing::new(5);
+        ring.push(closed("x"));
+        let debug = format!("{ring:?}");
+        assert!(debug.contains("EventRing"), "{debug}");
+        assert!(debug.contains("len: 1"), "{debug}");
+        assert!(!debug.contains('x'), "调试输出不得展开事件内容：{debug}");
+    }
+}

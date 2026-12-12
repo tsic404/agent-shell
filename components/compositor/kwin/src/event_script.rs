@@ -178,3 +178,126 @@ pub async fn spawn_event_monitor(bridge: &KWinBridge, v6: bool) -> Result<EventS
 
 // 引用常量避免 unused 警告（脚本模板与响应服务契约保持单一来源）。
 const _: (&str, &str, &str) = (RESPONSE_SERVICE, RESPONSE_PATH, RESPONSE_IFACE);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dbus_bridge::tests::{spawn_fake_scripting, TestBus};
+
+    async fn bridge_on(bus: &TestBus) -> KWinBridge {
+        KWinBridge::with_connection(bus.connect().await)
+            .await
+            .expect("build bridge on private bus")
+    }
+
+    /// 启动长驻脚本：句柄指向 loadScript 返回的实例路径，运行位为真；
+    /// stop 后运行位翻假并释放暂存文件，重复 stop 幂等。
+    #[tokio::test]
+    async fn ensure_event_script_starts_and_stops_idempotently() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let bridge = bridge_on(&bus).await;
+
+        let mut handle = ensure_event_script(&bridge, true)
+            .await
+            .expect("event script starts");
+        assert_eq!(handle.object_path(), "/Scripting/Script0");
+        assert!(handle.is_running().await);
+        let running = handle.running_clone();
+        assert!(*running.lock().await);
+        assert!(handle.staged.is_some(), "staged file must live with handle");
+
+        handle
+            .stop(bridge.connection())
+            .await
+            .expect("stop succeeds");
+        assert!(!handle.is_running().await);
+        assert!(!*running.lock().await);
+        assert!(handle.staged.is_none(), "stop releases staged file");
+        assert_eq!(fake.state.lock().unwrap().stop_calls, 1);
+
+        // 幂等：已停止的句柄不再发 D-Bus stop。
+        handle
+            .stop(bridge.connection())
+            .await
+            .expect("second stop is a no-op");
+        assert_eq!(fake.state.lock().unwrap().stop_calls, 1);
+    }
+
+    /// stop 的 D-Bus 失败必须上抛，且运行位保持真（下次仍可重试）。
+    #[tokio::test]
+    async fn stop_failure_is_surfaced_and_keeps_running_state() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let bridge = bridge_on(&bus).await;
+        let mut handle = ensure_event_script(&bridge, true)
+            .await
+            .expect("event script starts");
+        fake.set(|s| s.fail_stop = Some("stop denied".into()));
+
+        let err = handle
+            .stop(bridge.connection())
+            .await
+            .expect_err("stop failure must surface");
+        assert!(err.to_string().contains("event script stop"), "got: {err}");
+        assert!(err.to_string().contains("stop denied"), "got: {err}");
+        assert!(handle.is_running().await);
+    }
+
+    /// 手动句柄指向非法路径：stop 报 bad path，运行位不被误翻。
+    #[tokio::test]
+    async fn stop_with_invalid_object_path_reports_bad_path() {
+        let bus = TestBus::start().await;
+        let bridge = bridge_on(&bus).await;
+        let mut handle = EventScriptHandle {
+            object_path: "not-a-path".to_string(),
+            running: Arc::new(Mutex::new(true)),
+            staged: None,
+        };
+        let err = handle
+            .stop(bridge.connection())
+            .await
+            .expect_err("invalid path must fail");
+        assert!(err.to_string().contains("bad path"), "got: {err}");
+        assert!(handle.is_running().await);
+    }
+
+    /// 监视器装配成功以 `__ready__` 为证据：句柄返回且运行中。
+    #[tokio::test]
+    async fn spawn_event_monitor_accepts_ready_marker() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let bridge = bridge_on(&bus).await;
+        fake.push_payload(r#"{"event":"__ready__"}"#);
+
+        let mut handle = spawn_event_monitor(&bridge, true)
+            .await
+            .expect("ready marker confirms monitor start");
+        assert!(handle.is_running().await);
+        handle
+            .stop(bridge.connection())
+            .await
+            .expect("stop after successful spawn");
+    }
+
+    /// `__error__` 是致命装配失败：必须卸载脚本并报出脚本侧原因。
+    #[tokio::test]
+    async fn spawn_event_monitor_reports_error_marker_and_unloads() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let bridge = bridge_on(&bus).await;
+        fake.push_payload(r#"{"event":"__error__","error":"QTimer unavailable"}"#);
+
+        let err = spawn_event_monitor(&bridge, true)
+            .await
+            .expect_err("error marker must fail the spawn");
+        let msg = err.to_string();
+        assert!(msg.contains("event monitor failed to start"), "got: {msg}");
+        assert!(msg.contains("QTimer unavailable"), "got: {msg}");
+        assert_eq!(
+            fake.state.lock().unwrap().stop_calls,
+            1,
+            "failed spawn must unload the script"
+        );
+    }
+}

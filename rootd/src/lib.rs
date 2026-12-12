@@ -2557,4 +2557,601 @@ mod tests {
         assert!(!is_whitelisted("Reboot"));
         assert!(!is_whitelisted("Shutdown"));
     }
+
+    // ── 覆盖补充：包管理器命令构造（纯函数，无真实 spawn） ──
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn package_manager_install_and_remove_commands_cover_all_frontends() {
+        let packages = strings(&["curl", "git"]);
+        let install: [(PackageManager, &[&str]); 4] = [
+            (
+                PackageManager::Apt,
+                &["apt-get", "install", "-y", "curl", "git"],
+            ),
+            (
+                PackageManager::Dnf,
+                &["dnf", "install", "-y", "curl", "git"],
+            ),
+            (
+                PackageManager::Pacman,
+                &["pacman", "-S", "--noconfirm", "curl", "git"],
+            ),
+            (
+                PackageManager::Flatpak,
+                &["flatpak", "install", "-y", "--system", "curl", "git"],
+            ),
+        ];
+        for (pm, expected) in install {
+            assert_eq!(pm.install_cmd(&packages), strings(expected), "{pm:?}");
+        }
+
+        let remove: [(PackageManager, &[&str]); 4] = [
+            (
+                PackageManager::Apt,
+                &["apt-get", "remove", "-y", "curl", "git"],
+            ),
+            (PackageManager::Dnf, &["dnf", "remove", "-y", "curl", "git"]),
+            (
+                PackageManager::Pacman,
+                &["pacman", "-R", "--noconfirm", "curl", "git"],
+            ),
+            (
+                PackageManager::Flatpak,
+                &["flatpak", "uninstall", "-y", "--system", "curl", "git"],
+            ),
+        ];
+        for (pm, expected) in remove {
+            assert_eq!(pm.remove_cmd(&packages), strings(expected), "{pm:?}");
+        }
+    }
+
+    #[test]
+    fn package_manager_update_commands_differ_for_empty_and_named_packages() {
+        let none: Vec<String> = Vec::new();
+        let named = strings(&["curl"]);
+        let whole: [(PackageManager, &[&str]); 4] = [
+            (PackageManager::Apt, &["apt-get", "upgrade", "-y"]),
+            (PackageManager::Dnf, &["dnf", "upgrade", "-y"]),
+            (PackageManager::Pacman, &["pacman", "-Syu", "--noconfirm"]),
+            (
+                PackageManager::Flatpak,
+                &["flatpak", "update", "-y", "--system"],
+            ),
+        ];
+        for (pm, expected) in whole {
+            assert_eq!(pm.update_cmd(&none), strings(expected), "{pm:?}");
+        }
+
+        let selected: [(PackageManager, &[&str]); 4] = [
+            (
+                PackageManager::Apt,
+                &["apt-get", "install", "-y", "--only-upgrade", "curl"],
+            ),
+            (PackageManager::Dnf, &["dnf", "upgrade", "-y", "curl"]),
+            (
+                PackageManager::Pacman,
+                &["pacman", "-S", "--noconfirm", "--needed", "curl"],
+            ),
+            (
+                PackageManager::Flatpak,
+                &["flatpak", "update", "-y", "--system", "curl"],
+            ),
+        ];
+        for (pm, expected) in selected {
+            assert_eq!(pm.update_cmd(&named), strings(expected), "{pm:?}");
+        }
+    }
+
+    #[test]
+    fn package_manager_refresh_commands_cover_all_frontends() {
+        let cases: [(PackageManager, &[&str]); 4] = [
+            (PackageManager::Apt, &["apt-get", "update"]),
+            (PackageManager::Dnf, &["dnf", "makecache"]),
+            (PackageManager::Pacman, &["pacman", "-Sy"]),
+            (
+                PackageManager::Flatpak,
+                &["flatpak", "update", "--appstream"],
+            ),
+        ];
+        for (pm, expected) in cases {
+            assert_eq!(pm.refresh_cmd(), strings(expected), "{pm:?}");
+        }
+    }
+
+    // ── 覆盖补充：入口参数校验（纯函数） ──
+
+    #[test]
+    fn package_name_validation_accepts_documented_charset() {
+        for ok in ["curl", "libfoo-dev_2", "python3:any", "gnome/calc", "g++"] {
+            assert!(validate_package_name(ok).is_ok(), "{ok} must be valid");
+        }
+        assert_eq!(
+            validate_package_name("").unwrap_err(),
+            "invalid package name length"
+        );
+        let too_long = "a".repeat(257);
+        assert_eq!(
+            validate_package_name(&too_long).unwrap_err(),
+            "invalid package name length"
+        );
+        for bad in ["bad name", "pkg;reboot", "pkg\n", "$(id)"] {
+            let err = validate_package_name(bad).unwrap_err();
+            assert!(err.contains("illegal character"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn unit_name_validation_accepts_systemd_charset() {
+        for ok in [
+            "nginx.service",
+            "getty@tty1.service",
+            "user@1000.service",
+            "a_b-c.service",
+        ] {
+            assert!(validate_unit_name(ok).is_ok(), "{ok} must be valid");
+        }
+        assert_eq!(
+            validate_unit_name("").unwrap_err(),
+            "invalid unit name length"
+        );
+        let too_long = "a".repeat(257);
+        assert_eq!(
+            validate_unit_name(&too_long).unwrap_err(),
+            "invalid unit name length"
+        );
+        for bad in ["nginx service", "nginx.service;", "nginx/foo", "a\nb"] {
+            let err = validate_unit_name(bad).unwrap_err();
+            assert!(err.contains("illegal character"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn sysctl_key_validation_rejects_uppercase_and_traversal() {
+        for ok in ["kernel.hostname", "kernel/random/uuid", "kernel_2-test.x/y"] {
+            assert!(validate_sysctl_key(ok).is_ok(), "{ok} must be valid");
+        }
+        for bad in ["..", "kernel..hostname", "/abs/path"] {
+            let err = validate_sysctl_key(bad).unwrap_err();
+            assert!(err.contains("illegal sysctl key"), "{bad}: {err}");
+        }
+        for bad in ["Kernel.Hostname", "kernel hostname"] {
+            let err = validate_sysctl_key(bad).unwrap_err();
+            assert!(err.contains("illegal character"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn hostname_validation_enforces_length_and_charset() {
+        let max = "a".repeat(253);
+        assert!(validate_hostname(&max).is_ok(), "253 bytes must be valid");
+        let too_long = "a".repeat(254);
+        assert_eq!(
+            validate_hostname(&too_long).unwrap_err(),
+            "invalid hostname length"
+        );
+        assert_eq!(
+            validate_hostname("").unwrap_err(),
+            "invalid hostname length"
+        );
+        let err = validate_hostname("a_b").unwrap_err();
+        assert!(err.contains("illegal character"), "{err}");
+        assert_eq!(
+            validate_hostname("-lead").unwrap_err(),
+            "hostname must not start with '-' or '.'"
+        );
+        assert_eq!(
+            validate_hostname("trail-").unwrap_err(),
+            "hostname must not end with '-' or '.'"
+        );
+        assert_eq!(
+            validate_hostname("a..b").unwrap_err(),
+            "hostname must not contain empty labels"
+        );
+    }
+
+    #[test]
+    fn mount_path_validation_rejects_relative_null_and_traversal() {
+        for ok in ["/dev/sda1", "/mnt/data", "/dev/disk/by-uuid/abc-123"] {
+            assert!(
+                validate_mount_path(ok, "device").is_ok(),
+                "{ok} must be valid"
+            );
+        }
+        assert_eq!(
+            validate_mount_path("", "device").unwrap_err(),
+            "device path must not be empty"
+        );
+        assert_eq!(
+            validate_mount_path("rel", "target").unwrap_err(),
+            "target path must be absolute: \"rel\""
+        );
+        assert_eq!(
+            validate_mount_path("/mnt/\0evil", "device").unwrap_err(),
+            "device path contains null byte"
+        );
+        let err = validate_mount_path("/mnt/../etc", "device").unwrap_err();
+        assert!(err.contains("'..' traversal"), "{err}");
+        let too_long = format!("/{}", "a".repeat(4096));
+        assert_eq!(
+            validate_mount_path(&too_long, "device").unwrap_err(),
+            "device path too long"
+        );
+    }
+
+    #[test]
+    fn fstype_and_mount_option_validation_enforce_charsets() {
+        for ok in ["ext4", "xfs", "ntfs3", "f2fs"] {
+            assert!(validate_fstype(ok).is_ok(), "{ok} must be valid");
+        }
+        assert_eq!(validate_fstype("").unwrap_err(), "fstype must not be empty");
+        let too_long = "a".repeat(65);
+        assert_eq!(validate_fstype(&too_long).unwrap_err(), "fstype too long");
+        let err = validate_fstype("ext4;rm").unwrap_err();
+        assert!(err.contains("illegal character"), "{err}");
+
+        for ok in ["ro", "noexec", "uid=1000", "x-systemd.automount"] {
+            assert!(validate_mount_option(ok).is_ok(), "{ok} must be valid");
+        }
+        let too_long = "a".repeat(257);
+        assert_eq!(
+            validate_mount_option(&too_long).unwrap_err(),
+            "mount option too long"
+        );
+        let err = validate_mount_option("ro,noexec").unwrap_err();
+        assert!(err.contains("illegal character"), "{err}");
+    }
+
+    #[test]
+    fn unit_call_body_pairs_unit_with_replace_mode() {
+        assert_eq!(
+            unit_call_body("nginx.service"),
+            ("nginx.service".to_string(), "replace")
+        );
+    }
+
+    // ── 覆盖补充：分派与错误映射 ──
+
+    #[test]
+    fn polkit_action_is_none_for_unmapped_methods() {
+        for method in ["EvilMethod", "", "JobProgress", "JobDone", "packageinstall"] {
+            assert_eq!(polkit_action_for(method), None, "{method}");
+        }
+    }
+
+    #[test]
+    fn service_control_rejects_unknown_method_after_unit_validation() {
+        let err = service_control("ServiceBogus", &[json!("nginx.service")]).unwrap_err();
+        assert_eq!(err, "unknown service method: ServiceBogus");
+    }
+
+    #[test]
+    fn package_op_rejects_unknown_method() {
+        let err = package_op("PackageBogus", &[json!(["curl"])]).unwrap_err();
+        if detect_package_manager().is_some() {
+            assert_eq!(err, "unknown package method: PackageBogus");
+        } else {
+            assert_eq!(err, "no package manager available");
+        }
+    }
+
+    #[test]
+    fn journal_query_rejects_non_object_filter_and_missing_arg() {
+        assert_eq!(
+            dispatch("JournalQuery", &[json!("[1,2,3]")]).unwrap_err(),
+            "journal filter must be a JSON object"
+        );
+        assert_eq!(
+            dispatch("JournalQuery", &[]).unwrap_err(),
+            "arg[0] must be a string"
+        );
+    }
+
+    #[test]
+    fn journal_args_build_full_filter_vector_in_order() {
+        let args = build_journal_args(&parse_filter(
+            r#"{"unit":"nginx","priority":"err","since":"-1h","until":"now","boot":true,"dmesg":true,"grep":"panic","limit":5}"#,
+        ));
+        assert_eq!(
+            args,
+            vec![
+                "--unit=nginx".to_string(),
+                "--priority=err".to_string(),
+                "--since=-1h".to_string(),
+                "--until=now".to_string(),
+                "--boot".to_string(),
+                "--dmesg".to_string(),
+                "--grep".to_string(),
+                "panic".to_string(),
+                "--lines=5".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn journal_args_ignore_wrongly_typed_filter_values() {
+        // 类型不符的键被忽略；但 `boot` 键存在即视为已有时间上界。
+        let args = build_journal_args(&parse_filter(
+            r#"{"unit":1,"boot":"yes","dmesg":false,"limit":"10","grep":false}"#,
+        ));
+        assert_eq!(args, vec![format!("--lines={DEFAULT_JOURNAL_LINES}")]);
+    }
+
+    #[test]
+    fn sysctl_get_reads_trimmed_proc_value() {
+        let v = dispatch("SysctlGet", &[json!("kernel/ostype")]).expect("ostype readable");
+        assert_eq!(v["key"], json!("kernel/ostype"));
+        assert_eq!(v["value"], json!("Linux"));
+    }
+
+    #[test]
+    fn sysctl_get_reports_read_error_for_missing_key() {
+        let err = dispatch("SysctlGet", &[json!("kernel/no_such_sysctl_key_xyz")]).unwrap_err();
+        assert!(
+            err.contains("sysctl read kernel/no_such_sysctl_key_xyz"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn run_command_reports_spawn_failure_for_missing_binary() {
+        let slot = CommandSlot::new();
+        let err = run_command("/nonexistent/agent-shell-no-such-binary", &[], &slot).unwrap_err();
+        assert!(err.contains("execution failed"), "{err}");
+        assert!(
+            err.contains("/nonexistent/agent-shell-no-such-binary"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn run_command_returns_stdout_and_reports_stderr_on_failure() {
+        let slot = CommandSlot::new();
+        assert_eq!(
+            run_command("sh", &["-c", "printf hello"], &slot).expect("stdout"),
+            "hello"
+        );
+        let err = run_command("sh", &["-c", "echo boom >&2; exit 3"], &slot).unwrap_err();
+        assert!(err.contains("failed: boom"), "{err}");
+    }
+
+    #[test]
+    fn process_kill_terminates_child_and_reports_accepted() {
+        use std::os::unix::process::ExitStatusExt;
+        let _guard = SPAWN_SLEEP_TEST_MUTEX.lock();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i64::from(child.id());
+        let v = dispatch("ProcessKill", &[json!(pid), json!(9)]).expect("kill own child");
+        assert_eq!(v["accepted"], json!(true));
+        assert_eq!(v["pid"], json!(pid));
+        assert_eq!(v["signal"], json!(9));
+        let status = child.wait().expect("reap child");
+        assert_eq!(status.signal(), Some(9));
+    }
+
+    #[test]
+    fn process_kill_accepts_signal_range_bounds_then_reports_kill_error() {
+        // 1 与 31 都在允许区间内：校验放行后才触达 kill(2)，对不存在的
+        // PID 返回 ESRCH，错误来自系统调用而非参数校验。
+        for signal in [1, 31] {
+            let err = dispatch("ProcessKill", &[json!(i32::MAX), json!(signal)]).unwrap_err();
+            assert!(err.starts_with("kill("), "signal {signal}: {err}");
+            assert!(err.contains("failed"), "signal {signal}: {err}");
+        }
+    }
+
+    #[test]
+    fn set_token_rejects_oversized_token() {
+        let err = dispatch("SetToken", &[json!("x".repeat(4097))]).unwrap_err();
+        assert_eq!(err, "token too long");
+    }
+
+    #[test]
+    fn job_progress_clamps_and_unknown_ids_are_noops() {
+        let _guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        let id = job_create("PackageInstall");
+        job_progress(&id, 5.0);
+        assert_eq!(job_status(&id).expect("job").progress, 1.0);
+        job_progress(&id, -2.0);
+        assert_eq!(job_status(&id).expect("job").progress, 0.0);
+        job_progress("job-unknown", 0.5);
+        job_done_with("job-unknown", true, Some(0), String::new());
+        assert!(job_status("job-unknown").is_none());
+        let _ = job_drain_done();
+    }
+
+    #[test]
+    fn spawn_package_job_with_empty_command_marks_failure_without_runner() {
+        fn must_not_run(_p: &str, _a: &[String]) -> (bool, Option<i32>, String) {
+            panic!("runner must not be invoked for an empty command");
+        }
+        let _guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        set_job_runner(&_guard, must_not_run);
+        let id = job_create("PackageInstall");
+        spawn_package_job(id.clone(), "PackageInstall".to_string(), Vec::new());
+        let job = wait_job_done(&id);
+        assert!(job.done);
+        assert!(!job.success);
+        assert_eq!(job.exit_code, None);
+        assert_eq!(job.stderr, "");
+        assert_eq!(job.progress, 1.0);
+        clear_job_runner(&_guard);
+        let _ = job_drain_done();
+    }
+
+    #[test]
+    fn argument_extraction_reports_typed_errors() {
+        assert_eq!(str_arg(&[], 0).unwrap_err(), "arg[0] must be a string");
+        assert_eq!(
+            str_arg(&[json!(1)], 0).unwrap_err(),
+            "arg[0] must be a string"
+        );
+        assert_eq!(int_arg(&[], 1).unwrap_err(), "arg[1] must be an integer");
+        assert_eq!(
+            array_str_arg(&[json!(1)], 0).unwrap_err(),
+            "arg[0] must be an array"
+        );
+        assert_eq!(
+            array_str_arg(&[json!([1])], 0).unwrap_err(),
+            "arg[0] array element must be a string"
+        );
+    }
+
+    #[test]
+    fn package_dispatch_queues_jobs_run_by_injected_runner() {
+        if detect_package_manager().is_none() {
+            eprintln!("SKIP: 环境无包管理器前端（environmental skip）");
+            return;
+        }
+        let _guard = JOB_TEST_MUTEX.lock();
+        let _ = job_drain_done();
+        set_job_runner(&_guard, fake_success_runner);
+        for method in ["PackageInstall", "PackageRemove", "PackageUpdate"] {
+            let r =
+                dispatch(method, &[json!(["curl"])]).unwrap_or_else(|e| panic!("{method}: {e}"));
+            let job_id = r["job_id"].as_str().expect("job id").to_string();
+            assert!(job_id.starts_with("job-"), "{job_id}");
+            assert!(r["pm"].is_string(), "{method}: {r}");
+            let job = wait_job_done(&job_id);
+            assert!(job.success, "{method}: {job:?}");
+            assert_eq!(job.exit_code, Some(0), "{method}");
+            assert_eq!(job.method, method);
+        }
+
+        let r = dispatch("PackageRefresh", &[]).expect("package refresh queued");
+        let refresh_id = r["job_id"].as_str().expect("job id").to_string();
+        let job = wait_job_done(&refresh_id);
+        assert!(job.success, "{job:?}");
+        assert_eq!(job.method, "PackageRefresh");
+        assert_eq!(job.exit_code, Some(0));
+
+        clear_job_runner(&_guard);
+        let _ = job_drain_done();
+    }
+
+    #[test]
+    fn sysctl_set_converts_json_scalars_and_requires_value() {
+        assert_eq!(
+            dispatch("SysctlSet", &[json!("kernel.hostname")]).unwrap_err(),
+            "arg[1] (value) required"
+        );
+        for value in [json!("x"), json!(42), json!(true), json!([1])] {
+            let err = dispatch(
+                "SysctlSet",
+                &[json!("kernel.agentshell_nonexistent_xyz"), value.clone()],
+            )
+            .unwrap_err();
+            // 参数校验已放行，错误只能来自 sysctl 执行本身。
+            assert!(err.contains("sysctl"), "{value}: {err}");
+            assert!(!err.contains("illegal character"), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn process_kill_validation_reports_specific_errors() {
+        assert_eq!(
+            dispatch("ProcessKill", &[json!(0), json!(9)]).unwrap_err(),
+            "pid must be a positive integer"
+        );
+        assert_eq!(
+            dispatch("ProcessKill", &[json!(1), json!(9)]).unwrap_err(),
+            "refusing to kill PID 1 (init)"
+        );
+        assert_eq!(
+            dispatch("ProcessKill", &[json!(42), json!(32)]).unwrap_err(),
+            "signal must be in range 1-31, got 32"
+        );
+        let too_big = i32::MAX as i64 + 1;
+        assert_eq!(
+            dispatch("ProcessKill", &[json!(too_big), json!(9)]).unwrap_err(),
+            format!("pid out of range for i32: {too_big}")
+        );
+        assert_eq!(
+            dispatch("ProcessKill", &[]).unwrap_err(),
+            "arg[0] must be an integer"
+        );
+        assert_eq!(
+            dispatch("ProcessKill", &[json!(42)]).unwrap_err(),
+            "arg[1] must be an integer"
+        );
+    }
+
+    #[test]
+    fn service_control_maps_each_method_to_a_systemd_call() {
+        // 不存在的单元名保证即使本机有 systemd system bus 也不产生副作用；
+        // 成功路径需要真实 systemd，环境不可达时错误仍来自 systemd 调用层。
+        for method in [
+            "ServiceStart",
+            "ServiceStop",
+            "ServiceRestart",
+            "ServiceReload",
+            "ServiceEnable",
+            "ServiceDisable",
+        ] {
+            let err = dispatch(method, &[json!("agent-shell-nonexistent.service")]).unwrap_err();
+            assert!(err.contains("systemd"), "{method}: {err}");
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_with_zero_budget_returns_empty() {
+        assert_eq!(truncate_utf8("abc", 0), "");
+        assert_eq!(truncate_utf8("", 0), "");
+    }
+
+    #[test]
+    fn default_job_runner_reports_spawn_failure() {
+        let _guard = JOB_TEST_MUTEX.lock();
+        clear_job_runner(&_guard);
+        let (ok, code, stderr) = run_job("/nonexistent/agent-shell-no-such-program", &[]);
+        assert!(!ok);
+        assert_eq!(code, None);
+        assert!(stderr.contains("spawn failed"), "{stderr}");
+    }
+
+    #[test]
+    fn sysctl_set_rejects_illegal_value_characters() {
+        for (value, expected) in [
+            ("a b", "illegal character in sysctl value: \"a b\""),
+            ("a;b", "illegal character in sysctl value: \"a;b\""),
+        ] {
+            assert_eq!(
+                dispatch("SysctlSet", &[json!("kernel.hostname"), json!(value)]).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn kill_via_pidfd_ignores_reaped_process() {
+        use std::os::fd::AsRawFd;
+        let _guard = SPAWN_SLEEP_TEST_MUTEX.lock();
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn true");
+        let pidfd = child_pidfd(&mut child).expect("pidfd");
+        assert!(child.wait().expect("reap").success());
+        // 进程已消失：pidfd_send_signal 返回 ESRCH，属预期竞态，不得 panic。
+        kill_via_pidfd(&pidfd);
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                0,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        assert_ne!(rc, 0, "reaped process must no longer accept signals");
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
 }

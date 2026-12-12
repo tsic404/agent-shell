@@ -233,3 +233,129 @@ fn assemble_clipboard(session: SessionType) -> Option<Box<dyn ClipboardComponent
     };
     Some(Box::new(WlClipboard::with_session(kind)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dde_api::{DDE_APPEARANCE_NAMES, DDE_NOTIFICATION_NAMES};
+    use crate::dde_audio::DDE25_AUDIO;
+    use crate::test_support::{claim_name, TestBus};
+    use agent_shell_core::component::ComponentType;
+    use std::sync::Mutex;
+
+    /// `Connection::session()` 读进程环境；本模块用例串行化环境切换，且
+    /// 本 crate 其余测试均用显式连接地址，不读该变量。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SessionEnv {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl SessionEnv {
+        fn point_at(addr: &str) -> Self {
+            let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", addr);
+            Self { previous }
+        }
+    }
+
+    impl Drop for SessionEnv {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value),
+                None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+            }
+        }
+    }
+
+    /// 最小音频根对象：只需探测可读的 `DefaultSink`。
+    struct AudioRoot;
+
+    #[zbus::interface(name = "com.deepin.daemon.Audio")]
+    impl AudioRoot {
+        #[zbus(property)]
+        fn default_sink(&self) -> zbus::zvariant::OwnedObjectPath {
+            zbus::zvariant::OwnedObjectPath::try_from("/org/deepin/dde/Audio1/Sink0")
+                .expect("valid sink path")
+        }
+    }
+
+    #[tokio::test]
+    async fn de_components_win_when_services_are_present() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let bus = TestBus::start().await;
+        let _env = SessionEnv::point_at(&bus.addr);
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at("/org/deepin/dde/Audio1", AudioRoot)
+            .await
+            .unwrap();
+        claim_name(&server, DDE25_AUDIO).await;
+        claim_name(&server, DDE_NOTIFICATION_NAMES[0]).await;
+        claim_name(&server, DDE_APPEARANCE_NAMES[0]).await;
+
+        let audio = try_dde_audio().await.expect("probe must not fail");
+        let audio = audio.expect("DDE audio service is up");
+        assert_eq!(
+            audio.variant(),
+            crate::dde_audio::AudioServiceVariant::Dde25
+        );
+        assert!(audio.channel_report().contains(DDE25_AUDIO));
+
+        let assembled = assemble_audio()
+            .await
+            .expect("DDE audio assembly must succeed");
+        let assembled = assembled.expect("DDE audio is preferred over the public chain");
+        assert_eq!(assembled.name(), "DdeAudio");
+        assert_eq!(assembled.component_type(), ComponentType::AudioServer);
+
+        let notification = assemble_notification()
+            .await
+            .expect("notification slot assembled");
+        assert_eq!(notification.name(), "dde-notification");
+
+        let appearance = assemble_appearance()
+            .await
+            .expect("appearance slot assembled");
+        assert_eq!(appearance.name(), "dde-appearance");
+    }
+
+    #[tokio::test]
+    async fn absent_de_services_fall_back_to_public_components() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let bus = TestBus::start().await;
+        let _env = SessionEnv::point_at(&bus.addr);
+
+        assert!(
+            try_dde_audio()
+                .await
+                .expect("probe must not fail")
+                .is_none(),
+            "empty bus has no DDE audio"
+        );
+
+        let notification = assemble_notification()
+            .await
+            .expect("freedesktop fallback assembles");
+        assert_eq!(notification.name(), "freedesktop-notification");
+
+        let appearance = assemble_appearance()
+            .await
+            .expect("portal fallback assembles");
+        assert_eq!(appearance.name(), "portal-appearance");
+    }
+
+    #[tokio::test]
+    async fn launcher_and_clipboard_slots_are_always_populated() {
+        let launcher = assemble_launcher().await.expect("launcher slot");
+        assert_eq!(launcher.name(), "dde-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+
+        for session in [SessionType::Wayland, SessionType::X11] {
+            let clipboard = assemble_clipboard(session).expect("clipboard slot");
+            assert_eq!(clipboard.name(), "wl-x-clipboard");
+            assert_eq!(clipboard.component_type(), ComponentType::Clipboard);
+        }
+    }
+}

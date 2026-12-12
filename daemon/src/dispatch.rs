@@ -4868,4 +4868,1165 @@ mod tests {
             err.message
         );
     }
+
+    // ── 参数表 / 纯映射（脱离后端的分派契约） ──
+
+    fn op_pair(op: Option<Operation>) -> Option<(&'static str, PermissionLevel)> {
+        op.map(|op| (op.name(), op.level()))
+    }
+
+    #[test]
+    fn operation_tables_cover_window_kinds_and_management_boundary() {
+        // 统一门禁与判定查询同表：任一侧漏登记都会让操作绕过级别或查询失败。
+        assert_eq!(
+            op_pair(operation_for(method::INPUT_SEND, &None)),
+            Some(("input.send", PermissionLevel::L1))
+        );
+        assert_eq!(
+            op_pair(operation_for(method::MOUNT, &None)),
+            Some(("mount.mount", PermissionLevel::L4))
+        );
+        // `windows.op` 的级别随 op 细分：close 是 L2，其余写操作 L1。
+        for (kind, level) in [
+            ("close", PermissionLevel::L2),
+            ("focus", PermissionLevel::L1),
+            ("move", PermissionLevel::L1),
+            ("resize", PermissionLevel::L1),
+            ("minimize", PermissionLevel::L1),
+            ("restore", PermissionLevel::L1),
+        ] {
+            let params = Some(json!({ "op": kind }));
+            let op = operation_for(method::WINDOW_OP, &params).expect(kind);
+            assert_eq!(op.name(), format!("windows.{kind}"), "windows.op {kind}");
+            assert_eq!(op.level(), level, "windows.op {kind}");
+        }
+        // 缺 op / 非字符串 / 未登记 op：不猜级别，交给 handler 报 InvalidParams。
+        for params in [
+            Some(json!({})),
+            Some(json!({ "op": 3 })),
+            Some(json!({ "op": "bogus" })),
+        ] {
+            assert!(
+                operation_for(method::WINDOW_OP, &params).is_none(),
+                "{params:?}"
+            );
+        }
+        // 管理面豁免普通门禁；未知方法不产生操作。
+        assert!(operation_for(method::SECURITY_GRANT, &None).is_none());
+        assert!(operation_for("bogus.method", &None).is_none());
+
+        assert!(security_operation_for(method::SECURITY_GRANT));
+        assert!(security_operation_for(method::SECURITY_REVOKE));
+        assert!(!security_operation_for(method::SECURITY_STATUS));
+        assert!(!security_operation_for(method::INPUT_SEND));
+
+        assert!(check_management_permission("*").is_none());
+        let refusal = check_management_permission("agent-x").expect("named caller refused");
+        assert!(refusal.contains("agent-x"), "{refusal}");
+        assert!(refusal.contains("AGENT_SHELL_AGENT_ID"), "{refusal}");
+
+        // 表内方法名唯一：重复键会让 find 永远命中第一条、后一条静默失效。
+        let names: Vec<&str> = operation_levels().iter().map(|(m, _)| *m).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "duplicate method in operation table"
+        );
+    }
+
+    #[test]
+    fn operation_entry_resolves_registered_and_window_suboperations() {
+        assert_eq!(
+            op_pair(operation_entry("windows.close")),
+            Some(("windows.close", PermissionLevel::L2))
+        );
+        assert_eq!(
+            op_pair(operation_entry("windows.focus")),
+            Some(("windows.focus", PermissionLevel::L1))
+        );
+        assert!(
+            operation_entry("windows.bogus").is_none(),
+            "unregistered sub-operation must not guess a level"
+        );
+        assert_eq!(
+            op_pair(operation_entry(method::BRIGHTNESS_SET)),
+            Some((method::BRIGHTNESS_SET, PermissionLevel::L1))
+        );
+        assert!(operation_entry("bogus.operation").is_none());
+    }
+
+    #[test]
+    fn placeholder_table_matches_service_lookup_and_payload() {
+        for &(name, service) in PLACEHOLDER_SERVICES {
+            assert_eq!(placeholder_service(name), Some(service), "{name}");
+            let payload = not_implemented_payload(service);
+            assert_eq!(payload["status"], "not_implemented");
+            assert_eq!(payload["service"], service);
+        }
+        assert_eq!(placeholder_service("bogus.method"), None);
+        assert_eq!(
+            placeholder_service(method::DAEMON_PING),
+            None,
+            "implemented methods must not be placeholders"
+        );
+    }
+
+    #[test]
+    fn required_str_trims_and_rejects_bad_input() {
+        let params = json!({ "mime": "  text/html  " });
+        assert_eq!(required_str(&params, "mime").unwrap(), "text/html");
+        for (params, key) in [
+            (json!({}), "mime"),
+            (json!({ "mime": "   " }), "mime"),
+            (json!({ "mime": 3 }), "mime"),
+            (json!({ "mime": null }), "mime"),
+        ] {
+            let (code, msg) = required_str(&params, key).unwrap_err();
+            assert_eq!(code, RpcErrorCode::InvalidParams, "{params}");
+            assert!(msg.contains(key), "{msg}");
+        }
+    }
+
+    #[test]
+    fn error_mappers_split_unavailable_and_backend_failure() {
+        for mapper in [service_error, brightness_error] {
+            let (code, msg) = mapper(AgentShellError::BackendUnavailable("missing".into()));
+            assert_eq!(code, RpcErrorCode::BackendUnavailable);
+            assert_eq!(msg, "missing");
+            let (code, msg) = mapper(AgentShellError::Input("boom".into()));
+            assert_eq!(code, RpcErrorCode::BackendError);
+            assert!(msg.contains("boom"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn daemon_ping_payload_names_daemon_and_pid() {
+        let payload = daemon_ping_payload();
+        assert_eq!(payload["service"], "agent-shell-daemon");
+        assert_eq!(payload["pid"], std::process::id());
+    }
+
+    #[test]
+    fn parse_packages_and_package_result_report_shape() {
+        assert_eq!(
+            parse_packages(&json!(["nginx", "curl"])).unwrap(),
+            vec!["nginx".to_string(), "curl".to_string()]
+        );
+        for bad in [json!("nginx"), json!([1]), json!(["ok", 2])] {
+            let (code, _) = parse_packages(&bad).unwrap_err();
+            assert_eq!(code, RpcErrorCode::InvalidParams, "{bad}");
+        }
+        let parsed = parse_package_result(r#"{"job_id":"job-1","pm":"pacman"}"#)
+            .expect("valid rootd payload");
+        assert_eq!(parsed["job_id"], "job-1");
+        assert_eq!(parsed["pm"], "pacman");
+        let (code, msg) = parse_package_result("not json").unwrap_err();
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("parse"), "{msg}");
+    }
+
+    // ── IME / 会话 / 可选后端空槽 ──
+
+    #[tokio::test]
+    async fn ime_engine_commands_round_trip_and_validate() {
+        let mut d = test_daemon().await;
+        let list = dispatch(&mut d, &req(method::IME_ENGINE_LIST, None))
+            .await
+            .result
+            .expect("engine list");
+        let engines = list["engines"].as_array().expect("engines array");
+        assert!(engines.iter().any(|e| e == "libpinyin"), "{list}");
+
+        let current = dispatch(&mut d, &req(method::IME_ENGINE_CURRENT, None))
+            .await
+            .result
+            .expect("current engine");
+        assert!(current["engine"].is_null(), "fresh session has no engine");
+
+        let set = dispatch(
+            &mut d,
+            &req(
+                method::IME_ENGINE_SET,
+                Some(json!({ "engine": "libpinyin" })),
+            ),
+        )
+        .await
+        .result
+        .expect("set engine");
+        assert_eq!(set["set"], "libpinyin");
+        let current = dispatch(&mut d, &req(method::IME_ENGINE_CURRENT, None))
+            .await
+            .result
+            .expect("current engine");
+        assert_eq!(current["engine"], "libpinyin");
+
+        for params in [None, Some(json!({})), Some(json!({ "engine": 3 }))] {
+            let resp = dispatch(&mut d, &req(method::IME_ENGINE_SET, params)).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::InvalidParams as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ime_type_marks_ascii_verified_and_non_ascii_unverified() {
+        let mut d = test_daemon().await;
+        let ascii = dispatch(
+            &mut d,
+            &req(method::IME_TYPE, Some(json!({ "text": "hello" }))),
+        )
+        .await
+        .result
+        .expect("ascii type");
+        assert_eq!(ascii["committed"], "hello");
+        assert_eq!(ascii["verified"], true);
+
+        let cjk = dispatch(
+            &mut d,
+            &req(method::IME_TYPE, Some(json!({ "text": "你好" }))),
+        )
+        .await
+        .result
+        .expect("non-ascii type");
+        assert_eq!(cjk["committed"], "你好");
+        assert_eq!(cjk["verified"], false);
+
+        for params in [None, Some(json!({})), Some(json!({ "text": 3 }))] {
+            let resp = dispatch(&mut d, &req(method::IME_TYPE, params)).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::InvalidParams as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_sessions_lists_persisted_portal_sessions() {
+        use agent_shell_capture::TokenStore;
+        let mut d = test_daemon().await;
+        let empty = dispatch(&mut d, &req(method::DAEMON_SESSIONS, None))
+            .await
+            .result
+            .expect("sessions");
+        assert_eq!(empty["sessions"].as_array().expect("array").len(), 0);
+
+        d.portal_sessions
+            .save_restore_token(Some("restore-token-probe".into()));
+        let listed = dispatch(&mut d, &req(method::DAEMON_SESSIONS, None))
+            .await
+            .result
+            .expect("sessions");
+        let sessions = listed["sessions"].as_array().expect("array");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["kind"], "screencast");
+        assert_eq!(sessions[0]["restore_token"], "restore-token-probe");
+    }
+
+    #[tokio::test]
+    async fn daemon_status_reports_engine_and_subscriber_count() {
+        let mut d = test_daemon().await;
+        d.ime_session.set_engine("wubi");
+        let status = dispatch(&mut d, &req(method::DAEMON_STATUS, None))
+            .await
+            .result
+            .expect("status");
+        assert_eq!(status["ime_engine"], "wubi");
+        assert_eq!(status["subscribers"], 0);
+
+        let _ = dispatch(&mut d, &req(method::EVENTS_SUBSCRIBE, None)).await;
+        let status = dispatch(&mut d, &req(method::DAEMON_STATUS, None))
+            .await
+            .result
+            .expect("status");
+        assert_eq!(status["subscribers"], 1);
+    }
+
+    #[tokio::test]
+    async fn optional_service_backends_absent_report_backend_unavailable() {
+        let mut d = test_daemon().await;
+        d.mime = None;
+        d.bluetooth = None;
+        d.software = None;
+        d.peripherals = None;
+        d.shortcut = None;
+        d.systemd = None;
+        d.brightness = None;
+        for (method_name, params) in [
+            (method::MIME_DEFAULT_BROWSER, None),
+            (method::BLUETOOTH_LIST, None),
+            (method::FLATPAK_LIST, None),
+            (method::TOUCHPAD_STATUS, None),
+            (method::KBD_LAYOUT_LIST, None),
+            (
+                method::SHORTCUT_BIND,
+                Some(json!({ "combo": "meta+t", "action": "notify-send hi" })),
+            ),
+            (method::TIMER_LIST, None),
+            (method::TIMER_NEXT, Some(json!({ "name": "backup.timer" }))),
+            (method::BRIGHTNESS_GET, None),
+            (method::BRIGHTNESS_SET, Some(json!({ "value": 10 }))),
+        ] {
+            let resp = dispatch(&mut d, &req(method_name, params)).await;
+            let err = resp.error.expect("missing backend must fail");
+            assert_eq!(
+                err.code,
+                RpcErrorCode::BackendUnavailable as i32,
+                "{method_name}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_audit_without_params_returns_entry_array() {
+        let mut d = test_daemon().await;
+        let v = dispatch(&mut d, &req(method::SECURITY_AUDIT, None))
+            .await
+            .result
+            .expect("audit");
+        assert!(v["entries"].is_array());
+    }
+
+    // ── rootd 降级：参数校验与离线连接器 ──
+
+    #[tokio::test]
+    async fn rootd_handlers_validate_params_before_connecting() {
+        let mut d = test_daemon().await;
+        d.rootd_connect = offline_rootd_connector();
+        d.caller_id = "trusted".into();
+        d.security
+            .write_config()
+            .permissions
+            .allow
+            .insert("trusted".into(), vec![PermissionLevel::L4]);
+
+        for (method_name, params) in [
+            (
+                method::SERVICE_CONTROL,
+                Some(json!({ "unit": "nginx.service" })),
+            ),
+            (method::SERVICE_CONTROL, Some(json!({ "action": "start" }))),
+            (method::SYSTEM_LOG_VIEW, None),
+            (method::JOB_STATUS, Some(json!({}))),
+            (
+                method::MOUNT,
+                Some(json!({ "target": "/mnt", "fstype": "ext4" })),
+            ),
+            (
+                method::MOUNT,
+                Some(json!({ "device": "/dev/sda1", "fstype": "ext4" })),
+            ),
+            (
+                method::MOUNT,
+                Some(json!({ "device": "/dev/sda1", "target": "/mnt" })),
+            ),
+            (
+                method::MOUNT,
+                Some(
+                    json!({ "device": "/dev/sda1", "target": "/mnt", "fstype": "ext4", "options": "rw" }),
+                ),
+            ),
+            (method::UNMOUNT, Some(json!({}))),
+            (method::PACKAGE_REMOVE, Some(json!({ "packages": [1] }))),
+            (method::PACKAGE_UPDATE, Some(json!({ "packages": "all" }))),
+        ] {
+            let resp = dispatch(&mut d, &req(method_name, params)).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::InvalidParams as i32,
+                "{method_name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rootd_handlers_degrade_to_backend_unavailable_when_offline() {
+        let mut d = test_daemon().await;
+        d.rootd_connect = offline_rootd_connector();
+        d.caller_id = "trusted".into();
+        d.security
+            .write_config()
+            .permissions
+            .allow
+            .insert("trusted".into(), vec![PermissionLevel::L4]);
+
+        for (method_name, params) in [
+            (
+                method::SERVICE_CONTROL,
+                Some(json!({ "action": "start", "unit": "nginx.service" })),
+            ),
+            (
+                method::SYSTEM_LOG_VIEW,
+                Some(json!({ "filter": { "unit": "nginx" } })),
+            ),
+            (method::JOB_STATUS, Some(json!({ "job_id": "job-3" }))),
+            (
+                method::MOUNT,
+                Some(json!({
+                    "device": "/dev/sda1",
+                    "target": "/mnt",
+                    "fstype": "ext4",
+                    "options": ["rw", "noatime"],
+                })),
+            ),
+            (method::UNMOUNT, Some(json!({ "target": "/mnt" }))),
+            (
+                method::PACKAGE_REMOVE,
+                Some(json!({ "packages": ["nginx"] })),
+            ),
+            (
+                method::PACKAGE_UPDATE,
+                Some(json!({ "packages": ["nginx"] })),
+            ),
+            (method::PACKAGE_UPDATE, Some(json!({ "packages": [] }))),
+        ] {
+            let resp = dispatch(&mut d, &req(method_name, params)).await;
+            let err = resp.error.expect("offline rootd must degrade");
+            assert_eq!(
+                err.code,
+                RpcErrorCode::BackendUnavailable as i32,
+                "{method_name}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rootd_hello_offline_reports_not_installed() {
+        let mut d = test_daemon().await;
+        d.rootd_connect = offline_rootd_connector();
+        let v = dispatch(&mut d, &req(method::ROOTD_HELLO, None))
+            .await
+            .result
+            .expect("hello result");
+        assert_eq!(v["rootd_installed"], false);
+        assert!(v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("not installed")));
+    }
+
+    #[tokio::test]
+    async fn windows_list_rejects_empty_workspace_and_accepts_null() {
+        let mut d = test_daemon().await;
+        let resp = dispatch(
+            &mut d,
+            &req(method::WINDOWS_LIST, Some(json!({ "workspace": "" }))),
+        )
+        .await;
+        assert_eq!(
+            resp.error.expect("empty workspace").code,
+            RpcErrorCode::InvalidParams as i32
+        );
+        // 显式 null 与缺键同义：不按非法字符串拒绝（后端可用性另行判定）。
+        let resp = dispatch(
+            &mut d,
+            &req(method::WINDOWS_LIST, Some(json!({ "workspace": null }))),
+        )
+        .await;
+        if let Some(err) = resp.error {
+            assert_ne!(err.code, RpcErrorCode::InvalidParams as i32, "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn window_op_malformed_params_are_invalid_not_denied() {
+        let mut d = test_daemon().await;
+        for params in [
+            None,
+            Some(json!({})),
+            Some(json!({ "op": "bogus", "target": "w-1" })),
+            Some(json!({ "op": "focus" })),
+        ] {
+            let label = format!("{params:?}");
+            let resp = dispatch(&mut d, &req(method::WINDOW_OP, params)).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::InvalidParams as i32,
+                "{label}"
+            );
+        }
+    }
+
+    // ── 输入执行：fake 注入链证明四类操作直达 dispatcher ──
+
+    struct FakeInputService {
+        calls: std::sync::Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl agent_shell_input::InputService for FakeInputService {
+        fn name(&self) -> &'static str {
+            "fake-input"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn send_key(
+            &self,
+            combo: &agent_shell_core::types::KeyCombo,
+        ) -> agent_shell_core::error::Result<()> {
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            self.calls.lock().push(format!("key:{}", combo.keys.len()));
+            Ok(())
+        }
+        async fn type_text(
+            &self,
+            text: &str,
+            _delay_ms: u32,
+        ) -> agent_shell_core::error::Result<()> {
+            self.calls.lock().push(format!("text:{text}"));
+            Ok(())
+        }
+        async fn mouse_move(&self, x: i32, y: i32) -> agent_shell_core::error::Result<()> {
+            self.calls.lock().push(format!("move:{x},{y}"));
+            Ok(())
+        }
+        async fn mouse_click(
+            &self,
+            button: agent_shell_core::types::MouseButton,
+        ) -> agent_shell_core::error::Result<()> {
+            self.calls.lock().push(format!("click:{button:?}"));
+            Ok(())
+        }
+        async fn mouse_scroll(&self, dx: i32, dy: i32) -> agent_shell_core::error::Result<()> {
+            self.calls.lock().push(format!("scroll:{dx},{dy}"));
+            Ok(())
+        }
+    }
+
+    async fn fake_input_handle(
+        calls: std::sync::Arc<Mutex<Vec<String>>>,
+        delay: Duration,
+    ) -> agent_shell_input::InputComponentHandle {
+        agent_shell_input::InputComponentHandle::from_candidates(
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            vec![Box::new(FakeInputService { calls, delay })],
+        )
+        .await
+        .expect("fake input chain")
+    }
+
+    #[tokio::test]
+    async fn input_send_executes_key_type_click_and_scroll_on_backend() {
+        let mut d = test_daemon().await;
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        d.input = Some(fake_input_handle(std::sync::Arc::clone(&calls), Duration::ZERO).await);
+
+        for (payload, expected) in [
+            (
+                json!({ "kind": "key", "payload": { "combo": "ctrl+c" } }),
+                "key:1",
+            ),
+            (
+                json!({ "kind": "type_text", "payload": { "text": "hello" } }),
+                "text:hello",
+            ),
+            (
+                json!({ "kind": "click", "payload": { "button": "right", "at": [10, 20] } }),
+                "move:10,20",
+            ),
+            (
+                json!({ "kind": "scroll", "payload": { "dx": 3, "dy": -4 } }),
+                "scroll:3,-4",
+            ),
+        ] {
+            let resp = dispatch(&mut d, &req(method::INPUT_SEND, Some(payload))).await;
+            let v = resp
+                .result
+                .unwrap_or_else(|| panic!("input ok: {:?}", resp.error));
+            assert_eq!(v["backend"], "fake-input");
+            assert!(
+                calls.lock().iter().any(|call| call == expected),
+                "expected {expected}, got {:?}",
+                calls.lock()
+            );
+        }
+        // click --at 的 move 必须先于 click（两条注入各一次）。
+        let calls = calls.lock().clone();
+        let move_at = calls.iter().position(|c| c == "move:10,20").expect("move");
+        let click_at = calls
+            .iter()
+            .position(|c| c.starts_with("click:"))
+            .expect("click");
+        assert!(move_at < click_at, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn input_send_reports_budget_timeout_with_backend_name() {
+        let mut d = test_daemon().await;
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        d.input = Some(
+            fake_input_handle(std::sync::Arc::clone(&calls), Duration::from_millis(200)).await,
+        );
+        d.input_budget = Duration::from_millis(1);
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({ "kind": "key", "payload": { "combo": "ctrl+c" } })),
+            ),
+        )
+        .await;
+        let err = resp.error.expect("timeout must fail");
+        assert_eq!(err.code, RpcErrorCode::BackendError as i32);
+        assert!(
+            err.message.contains("did not complete within"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("fake-input"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a11y_status_returns_structured_probe_line() {
+        let mut d = test_daemon().await;
+        let v = dispatch(&mut d, &req(method::A11Y_STATUS, None))
+            .await
+            .result
+            .expect("a11y status");
+        let available = v["available"].as_bool().expect("available bool");
+        let detail = v["detail"].as_str().expect("detail string");
+        assert_eq!(available, detail.starts_with('✓'));
+        assert!(
+            detail.starts_with('✓') || detail.starts_with('⚠'),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a11y_query_without_backend_reports_backend_unavailable() {
+        let mut d = test_daemon().await;
+        d.a11y = None;
+        for params in [json!({ "role": "push button" }), json!({ "all": true })] {
+            let resp = dispatch(&mut d, &req(method::A11Y_QUERY, Some(params))).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::BackendUnavailable as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a11y_query_empty_filter_without_all_is_invalid_params() {
+        let mut d = test_daemon().await;
+        for params in [
+            Some(json!({})),
+            Some(json!({ "role": null, "name": null })),
+            Some(json!({ "all": false })),
+        ] {
+            let resp = dispatch(&mut d, &req(method::A11Y_QUERY, params)).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::InvalidParams as i32
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a11y_action_rejects_non_string_bus() {
+        let mut d = test_daemon().await;
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_ACTION, Some(json!({ "path": "/p", "bus": 3 }))),
+        )
+        .await;
+        assert_eq!(
+            resp.error.expect("error").code,
+            RpcErrorCode::InvalidParams as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn security_grant_and_revoke_validate_required_params() {
+        let mut d = test_daemon().await;
+        for (method_name, params) in [
+            (method::SECURITY_GRANT, Some(json!({}))),
+            (method::SECURITY_GRANT, Some(json!({ "agent_id": "a" }))),
+            (method::SECURITY_REVOKE, Some(json!({}))),
+            (method::SECURITY_REVOKE, None),
+        ] {
+            let resp = dispatch(&mut d, &req(method_name, params)).await;
+            assert_eq!(
+                resp.error.expect("error").code,
+                RpcErrorCode::InvalidParams as i32,
+                "{method_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_event_filter_absent_null_and_blank_mean_all() {
+        let event = event::DesktopEvent::WindowClosed {
+            id: test_window_id(),
+            source: event::EventSource::KWinWayland,
+            occurred_at: std::time::Instant::now(),
+        };
+        for request in [
+            req(method::EVENTS_REPLAY, None),
+            req(method::EVENTS_REPLAY, Some(json!({}))),
+            req(method::EVENTS_REPLAY, Some(json!({ "filter": null }))),
+            req(method::EVENTS_REPLAY, Some(json!({ "filter": "  " }))),
+        ] {
+            let filter = parse_event_filter(&request).expect("all filter");
+            assert!(filter.matches(&event), "{request:?}");
+        }
+    }
+
+    // ── 合成器在槽：doctor / windows / workspaces 的成功路径 ──
+
+    struct InlineCompositor {
+        windows: std::sync::Mutex<Vec<WindowInfo>>,
+        workspaces: Vec<WorkspaceInfo>,
+        operations: Mutex<Vec<String>>,
+    }
+
+    impl InlineCompositor {
+        fn new() -> Self {
+            use agent_shell_core::types::{DesktopEnvironment, WorkspaceId};
+            let mut w = win("w-1", "Editor — Kate", "kate");
+            w.workspace_id = Some(WorkspaceId {
+                native_id: "1".into(),
+                de_type: DesktopEnvironment::KDE,
+            });
+            Self {
+                windows: std::sync::Mutex::new(vec![w, win("w-2", "Terminal", "konsole")]),
+                workspaces: vec![
+                    WorkspaceInfo {
+                        id: WorkspaceId {
+                            native_id: "1".into(),
+                            de_type: DesktopEnvironment::KDE,
+                        },
+                        name: "桌面 1".into(),
+                        number: 1,
+                        is_active: true,
+                        monitor_ids: vec![],
+                        window_ids: vec![],
+                    },
+                    WorkspaceInfo {
+                        id: WorkspaceId {
+                            native_id: "2".into(),
+                            de_type: DesktopEnvironment::KDE,
+                        },
+                        name: "桌面 2".into(),
+                        number: 2,
+                        is_active: false,
+                        monitor_ids: vec![],
+                        window_ids: vec![],
+                    },
+                ],
+                operations: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, value: String) {
+            self.operations.lock().push(value);
+        }
+    }
+
+    #[async_trait]
+    impl agent_shell_core::component::DesktopComponent for InlineCompositor {
+        fn name(&self) -> &'static str {
+            "inline-compositor"
+        }
+        fn component_type(&self) -> agent_shell_core::component::ComponentType {
+            agent_shell_core::component::ComponentType::Compositor
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn health(&self) -> ComponentHealth {
+            ComponentHealth::Healthy
+        }
+    }
+
+    #[async_trait]
+    impl agent_shell_core::component::CompositorComponent for InlineCompositor {
+        fn capabilities(&self) -> agent_shell_core::component::BackendCapabilities {
+            agent_shell_core::component::BackendCapabilities {
+                window_management: true,
+                workspace_management: true,
+                window_events: true,
+                ..Default::default()
+            }
+        }
+
+        async fn list_windows(&self) -> agent_shell_core::error::Result<Vec<WindowInfo>> {
+            Ok(self.windows.lock().unwrap().clone())
+        }
+
+        async fn get_active_window(&self) -> agent_shell_core::error::Result<Option<WindowInfo>> {
+            Ok(self.windows.lock().unwrap().first().cloned())
+        }
+        async fn focus_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("focus:{}", id.native_id));
+            Ok(())
+        }
+        async fn move_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            x: i32,
+            y: i32,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("move:{}:{x},{y}", id.native_id));
+            Ok(())
+        }
+        async fn resize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            w: i32,
+            h: i32,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("resize:{}:{w}x{h}", id.native_id));
+            Ok(())
+        }
+        async fn minimize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("minimize:{}", id.native_id));
+            Ok(())
+        }
+        async fn unminimize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("restore:{}", id.native_id));
+            Ok(())
+        }
+        async fn maximize_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("maximize:{}", id.native_id));
+            Ok(())
+        }
+        async fn close_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("close:{}", id.native_id));
+            Ok(())
+        }
+        async fn set_window_geometry(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            geo: agent_shell_core::types::Rect,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!(
+                "geometry:{}:{}x{}",
+                id.native_id, geo.width, geo.height
+            ));
+            Ok(())
+        }
+        async fn get_window_info(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<WindowInfo> {
+            self.windows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|w| w.id.native_id == id.native_id)
+                .cloned()
+                .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
+        }
+        async fn list_workspaces(&self) -> agent_shell_core::error::Result<Vec<WorkspaceInfo>> {
+            Ok(self.workspaces.clone())
+        }
+        async fn activate_workspace(
+            &self,
+            id: &agent_shell_core::types::WorkspaceId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("workspace:{}", id.native_id));
+            Ok(())
+        }
+        async fn move_window_to_workspace(
+            &self,
+            wid: &agent_shell_core::types::WindowId,
+            ws: &agent_shell_core::types::WorkspaceId,
+        ) -> agent_shell_core::error::Result<()> {
+            self.record(format!("move-workspace:{}:{}", wid.native_id, ws.native_id));
+            Ok(())
+        }
+        async fn list_monitors(
+            &self,
+        ) -> agent_shell_core::error::Result<Vec<agent_shell_core::types::MonitorInfo>> {
+            Ok(Vec::new())
+        }
+        async fn subscribe(
+            &self,
+        ) -> agent_shell_core::error::Result<Box<dyn agent_shell_core::event::EventStream>>
+        {
+            Err(AgentShellError::NotImplemented("no stream".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn compositor_backed_dispatch_paths_cover_doctor_windows_and_workspaces() {
+        let mut d = test_daemon().await;
+        let compositor = std::sync::Arc::new(InlineCompositor::new());
+        d.install_acceptance_compositor(
+            compositor.clone(),
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            event::EventSource::KWinWayland,
+        );
+
+        // doctor / info 走就绪分支。
+        let doctor = dispatch(&mut d, &req(method::DOCTOR, None))
+            .await
+            .result
+            .expect("doctor");
+        let lines = doctor["lines"].as_array().expect("lines");
+        assert!(
+            lines.iter().any(|line| line.as_str().is_some_and(|l| {
+                l.starts_with("✓ 合成器") && l.contains("inline-compositor")
+            })),
+            "doctor must report the assembled backend: {lines:?}"
+        );
+        let info = dispatch(&mut d, &req(method::INFO, None))
+            .await
+            .result
+            .expect("info");
+        assert_eq!(info["backend"], "inline-compositor");
+        assert_eq!(info["capabilities"][0][0], "window_management");
+
+        // windows.list：过滤 + 工作区过滤都作用于真实缓存。
+        let listed = dispatch(
+            &mut d,
+            &req(
+                method::WINDOWS_LIST,
+                Some(json!({ "filter": "Editor", "match": "substring" })),
+            ),
+        )
+        .await
+        .result
+        .expect("windows list");
+        let windows = listed["windows"].as_array().expect("windows");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["native_id"], "w-1");
+        assert_eq!(windows[0]["workspace"], "1");
+        let listed = dispatch(
+            &mut d,
+            &req(method::WINDOWS_LIST, Some(json!({ "workspace": "2" }))),
+        )
+        .await
+        .result
+        .expect("workspace filter");
+        assert_eq!(listed["windows"].as_array().expect("windows").len(), 0);
+
+        // window.info / windows.op。
+        let info = dispatch(
+            &mut d,
+            &req(method::WINDOW_INFO, Some(json!({ "target": "w-2" }))),
+        )
+        .await
+        .result
+        .expect("window info");
+        assert_eq!(info["title"], "Terminal");
+        let missing = dispatch(
+            &mut d,
+            &req(method::WINDOW_INFO, Some(json!({ "target": "missing" }))),
+        )
+        .await;
+        assert_eq!(
+            missing.error.expect("missing window").code,
+            RpcErrorCode::NotFound as i32
+        );
+        let op = dispatch(
+            &mut d,
+            &req(
+                method::WINDOW_OP,
+                Some(json!({ "op": "focus", "target": "w-1" })),
+            ),
+        )
+        .await;
+        let v = op.result.expect("window op");
+        assert_eq!(v["ok"], true);
+        assert!(compositor
+            .operations
+            .lock()
+            .iter()
+            .any(|op| op == "focus:w-1"));
+        let missing = dispatch(
+            &mut d,
+            &req(
+                method::WINDOW_OP,
+                Some(json!({ "op": "close", "target": "missing" })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            missing.error.expect("missing window").code,
+            RpcErrorCode::NotFound as i32
+        );
+
+        // workspaces.list / workspace.switch。
+        let list = dispatch(&mut d, &req(method::WORKSPACES_LIST, None))
+            .await
+            .result
+            .expect("workspaces");
+        assert_eq!(list["workspaces"].as_array().expect("workspaces").len(), 2);
+        let switched = dispatch(
+            &mut d,
+            &req(method::WORKSPACE_SWITCH, Some(json!({ "id": "2" }))),
+        )
+        .await
+        .result
+        .expect("switch");
+        assert_eq!(switched["ok"], true);
+        assert!(compositor
+            .operations
+            .lock()
+            .iter()
+            .any(|op| op == "workspace:2"));
+        let missing = dispatch(
+            &mut d,
+            &req(method::WORKSPACE_SWITCH, Some(json!({ "id": "9" }))),
+        )
+        .await;
+        assert_eq!(
+            missing.error.expect("missing workspace").code,
+            RpcErrorCode::NotFound as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_capture_validates_wait_bounds_before_backend() {
+        let mut d = test_daemon().await;
+        for wait_ms in [
+            agent_shell_rpc::MIN_CAPTURE_WAIT_MS - 1,
+            agent_shell_rpc::MAX_CAPTURE_WAIT_MS + 1,
+        ] {
+            let resp = dispatch(
+                &mut d,
+                &req(
+                    method::SCREENSHOT_CAPTURE,
+                    Some(json!({
+                        "output_path": "/tmp/never-written.ppm",
+                        "wait_ms": wait_ms,
+                    })),
+                ),
+            )
+            .await;
+            let err = resp.error.expect("out-of-range wait must fail");
+            assert_eq!(err.code, RpcErrorCode::InvalidParams as i32);
+            assert!(err.message.contains("wait_ms"), "{}", err.message);
+        }
+    }
+
+    struct PathFailingA11y {
+        click_error: Option<AgentShellError>,
+    }
+
+    fn error_clone(error: &AgentShellError) -> AgentShellError {
+        match error {
+            AgentShellError::WindowNotFound(m) => AgentShellError::WindowNotFound(m.clone()),
+            AgentShellError::BackendUnavailable(m) => {
+                AgentShellError::BackendUnavailable(m.clone())
+            }
+            AgentShellError::Permission(m) => AgentShellError::Permission(m.clone()),
+            other => AgentShellError::Input(other.to_string()),
+        }
+    }
+
+    #[async_trait]
+    impl A11yOps for PathFailingA11y {
+        async fn locate(
+            &self,
+            _target: &SemanticTarget,
+        ) -> agent_shell_core::error::Result<Vec<ElementNode>> {
+            Ok(Vec::new())
+        }
+
+        async fn locate_by_path(
+            &self,
+            _bus: Option<&str>,
+            path: &str,
+        ) -> agent_shell_core::error::Result<ElementNode> {
+            if path.contains("missing") {
+                return Err(AgentShellError::WindowNotFound("no such element".into()));
+            }
+            Ok(ElementNode {
+                bus_name: ":1.test".into(),
+                path: path.into(),
+                name: "button".into(),
+                role: AtspiRole {
+                    code: 43,
+                    name: "push button".into(),
+                },
+                states: AtspiState(0),
+            })
+        }
+
+        async fn click(
+            &self,
+            _element: &ElementNode,
+            _pointer: &dyn agent_shell_a11y::PointerInput,
+        ) -> agent_shell_core::error::Result<()> {
+            match &self.click_error {
+                Some(error) => Err(error_clone(error)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a11y_action_maps_locate_and_click_errors() {
+        let mut d = test_daemon().await;
+        d.a11y = Some(std::sync::Arc::new(PathFailingA11y {
+            click_error: Some(AgentShellError::Permission("denied".into())),
+        }));
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_ACTION, Some(json!({ "path": "/missing" }))),
+        )
+        .await;
+        let err = resp.error.expect("locate failure");
+        assert_eq!(err.code, RpcErrorCode::NotFound as i32);
+        assert!(err.message.contains("no such element"), "{}", err.message);
+
+        let resp = dispatch(
+            &mut d,
+            &req(method::A11Y_ACTION, Some(json!({ "path": "/button" }))),
+        )
+        .await;
+        let err = resp.error.expect("click failure");
+        assert_eq!(err.code, RpcErrorCode::Denied as i32);
+        assert!(err.message.contains("denied"), "{}", err.message);
+    }
+
+    #[test]
+    fn extension_doctor_status_distinguishes_registration_and_enablement() {
+        use agent_shell_compositor_mutter::install::EnableProbe;
+        // 已注册但未 user-enabled：下次会话不会加载。
+        let line = extension_doctor_status(true, &EnableProbe::Disabled, &Ok(()));
+        assert!(line.starts_with('⚠'), "{line}");
+        assert!(line.contains("not user-enabled"), "{line}");
+        assert!(line.contains("extension enable"), "{line}");
+        // 已注册且可读启用位为 enabled：就绪。
+        let line = extension_doctor_status(true, &EnableProbe::Enabled, &Ok(()));
+        assert!(line.starts_with('✓'), "{line}");
+        // 已注册但启用位不可读：注册事实成立，按已启用渲染（不与未启用混淆）。
+        let line = extension_doctor_status(
+            true,
+            &EnableProbe::Unreachable("dconf timeout".into()),
+            &Ok(()),
+        );
+        assert!(line.starts_with('✓'), "{line}");
+        assert!(line.contains("installed, enabled, registered"), "{line}");
+        // 未注册且未启用：只给 enable 指引，不误报会话装载问题。
+        let line =
+            extension_doctor_status(true, &EnableProbe::Disabled, &Err("not registered".into()));
+        assert!(line.starts_with('⚠'), "{line}");
+        assert!(line.contains("installed but not enabled"), "{line}");
+        assert!(!line.contains("not loaded in this GNOME session"), "{line}");
+    }
 }

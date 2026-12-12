@@ -212,3 +212,296 @@ async fn assemble_input(de: DesktopEnvironment) -> Option<Box<dyn InputComponent
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_shell_core::component::ComponentType;
+    use std::ffi::OsString;
+    use std::io::Read as _;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// `Connection::session()`/`Connection::system()` 读进程环境；本模块用例串行化
+    /// 环境切换，避免并行用例互相看到半切换的环境。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const ENV_KEYS: &[&str] = &[
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "SWAYSOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "AT_SPI_BUS_ADDRESS",
+    ];
+
+    /// 不存在的 unix socket：zbus 连接立即失败（无 display / 无服务场景）。
+    const DEAD_BUS: &str = "unix:path=/nonexistent/agent-shell-generic-test-bus";
+
+    struct EnvSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvSandbox {
+        fn clean() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let saved: Vec<(&'static str, Option<OsString>)> = ENV_KEYS
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            for key in ENV_KEYS {
+                std::env::remove_var(key);
+            }
+            Self { _lock: lock, saved }
+        }
+
+        fn point_at(&mut self, bus_addr: &str) {
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", bus_addr);
+            std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", bus_addr);
+        }
+    }
+
+    impl Drop for EnvSandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 私有 session bus（不依赖测试机的真实总线）。
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        socket: Option<PathBuf>,
+    }
+
+    impl TestBus {
+        fn start() -> Option<Self> {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut stdout = child.stdout.take()?;
+            let mut bytes = Vec::new();
+            let mut byte = [0u8; 1];
+            while let Ok(1) = stdout.read(&mut byte) {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                bytes.push(byte[0]);
+            }
+            let addr = String::from_utf8(bytes).ok()?.trim().to_string();
+            if !addr.starts_with("unix:") {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            let socket = addr
+                .strip_prefix("unix:path=")
+                .map(|rest| PathBuf::from(rest.split(',').next().unwrap_or(rest)));
+            Some(Self {
+                addr,
+                child,
+                socket,
+            })
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(socket) = &self.socket {
+                let _ = std::fs::remove_file(socket);
+            }
+        }
+    }
+
+    /// `dbus-daemon` 缺失时跳过的可见记录（CI 容器可能精简掉 dbus 工具）。
+    macro_rules! require_bus {
+        () => {
+            match TestBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn x11_backend_without_display_or_session_bus_leaves_de_slots_empty() {
+        let mut env = EnvSandbox::clean();
+        env.point_at(DEAD_BUS);
+
+        let registry = X11Backend::new()
+            .assemble()
+            .await
+            .expect("X11 fallback assembles without a desktop");
+
+        assert!(registry.compositor.is_none(), "no DISPLAY → no compositor");
+        assert!(
+            registry.notification.is_none(),
+            "no session bus → freedesktop notification slot empty"
+        );
+        assert!(registry.power.is_none(), "no system bus → power slot empty");
+        assert!(
+            registry.appearance.is_none(),
+            "X11Generic has no DE appearance"
+        );
+        assert!(registry.launcher.is_none(), "X11Generic has no DE launcher");
+        assert!(
+            registry.capture.is_none(),
+            "no portal and no X11 → capture empty"
+        );
+        assert!(registry.a11y.is_none(), "no AT-SPI service → a11y empty");
+        assert!(registry.display_layout.is_none());
+        assert!(
+            registry.init_system.is_none(),
+            "no system bus → systemd empty"
+        );
+        assert!(
+            registry.session_manager.is_none(),
+            "no system bus → logind empty"
+        );
+
+        let clipboard = registry
+            .component(ComponentType::Clipboard)
+            .expect("X11 clipboard is always assembled");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert_eq!(clipboard.component_type(), ComponentType::Clipboard);
+        assert!(clipboard.is_available());
+    }
+
+    #[tokio::test]
+    async fn wlr_backend_without_wayland_or_session_bus_keeps_launcher_and_clipboard() {
+        let mut env = EnvSandbox::clean();
+        env.point_at(DEAD_BUS);
+
+        let registry = WlrWaylandBackend::new()
+            .assemble()
+            .await
+            .expect("wlr fallback assembles without a compositor");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no WAYLAND_DISPLAY → no compositor"
+        );
+        assert!(
+            registry.notification.is_none(),
+            "portal notification needs a session bus"
+        );
+        assert!(
+            registry.appearance.is_none(),
+            "portal appearance needs a session bus"
+        );
+        assert!(registry.power.is_none());
+        assert!(registry.capture.is_none());
+        assert!(registry.a11y.is_none());
+        assert!(registry.display_layout.is_none());
+        assert!(registry.init_system.is_none());
+        assert!(registry.session_manager.is_none());
+
+        let launcher = registry
+            .component(ComponentType::Launcher)
+            .expect("desktop-file launcher needs no bus");
+        assert_eq!(launcher.name(), "desktop-file-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert!(launcher.is_available());
+
+        let clipboard = registry
+            .component(ComponentType::Clipboard)
+            .expect("Wayland clipboard is always assembled");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert!(clipboard.is_available());
+    }
+
+    #[tokio::test]
+    async fn x11_backend_with_session_bus_wires_freedesktop_notification_and_system_services() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+
+        let registry = X11Backend::new()
+            .assemble()
+            .await
+            .expect("X11 fallback assembles against a reachable bus");
+
+        assert!(
+            registry.compositor.is_none(),
+            "bus presence does not fake a display"
+        );
+        assert!(registry.appearance.is_none());
+        assert!(registry.launcher.is_none());
+
+        let notification = registry
+            .component(ComponentType::Notification)
+            .expect("freedesktop notification needs only a session bus");
+        assert_eq!(notification.name(), "freedesktop-notification");
+        assert_eq!(notification.component_type(), ComponentType::Notification);
+
+        let power = registry
+            .component(ComponentType::Power)
+            .expect("UPower connects to the (private) system bus");
+        assert_eq!(power.name(), "upower-power");
+        assert_eq!(power.component_type(), ComponentType::Power);
+
+        let init = registry
+            .component(ComponentType::InitSystem)
+            .expect("systemd connects to the (private) system bus");
+        assert_eq!(init.name(), "systemd");
+        assert_eq!(init.component_type(), ComponentType::InitSystem);
+
+        let session = registry
+            .component(ComponentType::SessionManager)
+            .expect("logind connects to the (private) system bus");
+        assert_eq!(session.name(), "logind");
+        assert_eq!(session.component_type(), ComponentType::SessionManager);
+    }
+
+    #[tokio::test]
+    async fn wlr_backend_with_session_bus_wires_portal_notification_and_appearance() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+
+        let registry = WlrWaylandBackend::new()
+            .assemble()
+            .await
+            .expect("wlr fallback assembles against a reachable bus");
+
+        assert!(registry.compositor.is_none());
+        let notification = registry
+            .component(ComponentType::Notification)
+            .expect("portal notification needs only a session bus");
+        assert_eq!(notification.name(), "portal-notification");
+        assert_eq!(notification.component_type(), ComponentType::Notification);
+
+        let appearance = registry
+            .component(ComponentType::Appearance)
+            .expect("portal appearance needs only a session bus");
+        assert_eq!(appearance.name(), "portal-appearance");
+        assert_eq!(appearance.component_type(), ComponentType::Appearance);
+
+        let launcher = registry
+            .component(ComponentType::Launcher)
+            .expect("desktop-file launcher is unconditional");
+        assert_eq!(launcher.name(), "desktop-file-launcher");
+
+        let clipboard = registry
+            .component(ComponentType::Clipboard)
+            .expect("Wayland clipboard is unconditional");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert!(clipboard.is_available());
+    }
+}

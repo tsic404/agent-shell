@@ -127,3 +127,230 @@ async fn assemble_input(de: DesktopEnvironment) -> Option<Box<dyn InputComponent
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_shell_core::component::ComponentType;
+    use std::ffi::OsString;
+    use std::io::Read as _;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const ENV_KEYS: &[&str] = &[
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "SWAYSOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "AT_SPI_BUS_ADDRESS",
+    ];
+
+    const DEAD_BUS: &str = "unix:path=/nonexistent/agent-shell-hyprland-test-bus";
+
+    struct EnvSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvSandbox {
+        fn clean() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let saved: Vec<(&'static str, Option<OsString>)> = ENV_KEYS
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            for key in ENV_KEYS {
+                std::env::remove_var(key);
+            }
+            Self { _lock: lock, saved }
+        }
+
+        fn point_at(&mut self, bus_addr: &str) {
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", bus_addr);
+            std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", bus_addr);
+        }
+    }
+
+    impl Drop for EnvSandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        socket: Option<PathBuf>,
+    }
+
+    impl TestBus {
+        fn start() -> Option<Self> {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut stdout = child.stdout.take()?;
+            let mut bytes = Vec::new();
+            let mut byte = [0u8; 1];
+            while let Ok(1) = stdout.read(&mut byte) {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                bytes.push(byte[0]);
+            }
+            let addr = String::from_utf8(bytes).ok()?.trim().to_string();
+            if !addr.starts_with("unix:") {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            let socket = addr
+                .strip_prefix("unix:path=")
+                .map(|rest| PathBuf::from(rest.split(',').next().unwrap_or(rest)));
+            Some(Self {
+                addr,
+                child,
+                socket,
+            })
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(socket) = &self.socket {
+                let _ = std::fs::remove_file(socket);
+            }
+        }
+    }
+
+    macro_rules! require_bus {
+        () => {
+            match TestBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[tokio::test]
+    async fn assembly_without_wayland_or_bus_leaves_compositor_and_services_empty() {
+        let mut env = EnvSandbox::clean();
+        env.point_at(DEAD_BUS);
+
+        let registry = HyprlandBackend::new()
+            .assemble()
+            .await
+            .expect("Hyprland assembler must not fail without a compositor");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no WAYLAND_DISPLAY → no compositor"
+        );
+        assert!(registry.power.is_none(), "no system bus → power slot empty");
+        assert!(
+            registry.notification.is_none(),
+            "portal notification needs a session bus"
+        );
+        assert!(
+            registry.appearance.is_none(),
+            "portal appearance needs a session bus"
+        );
+        assert!(
+            registry.capture.is_none(),
+            "no portal and no display → capture empty"
+        );
+        assert!(registry.a11y.is_none());
+        assert!(registry.display_layout.is_none());
+        assert!(registry.init_system.is_none());
+        assert!(registry.session_manager.is_none());
+
+        let launcher = registry
+            .component(ComponentType::Launcher)
+            .expect("desktop-file launcher needs no bus");
+        assert_eq!(launcher.name(), "desktop-file-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+
+        let clipboard = registry
+            .component(ComponentType::Clipboard)
+            .expect("Wayland clipboard is unconditional");
+        assert_eq!(clipboard.name(), "wl-x-clipboard");
+        assert!(clipboard.is_available());
+    }
+
+    #[tokio::test]
+    async fn assembly_with_session_bus_wires_portal_services_and_system_slots() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+
+        let registry = HyprlandBackend::new()
+            .assemble()
+            .await
+            .expect("Hyprland assembler works against a reachable bus");
+
+        assert!(
+            registry.compositor.is_none(),
+            "bus presence does not fake a display"
+        );
+
+        let notification = registry
+            .component(ComponentType::Notification)
+            .expect("portal notification needs only a session bus");
+        assert_eq!(notification.name(), "portal-notification");
+        assert_eq!(notification.component_type(), ComponentType::Notification);
+
+        let appearance = registry
+            .component(ComponentType::Appearance)
+            .expect("portal appearance needs only a session bus");
+        assert_eq!(appearance.name(), "portal-appearance");
+        assert_eq!(appearance.component_type(), ComponentType::Appearance);
+
+        assert_eq!(
+            registry
+                .component(ComponentType::Launcher)
+                .map(|c| c.name()),
+            Some("desktop-file-launcher")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Clipboard)
+                .map(|c| c.name()),
+            Some("wl-x-clipboard")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Power)
+                .map(|c| (c.name(), c.component_type())),
+            Some(("upower-power", ComponentType::Power))
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::InitSystem)
+                .map(|c| (c.name(), c.component_type())),
+            Some(("systemd", ComponentType::InitSystem))
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::SessionManager)
+                .map(|c| (c.name(), c.component_type())),
+            Some(("logind", ComponentType::SessionManager))
+        );
+    }
+}

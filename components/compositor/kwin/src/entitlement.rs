@@ -174,6 +174,7 @@ mod tests {
 
     #[test]
     fn granted_when_exec_matches_and_interface_declared() {
+        crate::dbus_bridge::tests::ensure_writable_tmpdir();
         let tmp = tempfile::tempdir().expect("tempdir");
         let exe = tmp.path().join("agent-shell-daemon");
         std::fs::write(&exe, b"#!/bin/sh\n").expect("write exe");
@@ -201,6 +202,7 @@ mod tests {
     fn missing_interface_and_missing_entry_are_distinguished() {
         // 「有匹配条目但未声明接口」与「没有匹配条目」是两种修复动作：
         // 前者改条目，后者要新增条目（KWin 匹配 Exec 与 /proc/<pid>/exe）。
+        crate::dbus_bridge::tests::ensure_writable_tmpdir();
         let tmp = tempfile::tempdir().expect("tempdir");
         let exe = tmp.path().join("agent-shell-daemon");
         std::fs::write(&exe, b"#!/bin/sh\n").expect("write exe");

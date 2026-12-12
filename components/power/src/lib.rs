@@ -207,3 +207,504 @@ impl<T> MapErrDbus<T> for zbus::Result<T> {
         self.map_err(|e| AgentShellError::DBus(format!("UPower {what}: {e}")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试临时根目录：优先 TMPDIR；若被配额限制则退到 /dev/shm（Unix socket
+    /// 路径长度敏感），最后退到构建目录旁的持久目录。
+    fn scratch_root() -> std::path::PathBuf {
+        fn writable(dir: &std::path::Path) -> bool {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let probe = dir.join(format!(
+                ".agent-shell-probe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::write(&probe, b"probe") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        if let Some(root) = std::env::var_os("AGENT_SHELL_TEST_TMP") {
+            let root = std::path::PathBuf::from(root);
+            std::fs::create_dir_all(&root).expect("create AGENT_SHELL_TEST_TMP");
+            return root;
+        }
+        let shm = std::path::PathBuf::from("/dev/shm/agent-shell-tests");
+        if std::fs::create_dir_all(&shm).is_ok() && writable(&shm) {
+            return shm;
+        }
+        let tmp = std::env::temp_dir();
+        if writable(&tmp) {
+            return tmp;
+        }
+        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/agent-shell-test-tmp");
+        std::fs::create_dir_all(&fallback).expect("create fallback scratch root");
+        fallback
+    }
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::process::Stdio;
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = scratch_root().join(format!(
+                "agent-shell-power-bus-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create private bus dir");
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address=unix:path={}", dir.join("bus").display()))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for power tests");
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("piped stdout"))
+                .read_line(&mut line)
+                .expect("read private bus address");
+            let addr = line.trim().to_string();
+            assert!(
+                addr.starts_with("unix:path="),
+                "unexpected address: {addr:?}"
+            );
+            Self { addr, child, dir }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn claim(server: &zbus::Connection, name: &str) {
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(name.to_string()).expect("valid well-known name");
+        server.request_name(name).await.expect("claim bus name");
+    }
+
+    fn component(conn: zbus::Connection) -> UPowerComponent {
+        UPowerComponent {
+            conn,
+            available: true,
+        }
+    }
+
+    const UPOWER_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
+    const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+
+    struct FakeUpower {
+        is_present: bool,
+        state: u32,
+        time_to_empty: i64,
+        time_to_full: i64,
+        percentage: f64,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.UPower.Device")]
+    impl FakeUpower {
+        #[zbus(property, name = "IsPresent")]
+        fn is_present(&self) -> bool {
+            self.is_present
+        }
+
+        #[zbus(property, name = "State")]
+        fn state(&self) -> u32 {
+            self.state
+        }
+
+        #[zbus(property, name = "TimeToEmpty")]
+        fn time_to_empty(&self) -> i64 {
+            self.time_to_empty
+        }
+
+        #[zbus(property, name = "TimeToFull")]
+        fn time_to_full(&self) -> i64 {
+            self.time_to_full
+        }
+
+        #[zbus(property, name = "Percentage")]
+        fn percentage(&self) -> f64 {
+            self.percentage
+        }
+    }
+
+    /// 缺 Percentage 属性：验证属性读取错误被映射为 DBus 变体。
+    struct FakeUpowerNoPercentage {
+        is_present: bool,
+        state: u32,
+        time_to_empty: i64,
+        time_to_full: i64,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.UPower.Device")]
+    impl FakeUpowerNoPercentage {
+        #[zbus(property, name = "IsPresent")]
+        fn is_present(&self) -> bool {
+            self.is_present
+        }
+
+        #[zbus(property, name = "State")]
+        fn state(&self) -> u32 {
+            self.state
+        }
+
+        #[zbus(property, name = "TimeToEmpty")]
+        fn time_to_empty(&self) -> i64 {
+            self.time_to_empty
+        }
+
+        #[zbus(property, name = "TimeToFull")]
+        fn time_to_full(&self) -> i64 {
+            self.time_to_full
+        }
+    }
+
+    struct FakeLogin1 {
+        calls: Arc<Mutex<Vec<(&'static str, bool)>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl FakeLogin1 {
+        fn suspend(&self, interactive: bool) {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(("Suspend", interactive));
+        }
+
+        fn hibernate(&self, interactive: bool) {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(("Hibernate", interactive));
+        }
+
+        fn power_off(&self, interactive: bool) {
+            self.calls
+                .lock()
+                .expect("calls mutex")
+                .push(("PowerOff", interactive));
+        }
+
+        fn can_suspend(&self) -> String {
+            "yes".to_string()
+        }
+
+        fn can_hibernate(&self) -> String {
+            "no".to_string()
+        }
+    }
+
+    async fn upower_server(bus: &TestBus, device: FakeUpower) -> zbus::Connection {
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(UPOWER_PATH, device)
+            .await
+            .expect("register UPower display device");
+        claim(&server, "org.freedesktop.UPower").await;
+        server
+    }
+
+    async fn login1_server(
+        bus: &TestBus,
+    ) -> (zbus::Connection, Arc<Mutex<Vec<(&'static str, bool)>>>) {
+        let server = bus.connect().await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        server
+            .object_server()
+            .at(
+                LOGIN1_PATH,
+                FakeLogin1 {
+                    calls: calls.clone(),
+                },
+            )
+            .await
+            .expect("register login1 manager");
+        claim(&server, "org.freedesktop.login1").await;
+        (server, calls)
+    }
+
+    #[tokio::test]
+    async fn battery_status_maps_charging_device() {
+        let bus = TestBus::start();
+        let _server = upower_server(
+            &bus,
+            FakeUpower {
+                is_present: true,
+                state: 1,
+                time_to_empty: 0,
+                time_to_full: 7200,
+                percentage: 87.5,
+            },
+        )
+        .await;
+        let component = component(bus.connect().await);
+        assert!(component.is_available());
+        assert_eq!(component.name(), "upower-power");
+        assert!(matches!(component.component_type(), ComponentType::Power));
+        let battery = component.get_battery_status().await.expect("battery");
+        assert!(battery.is_present);
+        assert!((battery.percentage - 87.5).abs() < f64::EPSILON);
+        assert!(battery.charging, "state 1 means charging");
+        assert_eq!(battery.time_to_empty, None);
+        assert_eq!(battery.time_to_full, Some(7200));
+    }
+
+    #[tokio::test]
+    async fn battery_status_maps_discharging_device() {
+        let bus = TestBus::start();
+        let _server = upower_server(
+            &bus,
+            FakeUpower {
+                is_present: true,
+                state: 2,
+                time_to_empty: 3600,
+                time_to_full: 0,
+                percentage: 40.0,
+            },
+        )
+        .await;
+        let component = component(bus.connect().await);
+        let battery = component.get_battery_status().await.expect("battery");
+        assert!(!battery.charging, "state 2 means discharging");
+        assert_eq!(battery.time_to_empty, Some(3600));
+        assert_eq!(battery.time_to_full, None);
+    }
+
+    #[tokio::test]
+    async fn battery_status_reports_absent_battery_without_reading_metrics() {
+        let bus = TestBus::start();
+        let _server = upower_server(
+            &bus,
+            FakeUpower {
+                is_present: false,
+                state: 0,
+                time_to_empty: 0,
+                time_to_full: 0,
+                percentage: 0.0,
+            },
+        )
+        .await;
+        let component = component(bus.connect().await);
+        let battery = component.get_battery_status().await.expect("battery");
+        assert!(!battery.is_present);
+        assert_eq!(battery.percentage, 0.0);
+        assert!(!battery.charging);
+        assert_eq!(battery.time_to_empty, None);
+        assert_eq!(battery.time_to_full, None);
+    }
+
+    #[tokio::test]
+    async fn battery_status_property_failure_is_mapped_to_dbus_error() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                UPOWER_PATH,
+                FakeUpowerNoPercentage {
+                    is_present: true,
+                    state: 1,
+                    time_to_empty: 0,
+                    time_to_full: 0,
+                },
+            )
+            .await
+            .expect("register UPower display device");
+        claim(&server, "org.freedesktop.UPower").await;
+        let component = component(bus.connect().await);
+        let err = component
+            .get_battery_status()
+            .await
+            .expect_err("Percentage is missing");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("UPower Percentage")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_is_healthy_when_upower_reports_percentage() {
+        let bus = TestBus::start();
+        let _server = upower_server(
+            &bus,
+            FakeUpower {
+                is_present: true,
+                state: 1,
+                time_to_empty: 0,
+                time_to_full: 0,
+                percentage: 55.0,
+            },
+        )
+        .await;
+        let component = component(bus.connect().await);
+        assert!(matches!(component.health().await, ComponentHealth::Healthy));
+    }
+
+    #[tokio::test]
+    async fn health_degrades_to_login1_when_upower_is_absent() {
+        let bus = TestBus::start();
+        let (_server, _calls) = login1_server(&bus).await;
+        let component = component(bus.connect().await);
+        match component.health().await {
+            ComponentHealth::Degraded(reason) => {
+                assert!(reason.contains("UPower unreachable; login1 OK"), "{reason}")
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn health_degrades_when_both_upower_and_login1_are_absent() {
+        let bus = TestBus::start();
+        let component = component(bus.connect().await);
+        match component.health().await {
+            ComponentHealth::Degraded(reason) => {
+                assert!(reason.contains("login1/UPower unreachable"), "{reason}")
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn power_actions_request_interactive_login1_calls() {
+        let bus = TestBus::start();
+        let (_server, calls) = login1_server(&bus).await;
+        let component = component(bus.connect().await);
+        component.suspend().await.expect("suspend");
+        component.hibernate().await.expect("hibernate");
+        component.power_off().await.expect("power off");
+        assert_eq!(
+            *calls.lock().expect("calls mutex"),
+            vec![("Suspend", true), ("Hibernate", true), ("PowerOff", true)],
+            "L4 actions must ask logind for interactive authorization"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspend_surfaces_login1_call_failure_as_dbus_error() {
+        let bus = TestBus::start();
+        let component = component(bus.connect().await);
+        let err = component.suspend().await.expect_err("no login1 service");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("login1 Suspend")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_and_logout_are_explicitly_unavailable_on_the_common_path() {
+        let bus = TestBus::start();
+        let component = component(bus.connect().await);
+        for err in [
+            component
+                .lock_screen()
+                .await
+                .expect_err("no lock interface"),
+            component.logout().await.expect_err("no session manager"),
+        ] {
+            assert!(
+                matches!(&err, AgentShellError::BackendUnavailable(_)),
+                "{err:?}"
+            );
+        }
+    }
+
+    // ── DePriorityRouter 探测原语 ─────────────────────────────
+
+    #[tokio::test]
+    async fn service_exists_reflects_name_ownership() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        claim(&server, "org.deepin.dde.Power1").await;
+        let client = bus.connect().await;
+        assert!(service_exists(&client, "org.deepin.dde.Power1")
+            .await
+            .expect("probe"));
+        assert!(!service_exists(&client, "com.deepin.daemon.Power")
+            .await
+            .expect("probe"));
+    }
+
+    #[tokio::test]
+    async fn service_exists_rejects_invalid_bus_names() {
+        let bus = TestBus::start();
+        let client = bus.connect().await;
+        let err = service_exists(&client, "not a bus name")
+            .await
+            .expect_err("invalid name");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("bad bus name")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_first_existing_returns_first_owned_dde_name() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        claim(&server, "com.deepin.daemon.Power").await;
+        let client = bus.connect().await;
+        assert_eq!(
+            probe_first_existing(&client, &DDE_POWER_NAMES)
+                .await
+                .expect("probe"),
+            Some("com.deepin.daemon.Power".to_string())
+        );
+        assert_eq!(
+            probe_first_existing(&client, &["org.example.Absent"])
+                .await
+                .expect("probe"),
+            None
+        );
+        assert_eq!(
+            DDE_POWER_NAMES,
+            ["org.deepin.dde.Power1", "com.deepin.daemon.Power"],
+            "DDE25 name must be probed before the DDE20 fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_first_existing_propagates_invalid_name_errors() {
+        let bus = TestBus::start();
+        let client = bus.connect().await;
+        let err = probe_first_existing(&client, &["not a bus name"])
+            .await
+            .expect_err("invalid candidate");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("bad bus name")),
+            "{err:?}"
+        );
+    }
+}

@@ -1559,7 +1559,27 @@ mod tests {
         // 裸 listener（不经过守卫）：等价于被信号终止的 daemon——不跑析构，文件残留。
         drop(std::os::unix::net::UnixListener::bind(&path).expect("stale listener"));
         assert!(path.exists(), "stale socket file must remain after drop");
-        let _bound = bind_socket(&path).expect("stale socket file must be reclaimed");
+        // 并行测试可能在 close 后立刻 fork/exec 子进程，子进程短暂继承监听 fd，
+        // 让 socket 仍可连接；重试到子进程 exec 关闭继承 fd 后再回收。
+        let mut last = String::new();
+        let mut bound = None;
+        for _ in 0..100 {
+            match bind_socket(&path) {
+                Ok(value) => {
+                    bound = Some(value);
+                    break;
+                }
+                Err(err) if err.contains("already listening") => {
+                    last = err;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("stale socket reclaim failed: {err}"),
+            }
+        }
+        assert!(
+            bound.is_some(),
+            "stale socket file must be reclaimed: {last}"
+        );
     }
 
     /// 正常退出（守卫 Drop）回收绑定路径：同路径立刻可重新绑定，不依赖陈旧接管。
@@ -1667,5 +1687,203 @@ mod tests {
         assert!(clock.idle_for() >= Duration::from_millis(20));
         clock.touch();
         assert!(clock.idle_for() < Duration::from_millis(20));
+    }
+
+    /// 非 ping 方法走完整 dispatch 分支：响应携带业务结果，连接继续服务。
+    #[tokio::test]
+    async fn serve_stream_dispatches_business_requests_after_ping() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let resp = respond_once(
+            daemon,
+            gate,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"daemon.status\"}\n",
+        )
+        .await;
+        assert_eq!(resp.id, 9);
+        let result = resp.result.expect("daemon.status result");
+        assert_eq!(result["running"], true);
+    }
+
+    /// 解析失败回 id=0 的 ParseError，且连接继续处理后续合法请求。
+    #[tokio::test]
+    async fn serve_stream_returns_parse_error_and_keeps_connection() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, mut client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let out = Arc::new(Mutex::new(writer));
+        let serving = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, reader, out, None, None, false).await }
+        });
+
+        client
+            .write_all(b"not json\n")
+            .await
+            .expect("write bad line");
+        let mut line = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("read parse error");
+        let resp = Response::from_line(&line).expect("parse error response");
+        assert_eq!(resp.id, 0, "unknown id must fall back to 0");
+        assert_eq!(
+            resp.error.expect("parse error").code,
+            RpcErrorCode::ParseError as i32
+        );
+
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"daemon.ping\"}\n")
+            .await
+            .expect("write ping");
+        line.clear();
+        BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("read ping after parse error");
+        let resp = Response::from_line(&line).expect("ping response");
+        assert_eq!(resp.id, 10);
+        assert!(resp.result.is_some());
+
+        drop(client);
+        serving.await.expect("serve task");
+    }
+
+    /// 订阅转发：hub 事件序列化为 `events.notify` 通知，与响应共用 writer 行流。
+    #[tokio::test]
+    async fn serve_stream_forwards_subscription_events_as_notifications() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(server);
+        let out = Arc::new(Mutex::new(writer));
+        let serving = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, reader, out, None, None, false).await }
+        });
+
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"events.subscribe\"}\n")
+            .await
+            .expect("write subscribe");
+        let mut line = String::new();
+        BufReader::new(&mut client)
+            .read_line(&mut line)
+            .await
+            .expect("read subscribe response");
+        let resp = Response::from_line(&line).expect("subscribe response");
+        assert!(resp.result.expect("subscribe result")["subscriber_id"].is_string());
+
+        // 给转发任务一个调度窗口后再发布事件。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        daemon
+            .lock()
+            .await
+            .hub
+            .publish(event::DesktopEvent::WindowClosed {
+                id: agent_shell_core::types::WindowId {
+                    native_id: "w-9".into(),
+                    de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+                },
+                source: event::EventSource::KWinWayland,
+                occurred_at: Instant::now(),
+            })
+            .await;
+
+        line.clear();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            BufReader::new(&mut client).read_line(&mut line),
+        )
+        .await
+        .expect("notification within budget")
+        .expect("read notification");
+        let notification: agent_shell_rpc::Notification =
+            serde_json::from_str(&line).expect("notification json");
+        assert_eq!(notification.method, agent_shell_rpc::method::EVENTS_NOTIFY);
+        assert!(
+            notification.params.get("WindowClosed").is_some(),
+            "event payload must carry the variant: {}",
+            notification.params
+        );
+
+        drop(client);
+        serving.await.expect("serve task");
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            0,
+            "connection end must reclaim its subscription"
+        );
+    }
+
+    /// stdio 形态的空闲退出：连接上无请求达 idle_timeout 即结束，不依赖 EOF。
+    #[tokio::test]
+    async fn serve_stream_exits_on_idle_timeout() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+        let (server, _client) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let out = Arc::new(Mutex::new(writer));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            serve_stream(
+                &daemon,
+                &gate,
+                reader,
+                out,
+                Some(Duration::from_millis(20)),
+                None,
+                false,
+            ),
+        )
+        .await
+        .expect("idle timeout must end the connection");
+    }
+
+    /// 常驻端点：接受一条真实 Unix socket 连接并应答，空闲后退出并回收路径。
+    #[tokio::test]
+    async fn serve_socket_serves_connection_then_unlinks_on_idle_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell-test.sock");
+        let bound = bind_socket(&path).expect("bind socket");
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let serving = tokio::spawn(serve_socket(bound, daemon, Duration::from_millis(50)));
+
+        let mut client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("connect endpoint");
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"daemon.ping\"}\n")
+            .await
+            .expect("write ping");
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            BufReader::new(&mut client).read_line(&mut line),
+        )
+        .await
+        .expect("ping response within budget")
+        .expect("read ping response");
+        let resp = Response::from_line(&line).expect("ping response");
+        assert_eq!(resp.id, 12);
+        assert!(resp.result.is_some());
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .expect("idle exit")
+            .expect("serve task");
+        assert!(
+            !path.exists(),
+            "BoundSocket drop must unlink the endpoint on idle exit"
+        );
     }
 }

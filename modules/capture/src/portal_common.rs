@@ -466,4 +466,287 @@ mod tests {
         assert!(matches!(err, AgentShellError::DBus(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    /// `portal_proxy` 使用 portal 服务/对象路径，interface 由调用方给定。
+    #[tokio::test]
+    async fn portal_proxy_uses_portal_coordinates() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let proxy = portal_proxy(&conn, "org.freedesktop.portal.Screenshot")
+            .await
+            .expect("proxy construction must not require an owner");
+        assert_eq!(proxy.destination(), PORTAL_SERVICE);
+        assert_eq!(proxy.path().as_str(), PORTAL_PATH);
+        assert_eq!(proxy.interface(), "org.freedesktop.portal.Screenshot");
+    }
+
+    /// 私有 bus 上的 unique name 经 portal 路径编码：去 `:`、`.`→`_`。
+    #[tokio::test]
+    async fn sender_part_encodes_private_bus_unique_name() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let unique = conn.unique_name().expect("private bus assigns a name");
+        let expected = unique.as_str().trim_start_matches(':').replace('.', "_");
+        assert_eq!(sender_part(&conn).as_deref(), Some(expected.as_str()));
+        assert!(!expected.contains(':'));
+        assert!(!expected.contains('.'));
+    }
+
+    /// 预订阅流收到 Response：解析 code 与 results 字典。
+    #[tokio::test]
+    async fn prepared_stream_drains_successful_response() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path = ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_1/tok").unwrap();
+        let mut stream = prepare_response_stream(&conn, &path).await.expect("stream");
+        let emitter = conn.clone();
+        let emit_path = path.as_str().to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            emit_response(
+                &emitter,
+                &emit_path,
+                0,
+                response_with_uri("file:///tmp/x.png"),
+            )
+            .await;
+        });
+        let (code, results) =
+            drain_response_with_timeout(&mut stream, Duration::from_secs(2), "Screenshot")
+                .await
+                .expect("response");
+        assert_eq!(code, 0);
+        assert_eq!(string_field(&results, "uri"), Some("file:///tmp/x.png"));
+    }
+
+    /// 非零响应码归一到 Permission（取消/拒绝不重试）。
+    #[tokio::test]
+    async fn prepared_stream_maps_denied_response_to_permission() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path = ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_2/tok").unwrap();
+        let mut stream = prepare_response_stream(&conn, &path).await.expect("stream");
+        let emitter = conn.clone();
+        let emit_path = path.as_str().to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            emit_response(&emitter, &emit_path, 1, std::collections::HashMap::new()).await;
+        });
+        let err = drain_response_with_timeout(&mut stream, Duration::from_secs(2), "Start")
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::Permission(msg) => assert!(msg.contains("response code 1"), "{msg}"),
+            other => panic!("expected Permission, got {other:?}"),
+        }
+    }
+
+    /// 无 Response 时超时错误必须带上步骤标签，便于定位卡在哪一步。
+    #[tokio::test]
+    async fn prepared_stream_timeout_names_the_step() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path = ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_3/tok").unwrap();
+        let mut stream = prepare_response_stream(&conn, &path).await.expect("stream");
+        let err =
+            drain_response_with_timeout(&mut stream, Duration::from_millis(30), "SelectSources")
+                .await
+                .unwrap_err();
+        match err {
+            AgentShellError::Timeout(msg) => {
+                assert!(
+                    msg.contains("portal SelectSources Response timed out"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    /// Response 体签名不符：报 DBus 解析错误，而非静默成功。
+    #[tokio::test]
+    async fn prepared_stream_rejects_malformed_response_body() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path = ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_4/tok").unwrap();
+        let mut stream = prepare_response_stream(&conn, &path).await.expect("stream");
+        let emitter = conn.clone();
+        let emit_path = path.as_str().to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            emitter
+                .emit_signal(
+                    None::<&str>,
+                    emit_path.as_str(),
+                    "org.freedesktop.portal.Request",
+                    "Response",
+                    &(0u32, "not-a-results-dict"),
+                )
+                .await
+                .expect("emit malformed response");
+        });
+        let err = drain_response_with_timeout(&mut stream, Duration::from_secs(2), "Start")
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::DBus(msg) => assert!(msg.contains("Response body"), "{msg}"),
+            other => panic!("expected DBus parse error, got {other:?}"),
+        }
+    }
+
+    /// 兼容路径 `wait_for_response`：调用后订阅仍能收到成功 Response。
+    #[tokio::test]
+    async fn wait_for_response_receives_late_success() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_5/late").unwrap();
+        let server = bus.connect().await;
+        crate::test_support::claim(&server, PORTAL_SERVICE).await;
+        let emitter = server.clone();
+        let emit_path = path.as_str().to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            emit_response(
+                &emitter,
+                &emit_path,
+                0,
+                response_with_uri("file:///tmp/late.png"),
+            )
+            .await;
+        });
+        let (code, results) = wait_for_response(&conn, &path, Duration::from_secs(2))
+            .await
+            .expect("late response");
+        assert_eq!(code, 0);
+        assert_eq!(string_field(&results, "uri"), Some("file:///tmp/late.png"));
+    }
+
+    /// 兼容路径同样把非零响应码归一到 Permission。
+    #[tokio::test]
+    async fn wait_for_response_maps_denied_code() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_6/denied").unwrap();
+        let server = bus.connect().await;
+        crate::test_support::claim(&server, PORTAL_SERVICE).await;
+        let emitter = server.clone();
+        let emit_path = path.as_str().to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            emit_response(&emitter, &emit_path, 2, std::collections::HashMap::new()).await;
+        });
+        let err = wait_for_response(&conn, &path, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::Permission(msg) => assert!(msg.contains("response code 2"), "{msg}"),
+            other => panic!("expected Permission, got {other:?}"),
+        }
+    }
+
+    /// 兼容路径无 Response 时返回带固定文案的 Timeout。
+    #[tokio::test]
+    async fn wait_for_response_times_out_without_signal() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_7/none").unwrap();
+        let err = wait_for_response(&conn, &path, Duration::from_millis(30))
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::Timeout(msg) => {
+                assert!(msg.contains("portal Response timed out"), "{msg}");
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    /// `Request.Close` 对不存在的对象报 DBus 错误（调用方可忽略）。
+    #[tokio::test]
+    async fn close_portal_request_reports_missing_object() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let err = close_portal_request(&conn, "/org/freedesktop/portal/desktop/request/1_8/none")
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::DBus(msg) => assert!(msg.contains("Close request"), "{msg}"),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+    }
+
+    /// 总线断开时流结束：报「stream ended before Response」而不是误判成功。
+    #[tokio::test]
+    async fn prepared_stream_reports_closed_bus() {
+        let bus = crate::test_support::PrivateBus::start();
+        let conn = bus.connect().await;
+        let path =
+            ObjectPath::try_from("/org/freedesktop/portal/desktop/request/1_9/closed").unwrap();
+        let mut stream = prepare_response_stream(&conn, &path).await.expect("stream");
+        drop(bus);
+        let err = drain_response_with_timeout(&mut stream, Duration::from_secs(2), "Start")
+            .await
+            .unwrap_err();
+        match err {
+            AgentShellError::DBus(msg) => assert!(
+                msg.contains("stream ended") || msg.contains("signal read"),
+                "closed bus must surface as a DBus read failure: {msg}"
+            ),
+            other => panic!("expected DBus error, got {other:?}"),
+        }
+    }
+
+    /// 结果字典取值只接受字符串类型。
+    #[test]
+    fn string_field_rejects_non_string_values() {
+        let mut results = std::collections::HashMap::new();
+        results.insert(
+            "uri".to_owned(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from("file:///a.png")).unwrap(),
+        );
+        results.insert(
+            "code".to_owned(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from(7u32)).unwrap(),
+        );
+        assert_eq!(string_field(&results, "uri"), Some("file:///a.png"));
+        assert_eq!(string_field(&results, "code"), None);
+        assert_eq!(string_field(&results, "missing"), None);
+    }
+
+    /// 最小百分比解码：非法序列原样保留，不以 panic 或丢字节收场。
+    #[test]
+    fn percent_decode_keeps_malformed_sequences() {
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("tail%2"), "tail%2");
+        assert_eq!(percent_decode("%41%42"), "AB");
+    }
+
+    async fn emit_response(
+        conn: &zbus::Connection,
+        path: &str,
+        code: u32,
+        results: std::collections::HashMap<String, zvariant::OwnedValue>,
+    ) {
+        conn.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(code, results),
+        )
+        .await
+        .expect("emit Response signal");
+    }
+
+    fn response_with_uri(uri: &str) -> std::collections::HashMap<String, zvariant::OwnedValue> {
+        let mut results = std::collections::HashMap::new();
+        results.insert(
+            "uri".to_owned(),
+            zvariant::OwnedValue::try_from(zvariant::Value::from(uri)).unwrap(),
+        );
+        results
+    }
 }

@@ -441,13 +441,21 @@ fn run(program: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 fn run_bounded(program: &Path, args: &[&str], budget: Duration) -> Result<String, CommandFailure> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| CommandFailure::Failed(format!("spawn {}: {e}", program.display())))?;
+        .stderr(Stdio::piped());
+    let mut child = {
+        // 测试期与其它 fork 用例互斥：桩脚本写入后的 fd 可能被并行 fork 继承，
+        // 导致本次 `execve` 命中 `ETXTBSY`（见 crate::fork_guard）。
+        #[cfg(test)]
+        let _fork_guard = crate::fork_guard::lock();
+        command
+            .spawn()
+            .map_err(|e| CommandFailure::Failed(format!("spawn {}: {e}", program.display())))?
+    };
     let stdout = child.stdout.take().map(drain_reader);
     let stderr = child.stderr.take().map(drain_reader);
     let deadline = Instant::now() + budget;
@@ -656,6 +664,9 @@ mod tests {
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
+        // 写桩本身也要在闸门内：否则并行 fork 会继承这里的写 fd，让其它
+        // 用例的 `execve` 命中 ETXTBSY（见 crate::fork_guard）。
+        let _fork_guard = crate::fork_guard::lock();
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write fake command");
         let mut permissions = std::fs::metadata(&path)
@@ -694,8 +705,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn enable_probe_reads_dconf_without_calling_shell_tool() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "agent-shell-ext-probe-enabled-{}",
+            "agent-shell-ext-probe-enabled-{}-{unique}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -705,6 +720,9 @@ mod tests {
             "dconf",
             "#!/bin/sh\nprintf \"['agent-shell-bridge@tsic.top']\"\n",
         );
+        // 刚写完的可执行脚本在部分文件系统上仍可能被同进程的写 fd 短暂占用，
+        // 立即 exec 会偶发 ETXTBSY；等待一个调度周期再探测。
+        std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(probe_enabled_with(Some(&dconf), None), EnableProbe::Enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }

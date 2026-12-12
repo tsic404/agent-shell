@@ -16,6 +16,8 @@ pub mod portal_common;
 #[cfg(feature = "portal-screencast")]
 pub mod portal_screencast;
 pub mod portal_screenshot;
+#[cfg(test)]
+mod test_support;
 pub mod types;
 pub mod x11;
 
@@ -2098,5 +2100,568 @@ mod tests {
         assert!(line.contains("候选 x11"), "{line}");
         assert!(line.contains("无可用后端"), "{line}");
         assert!(!line.contains("portal"), "{line}");
+    }
+
+    use crate::test_support::{
+        encode_png, sample_png, serve_screenshot_portal, PrivateBus, ScreenshotMock, ShotBehavior,
+    };
+    #[cfg(feature = "portal-screencast")]
+    use crate::test_support::{serve_screencast_portal, ScreenCastMock};
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_dispatcher(
+        conn: zbus::Connection,
+        screencast_ok: bool,
+        screenshot_ok: bool,
+        x11_present: bool,
+        wayland_session: bool,
+        token_store: Option<std::sync::Arc<dyn TokenStore>>,
+    ) -> CaptureDispatcher {
+        let screenshot = ScreenshotPortal::with_connection(conn.clone());
+        #[cfg(not(feature = "portal-screencast"))]
+        let _ = token_store;
+        CaptureDispatcher {
+            #[cfg(feature = "portal-screencast")]
+            conn,
+            screencast_ok,
+            screenshot_ok,
+            screenshot,
+            x11_present,
+            wayland_session,
+            active: std::sync::Mutex::new(None),
+            #[cfg(feature = "portal-screencast")]
+            token_store,
+            #[cfg(feature = "portal-screencast")]
+            session: tokio::sync::Mutex::new(None),
+            x11: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    fn files_in(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .count()
+    }
+
+    /// 静默门户成功：直接返回 PNG 路径并记录 Screenshot 后端。
+    #[tokio::test]
+    async fn silent_capture_returns_png_and_selects_screenshot_portal() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect("silent screenshot succeeds");
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert_eq!(d.selected_backend(), Some(ActiveBackend::ScreenshotPortal));
+        assert_eq!(d.available_backends(), vec!["portal-screenshot"]);
+        assert_eq!(mock.calls(), 1);
+    }
+
+    /// 区域裁剪要求像素：静默 PNG 被解码为 RGBA 帧并删除门户源文件。
+    #[tokio::test]
+    async fn capture_pixels_decodes_silent_png_and_removes_portal_file() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let frame = d
+            .capture_pixels(CaptureTarget::Monitor, false)
+            .await
+            .expect("pixels decode");
+        assert_eq!((frame.width, frame.height, frame.stride), (2, 1, 8));
+        assert_eq!(frame.format, PixelFormat::Rgba);
+        assert_eq!(frame.data, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(files_in(dir.path()), 0, "decoded source must be cleaned up");
+    }
+
+    /// 全黑门户产物视为不可用：无兜底后端时快速失败并清空选中后端。
+    #[tokio::test]
+    async fn black_silent_png_degrades_to_backend_unavailable() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let black = encode_png(1, 1, &[0, 0, 0, 255]);
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), black);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("black artifact must not be captured");
+        match err {
+            AgentShellError::BackendUnavailable(msg) => {
+                assert!(msg.contains("no capture backend available"), "{msg}")
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+        assert_eq!(d.selected_backend(), None);
+        assert_eq!(mock.calls(), 1);
+    }
+
+    /// 非 PNG 产物（DDE 的 JPEG 委托）同样判不可用并清理。
+    #[tokio::test]
+    async fn jpeg_portal_artifact_degrades_without_leaking_file() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        jpeg.extend(std::iter::repeat_n(0x11, 128));
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), jpeg);
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        assert!(d.capture(CaptureTarget::Monitor, false).await.is_err());
+        assert_eq!(files_in(dir.path()), 0, "invalid artifact must be removed");
+    }
+
+    /// doctor 探测：静默截图成功即选中 Screenshot 并删除探测落盘文件。
+    #[tokio::test]
+    async fn probe_selects_silent_screenshot_and_removes_artifact() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        assert_eq!(d.probe().await, Some(ActiveBackend::ScreenshotPortal));
+        assert_eq!(d.selected_backend(), Some(ActiveBackend::ScreenshotPortal));
+        assert_eq!(files_in(dir.path()), 0, "probe must not leave screenshots");
+        assert_eq!(mock.calls(), 1);
+    }
+
+    /// doctor 探测全部失败：返回 None 并清空 active。
+    #[tokio::test]
+    async fn probe_returns_none_when_every_backend_fails() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Cancel);
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+    }
+
+    /// 交互回退：静默级取消后，交互级成功落盘并记录后端。
+    #[tokio::test]
+    async fn interactive_capture_falls_back_to_interactive_portal() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        mock.set_behavior(ShotBehavior::Cancel);
+        mock.set_interactive_behavior(ShotBehavior::Success);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, true)
+            .await
+            .expect("interactive fallback succeeds");
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 2);
+        assert_eq!(mock.interactive_calls(), 1);
+        assert_eq!(d.selected_backend(), Some(ActiveBackend::ScreenshotPortal));
+    }
+
+    /// 静默级等确认后仍可走交互级：不叠 ScreenCast，确认预算交给交互截图。
+    #[tokio::test]
+    async fn interactive_capture_after_silent_confirmation_uses_interactive_portal() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        mock.set_behavior(ShotBehavior::HangWithLateFile);
+        mock.set_interactive_behavior(ShotBehavior::Success);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, true)
+            .await
+            .expect("interactive portal completes after silent confirmation wait");
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert_eq!(mock.interactive_calls(), 1);
+        assert_eq!(d.selected_backend(), Some(ActiveBackend::ScreenshotPortal));
+    }
+
+    /// 零确认预算：静默级取消后交互级无剩余窗口，直接报无可用后端且不弹窗。
+    #[tokio::test]
+    async fn zero_wait_interactive_capture_skips_portal_prompt() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Cancel);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let err = d
+            .capture_with_wait(CaptureTarget::Monitor, true, std::time::Duration::ZERO)
+            .await
+            .expect_err("zero confirmation budget cannot capture");
+        match err {
+            AgentShellError::BackendUnavailable(msg) => {
+                assert!(msg.contains("no capture backend available"), "{msg}")
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+        assert_eq!(mock.interactive_calls(), 0);
+    }
+
+    /// Wayland 下交互确认超时：返回可区分的 Permission（提示确认界面与 --wait）。
+    #[tokio::test]
+    async fn wayland_unconfirmed_interactive_capture_returns_permission() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Cancel);
+        mock.set_interactive_behavior(ShotBehavior::Hang);
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, true, true, None);
+
+        let started = std::time::Instant::now();
+        let err = d
+            .capture_with_wait(
+                CaptureTarget::Monitor,
+                true,
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .expect_err("unconfirmed capture must fail");
+        match err {
+            AgentShellError::Permission(msg) => {
+                assert!(msg.contains("authorization was not confirmed"), "{msg}");
+                assert!(msg.contains("--wait"), "{msg}");
+            }
+            other => panic!("expected Permission, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "confirmation verdict must be produced within the segment budget"
+        );
+    }
+
+    /// 原生会话下未确认：继续降级链，最终报无可用后端而非 Permission。
+    #[tokio::test]
+    async fn native_unconfirmed_capture_falls_through_to_backend_unavailable() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Cancel);
+        mock.set_interactive_behavior(ShotBehavior::Hang);
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let err = d
+            .capture_with_wait(
+                CaptureTarget::Monitor,
+                true,
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .expect_err("no backend can complete");
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+    }
+
+    /// Wayland portal 拒绝：快速失败，明确拒绝静默抓 XWayland root。
+    #[tokio::test]
+    async fn wayland_portal_denial_refuses_x11_fallback() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::Cancel);
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, true, true, None);
+
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("Wayland must not fall back to X11");
+        match err {
+            AgentShellError::Permission(msg) => {
+                assert!(msg.contains("refusing to capture the screen"), "{msg}");
+                assert!(msg.contains("Wayland"), "{msg}");
+            }
+            other => panic!("expected Permission, got {other:?}"),
+        }
+    }
+
+    /// 窗口直捕门控：Wayland 先拒绝；无 DISPLAY/无 X11 时报后端不可用。
+    #[tokio::test]
+    async fn capture_window_gates_wayland_before_x11_availability() {
+        let bus = PrivateBus::start();
+        let wayland = test_dispatcher(bus.connect().await, false, false, true, true, None);
+        match wayland.capture_window(1211664006).await {
+            Err(AgentShellError::NotSupported(msg)) => {
+                assert!(msg.contains("invalid window id 1211664006"), "{msg}")
+            }
+            other => panic!("expected NotSupported, got {other:?}"),
+        }
+
+        let no_x11 = test_dispatcher(bus.connect().await, false, false, false, false, None);
+        match no_x11.capture_window(7).await {
+            Err(AgentShellError::BackendUnavailable(msg)) => {
+                assert!(msg.contains("no X server reachable"), "{msg}")
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+    }
+
+    /// 无语义授权且无恢复 token：不建立会弹窗的 ScreenCast 会话。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn screencast_session_skipped_without_authorization_or_token() {
+        let bus = PrivateBus::start();
+        let mock = ScreenCastMock::new();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, true, false, false, false, None);
+
+        let session = d
+            .ensure_screencast_session(
+                CaptureTarget::Monitor,
+                false,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(session.is_none());
+        assert_eq!(mock.calls(), 0);
+    }
+
+    /// 建立会话后持久化 Start 返回的新 token；复用同一 Arc，shutdown 关闭会话。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn screencast_session_saves_token_and_reuses_capture() {
+        let bus = PrivateBus::start();
+        let mock = ScreenCastMock::new();
+        mock.set_new_restore_token(Some("new-session-token"));
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let store = std::sync::Arc::new(InMemoryTokenStore {
+            token: Mutex::new(None),
+        });
+        let d = test_dispatcher(
+            bus.connect().await,
+            true,
+            false,
+            false,
+            false,
+            Some(store.clone() as std::sync::Arc<dyn TokenStore>),
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let first = d
+            .ensure_screencast_session(CaptureTarget::Monitor, true, deadline)
+            .await
+            .expect("session established");
+        assert_eq!(
+            store.get_restore_token().as_deref(),
+            Some("new-session-token")
+        );
+        let second = d
+            .ensure_screencast_session(CaptureTarget::Monitor, true, deadline)
+            .await
+            .expect("existing session reused");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            mock.create_calls(),
+            1,
+            "second call must not create a session"
+        );
+
+        d.shutdown().await;
+        assert_eq!(mock.session_closes(), 1);
+    }
+
+    /// 会话槽位被占用到截止：返回 None 而非阻塞调用方。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn screencast_session_slot_timeout_returns_none() {
+        let bus = PrivateBus::start();
+        let d = test_dispatcher(bus.connect().await, true, false, false, false, None);
+        let _guard = d.session.lock().await;
+        let session = d
+            .ensure_screencast_session(
+                CaptureTarget::Monitor,
+                true,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(30),
+            )
+            .await;
+        assert!(session.is_none());
+    }
+
+    /// token_store 访问器按装配结果返回注入后端。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn token_store_accessor_reflects_injection() {
+        let bus = PrivateBus::start();
+        let store = std::sync::Arc::new(InMemoryTokenStore {
+            token: Mutex::new(None),
+        });
+        let with_store =
+            test_dispatcher(bus.connect().await, false, false, false, false, Some(store));
+        assert!(with_store.token_store().is_some());
+        let without = test_dispatcher(bus.connect().await, false, false, false, false, None);
+        assert!(without.token_store().is_none());
+    }
+
+    /// 健康/可用状态与 active 后端联动；无会话时 Degraded。
+    #[tokio::test]
+    async fn health_and_active_backend_track_selection() {
+        let bus = PrivateBus::start();
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+        assert!(d.is_available());
+        assert!(matches!(d.health().await, ComponentHealth::Degraded(_)));
+        match d.active_backend().await {
+            Err(AgentShellError::BackendUnavailable(msg)) => {
+                assert!(msg.contains("no capture backend activated"), "{msg}")
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+
+        d.set_active(Some(ActiveBackend::X11));
+        assert!(matches!(d.health().await, ComponentHealth::Healthy));
+        assert_eq!(d.active_backend().await.unwrap(), "x11");
+
+        let empty = test_dispatcher(bus.connect().await, false, false, false, false, None);
+        assert!(!empty.is_available());
+        assert!(matches!(empty.health().await, ComponentHealth::Unavailable));
+        empty.shutdown().await;
+    }
+
+    /// doctor 行：无 dispatcher 明示 TTY 不可用；有真实探测结果时报选中后端。
+    #[tokio::test]
+    async fn doctor_line_reports_availability_from_probe() {
+        let none = doctor_line(None).await;
+        assert!(none.contains("不可用"), "{none}");
+        assert!(none.contains("TTY"), "{none}");
+
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+        let line = doctor_line(Some(&d)).await;
+        assert!(line.starts_with("✓ 截图捕获"), "{line}");
+        assert!(line.contains("选中 portal-screenshot"), "{line}");
+    }
+    /// 静默级在 1s 探测预算内等不到确认：不叠交互界面，直接降级失败；
+    /// 守卫在 Drop 里清掉晚到的门户 PNG。
+    #[tokio::test]
+    async fn silent_confirmation_hang_degrades_and_cleans_late_file() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        mock.set_behavior(ShotBehavior::HangWithLateFile);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let started = std::time::Instant::now();
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("unconfirmed silent probe must degrade");
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(900),
+            "silent probe must consume its fixed 1s budget before degrading"
+        );
+        assert_eq!(
+            mock.interactive_calls(),
+            0,
+            "no interactive prompt on non-interactive path"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let late = mock.late_files();
+        assert_eq!(late.len(), 1);
+        assert!(!late[0].exists(), "guard must remove the late artifact");
+    }
+
+    /// ScreenCast 建会话失败：静默降级为 None，不向外传播错误。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn screencast_start_failure_degrades_to_none() {
+        let bus = PrivateBus::start();
+        let mock = ScreenCastMock::new();
+        mock.set_create(crate::test_support::ScCreate::Cancel);
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, true, false, false, false, None);
+        let session = d
+            .ensure_screencast_session(
+                CaptureTarget::Monitor,
+                true,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            )
+            .await;
+        assert!(session.is_none());
+        assert_eq!(mock.create_calls(), 1);
+        assert!(d.session.lock().await.is_none());
+    }
+
+    /// 装配探测判定 ScreenCast 不可用时直接跳过，不触碰 portal。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn screencast_unavailable_skips_session_establishment() {
+        let bus = PrivateBus::start();
+        let d = test_dispatcher(bus.connect().await, false, false, false, false, None);
+        let session = d
+            .ensure_screencast_session(
+                CaptureTarget::Monitor,
+                true,
+                tokio::time::Instant::now() + std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(session.is_none());
+    }
+
+    /// GrayscaleAlpha 解码：灰度通道展开到 RGB，alpha 原样保留。
+    #[test]
+    fn decode_png_frame_maps_grayscale_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let ga = write_png(
+            dir.path(),
+            "ga.png",
+            png::ColorType::GrayscaleAlpha,
+            2,
+            1,
+            &[10, 255, 20, 128],
+        );
+        let f = decode_png_frame(&ga).unwrap();
+        assert_eq!(f.data, vec![10, 10, 10, 255, 20, 20, 20, 128]);
+    }
+
+    /// 截断 PNG：逐行解码在缺行/trailer 处报错，绝不返回半帧。
+    #[test]
+    fn decode_png_frame_rejects_truncated_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = write_png(
+            dir.path(),
+            "src.png",
+            png::ColorType::Rgb,
+            2,
+            2,
+            &[255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let bytes = std::fs::read(&src).unwrap();
+        let truncated = dir.path().join("truncated.png");
+        std::fs::write(&truncated, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(decode_png_frame(&truncated).is_err());
     }
 }

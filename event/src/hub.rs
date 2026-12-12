@@ -196,3 +196,232 @@ impl EventHub {
         self.inner.subscribers.lock().len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DesktopEvent, EventFilter, EventSource};
+    use agent_shell_core::services::PowerState;
+    use agent_shell_core::types::{DesktopEnvironment, MouseButton, WindowId};
+    use std::time::{Duration, Instant};
+
+    fn closed(native: &str) -> DesktopEvent {
+        DesktopEvent::WindowClosed {
+            id: WindowId {
+                native_id: native.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            source: EventSource::KWinWayland,
+            occurred_at: Instant::now(),
+        }
+    }
+
+    fn click() -> DesktopEvent {
+        DesktopEvent::PointerButton {
+            window_id: None,
+            button: MouseButton::Left,
+            pressed: true,
+            position: (1, 2),
+            source: EventSource::Input,
+            occurred_at: Instant::now(),
+        }
+    }
+
+    fn exited() -> DesktopEvent {
+        DesktopEvent::AppExited {
+            pid: 9,
+            source: EventSource::AtSpi,
+            occurred_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn default_capacity_is_1024_and_capacity_is_clamped_to_one() {
+        assert_eq!(EventHub::new().capacity(), 1024);
+        assert_eq!(EventHub::default().capacity(), 1024);
+        assert_eq!(EventHub::with_capacity(0).capacity(), 1);
+        assert_eq!(EventHub::with_capacity(7).capacity(), 7);
+    }
+
+    #[test]
+    fn subscriptions_register_and_unsubscribe_remove_handles() {
+        let hub = EventHub::with_capacity(4);
+        assert_eq!(hub.subscriber_count(), 0);
+
+        let sub_a = hub.subscribe(EventFilter::all());
+        let sub_b = hub.subscribe(EventFilter::windows_only());
+        assert_eq!(hub.subscriber_count(), 2);
+        assert_ne!(sub_a.id(), sub_b.id(), "订阅 ID 必须唯一");
+        assert_eq!(sub_a.id(), sub_a.id());
+
+        let debug = format!("{hub:?}");
+        assert!(debug.contains("capacity: 4"), "{debug}");
+        assert!(debug.contains("subscribers: 2"), "{debug}");
+
+        hub.unsubscribe(sub_a.id());
+        assert_eq!(hub.subscriber_count(), 1);
+        hub.unsubscribe(Uuid::new_v4());
+        assert_eq!(hub.subscriber_count(), 1, "未知 ID 不影响现有订阅");
+    }
+
+    #[tokio::test]
+    async fn publish_fans_out_only_to_matching_subscribers() {
+        let hub = EventHub::with_capacity(8);
+        let mut windows = hub.subscribe(EventFilter::windows_only());
+        let mut everything = hub.subscribe(EventFilter::all());
+
+        hub.publish(click()).await;
+        assert!(windows.try_recv().is_none(), "窗口订阅不得收到输入事件");
+        assert!(matches!(
+            everything.try_recv(),
+            Some(DesktopEvent::PointerButton { .. })
+        ));
+
+        hub.publish(closed("w1")).await;
+        assert!(matches!(
+            windows.try_recv(),
+            Some(DesktopEvent::WindowClosed { id, .. }) if id.native_id == "w1"
+        ));
+        assert!(matches!(
+            everything.try_recv(),
+            Some(DesktopEvent::WindowClosed { .. })
+        ));
+        assert!(windows.try_recv().is_none(), "通道已空");
+    }
+
+    #[tokio::test]
+    async fn medium_event_is_dropped_when_subscriber_channel_is_full() {
+        let hub = EventHub::with_capacity(1);
+        let mut sub = hub.subscribe(EventFilter::all());
+
+        hub.publish(click()).await;
+        hub.publish(click()).await; // 通道满 → try_send 失败即丢弃，不阻塞发布者
+
+        assert!(matches!(
+            sub.try_recv(),
+            Some(DesktopEvent::PointerButton { .. })
+        ));
+        assert!(sub.try_recv().is_none(), "第二条 Medium 事件应被丢弃");
+    }
+
+    #[tokio::test]
+    async fn low_event_is_dropped_when_subscriber_channel_is_full() {
+        let hub = EventHub::with_capacity(1);
+        let mut sub = hub.subscribe(EventFilter::all());
+
+        hub.publish(exited()).await;
+        hub.publish(exited()).await;
+
+        assert!(matches!(
+            sub.try_recv(),
+            Some(DesktopEvent::AppExited { pid: 9, .. })
+        ));
+        assert!(sub.try_recv().is_none(), "第二条 Low 事件应被丢弃");
+    }
+
+    #[tokio::test]
+    async fn high_event_times_out_and_counts_drop_for_stalled_subscriber() {
+        let hub = EventHub::with_capacity(1);
+        let mut sub = hub.subscribe(EventFilter::all());
+        hub.publish(click()).await; // 占满唯一槽位，订阅者不再读取
+
+        let before = hub.high_dropped_count();
+        let started = Instant::now();
+        hub.publish(closed("stalled")).await;
+        let waited = started.elapsed();
+
+        assert!(
+            waited >= HIGH_SEND_TIMEOUT - Duration::from_millis(10),
+            "High 事件须等待投递超时才降级：{waited:?}"
+        );
+        assert!(
+            hub.high_dropped_count() > before,
+            "停滞订阅者须计入降级丢弃：{before} -> {}",
+            hub.high_dropped_count()
+        );
+        assert!(matches!(
+            sub.try_recv(),
+            Some(DesktopEvent::PointerButton { .. })
+        ));
+        assert!(sub.try_recv().is_none(), "被丢弃的 High 事件不得入队");
+    }
+
+    #[tokio::test]
+    async fn high_event_is_delivered_when_slot_is_available() {
+        let hub = EventHub::with_capacity(4);
+        let mut sub = hub.subscribe(EventFilter::all());
+        let before = hub.high_dropped_count();
+
+        hub.publish(closed("w2")).await;
+        assert_eq!(hub.high_dropped_count(), before, "有空槽位时不得丢弃");
+        assert!(matches!(
+            sub.try_recv(),
+            Some(DesktopEvent::WindowClosed { id, .. }) if id.native_id == "w2"
+        ));
+
+        // 订阅者已 drop：High 投递须静默忽略（Ok(Err(_)) 分支）
+        let id = sub.id();
+        drop(sub);
+        hub.publish(closed("w3")).await;
+        assert_eq!(hub.subscriber_count(), 1, "drop 不自动摘除注册表");
+        hub.unsubscribe(id);
+        assert_eq!(hub.subscriber_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn subscription_skips_events_outside_its_own_filter() {
+        let hub = EventHub::with_capacity(4);
+        let mut sub = hub.subscribe(EventFilter::all());
+        // hub 已按 all 预过滤并入队；收紧句柄过滤器后，句柄须自行跳过不匹配事件。
+        sub.filter = EventFilter::windows_only();
+
+        hub.publish(click()).await;
+        hub.publish(closed("w4")).await;
+        assert!(
+            matches!(
+                sub.try_recv(),
+                Some(DesktopEvent::WindowClosed { id, .. }) if id.native_id == "w4"
+            ),
+            "try_recv 须跳过不匹配事件"
+        );
+
+        hub.publish(click()).await;
+        hub.publish(exited()).await;
+        hub.publish(closed("w5")).await;
+        let event = tokio::time::timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("recv within timeout")
+            .expect("hub open");
+        assert!(
+            matches!(event, DesktopEvent::WindowClosed { ref id, .. } if id.native_id == "w5"),
+            "recv 须跳过不匹配事件，得到 {event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recv_returns_none_after_hub_is_dropped() {
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(EventFilter::all());
+        drop(hub);
+        assert!(sub.recv().await.is_none());
+        assert!(sub.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn cloned_hub_shares_subscribers_and_capacity() {
+        let hub = EventHub::with_capacity(3);
+        let clone = hub.clone();
+        assert_eq!(clone.capacity(), 3);
+        let mut sub = clone.subscribe(EventFilter::all());
+        assert_eq!(hub.subscriber_count(), 1, "克隆共享订阅表");
+
+        hub.publish(closed("w6")).await;
+        assert!(matches!(
+            sub.try_recv(),
+            Some(DesktopEvent::WindowClosed { .. })
+        ));
+
+        // 未使用 power 事件，仅为确认 crate 类型可用
+        let _ = PowerState::On;
+    }
+}

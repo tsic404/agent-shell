@@ -509,4 +509,543 @@ mod tests {
             Err(other) => panic!("构造失败必须可归因（BackendUnavailable），got: {other:?}"),
         }
     }
+
+    // ---- 假 X11 服务端 -------------------------------------------------------
+    //
+    // 只实现 XTest 后端用到的握手/扩展查询/注入请求，让构造门控、键码序列与
+    // 错误映射在无 X server（无 `$DISPLAY`）的机器上可确定断言。
+
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex as StdMutex;
+    use x11rb::protocol::xproto::{Screen, Setup};
+    use x11rb::x11_utils::Serialize as _;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum XEvent {
+        Key(u8, bool),
+        Button(u8, bool),
+        Motion(i16, i16),
+    }
+
+    type XEvents = Arc<StdMutex<Vec<XEvent>>>;
+
+    /// x11rb 只把 `:N` 显示号解析到 `/tmp/.X11-unix/XN`，故夹具在该目录
+    /// 下用互不冲突的显示号绑定假 server（无需真实 X server / Xvfb）。
+    static NEXT_DISPLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(400);
+
+    struct FakeXServer {
+        path: std::path::PathBuf,
+        display: String,
+        events: XEvents,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for FakeXServer {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    impl FakeXServer {
+        fn start(advertise_xtest: bool, close_after_version: bool) -> Self {
+            let socket_dir = std::path::Path::new("/tmp/.X11-unix");
+            if !socket_dir.is_dir() {
+                std::fs::create_dir_all(socket_dir)
+                    .expect("create /tmp/.X11-unix for fake X sockets");
+            }
+            let events: XEvents = Arc::new(StdMutex::new(Vec::new()));
+            loop {
+                let display = NEXT_DISPLAY.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let path = socket_dir.join(format!("X{display}"));
+                if path.exists() {
+                    continue;
+                }
+                let Ok(listener) = UnixListener::bind(&path) else {
+                    continue;
+                };
+                let thread_events = Arc::clone(&events);
+                let handle = std::thread::spawn(move || {
+                    run_fake_x_server(
+                        listener,
+                        advertise_xtest,
+                        close_after_version,
+                        thread_events,
+                    )
+                });
+                return Self {
+                    path,
+                    display: format!(":{display}"),
+                    events,
+                    handle: Some(handle),
+                };
+            }
+        }
+
+        fn display(&self) -> String {
+            self.display.clone()
+        }
+
+        fn connect(&self) -> Result<XTestInput> {
+            XTestInput::connect(Some(&self.display()))
+        }
+    }
+
+    fn fake_x_setup() -> Setup {
+        Setup {
+            status: 1,
+            protocol_major_version: 11,
+            protocol_minor_version: 0,
+            length: 0,
+            release_number: 1,
+            resource_id_base: 0x0040_0000,
+            resource_id_mask: 0x003f_ffff,
+            motion_buffer_size: 0,
+            maximum_request_length: 0xffff,
+            image_byte_order: 0u8.into(),
+            bitmap_format_bit_order: 0u8.into(),
+            bitmap_format_scanline_unit: 32,
+            bitmap_format_scanline_pad: 32,
+            min_keycode: 8,
+            max_keycode: 255,
+            vendor: b"agent-shell-test".to_vec(),
+            pixmap_formats: Vec::new(),
+            roots: vec![Screen {
+                root: 0x1234,
+                default_colormap: 0,
+                white_pixel: 0x00ff_ffff,
+                black_pixel: 0,
+                current_input_masks: 0u32.into(),
+                width_in_pixels: 1920,
+                height_in_pixels: 1080,
+                width_in_millimeters: 500,
+                height_in_millimeters: 280,
+                min_installed_maps: 1,
+                max_installed_maps: 1,
+                root_visual: 0,
+                backing_stores: 0u8.into(),
+                save_unders: false,
+                root_depth: 24,
+                allowed_depths: Vec::new(),
+            }],
+        }
+    }
+
+    fn write_x_reply(stream: &mut std::os::unix::net::UnixStream, reply: &[u8]) {
+        let _ = stream.write_all(reply);
+    }
+
+    fn run_fake_x_server(
+        listener: UnixListener,
+        advertise_xtest: bool,
+        close_after_version: bool,
+        events: XEvents,
+    ) {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+
+        // X11 setup 请求：12 字节头 + 认证名/数据（各补齐到 4 字节）。
+        let mut header = [0u8; 12];
+        if stream.read_exact(&mut header).is_err() {
+            return;
+        }
+        let name_len = u16::from_ne_bytes([header[6], header[7]]) as usize;
+        let data_len = u16::from_ne_bytes([header[8], header[9]]) as usize;
+        let padded = |n: usize| n + (4 - n % 4) % 4;
+        let mut auth = vec![0u8; padded(name_len) + padded(data_len)];
+        if stream.read_exact(&mut auth).is_err() {
+            return;
+        }
+        let mut setup = fake_x_setup().serialize();
+        let length = ((setup.len() - 8) / 4) as u16;
+        setup[6..8].copy_from_slice(&length.to_ne_bytes());
+        write_x_reply(&mut stream, &setup);
+
+        let mut sequence: u16 = 0;
+        loop {
+            let mut head = [0u8; 4];
+            if stream.read_exact(&mut head).is_err() {
+                return;
+            }
+            let opcode = head[0];
+            let minor = head[1];
+            let request_len = u16::from_ne_bytes([head[2], head[3]]) as usize * 4;
+            let mut body = vec![0u8; request_len.saturating_sub(4)];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            sequence = sequence.wrapping_add(1);
+            match opcode {
+                // QueryExtension：按夹具决定是否广告 XTEST。
+                98 => {
+                    let name_len = u16::from_ne_bytes([body[0], body[1]]) as usize;
+                    let name = &body[4..4 + name_len];
+                    let present = advertise_xtest && name == b"XTEST";
+                    let mut reply = [0u8; 32];
+                    reply[0] = 1;
+                    reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                    reply[8] = u8::from(present);
+                    reply[9] = 200; // XTEST major opcode
+                    write_x_reply(&mut stream, &reply);
+                }
+                // XTEST 扩展请求（major opcode 由 QueryExtension 回复给出）。
+                200 => match minor {
+                    0 => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = 1;
+                        reply[1] = 2; // major_version
+                        reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
+                        reply[8..10].copy_from_slice(&2u16.to_ne_bytes());
+                        write_x_reply(&mut stream, &reply);
+                        if close_after_version {
+                            // 给客户端留出读取协商应答的时间，随后关闭连接，
+                            // 使下一次注入的 flush 得到可归因的 x11 错误。
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            return;
+                        }
+                    }
+                    // FakeInput：记录键/按钮/移动事件，不回包。
+                    2 => {
+                        let event_type = body[0];
+                        let detail = body[1];
+                        let x = i16::from_ne_bytes([body[20], body[21]]);
+                        let y = i16::from_ne_bytes([body[22], body[23]]);
+                        let event = match event_type {
+                            2 | 3 => Some(XEvent::Key(detail, event_type == 2)),
+                            4 | 5 => Some(XEvent::Button(detail, event_type == 4)),
+                            6 => Some(XEvent::Motion(x, y)),
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            events.lock().expect("x events").push(event);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    async fn wait_x_events(events: &XEvents, count: usize) -> Vec<XEvent> {
+        for _ in 0..200 {
+            {
+                let guard = events.lock().expect("x events");
+                if guard.len() >= count {
+                    return guard.clone();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!(
+            "timed out waiting for fake X events: {:?}",
+            events.lock().expect("x events")
+        );
+    }
+
+    #[tokio::test]
+    async fn connects_to_server_advertising_xtest() {
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X advertises XTEST");
+        assert!(xt.is_available().await);
+        assert!(xt.require_xtest().is_ok());
+    }
+
+    #[tokio::test]
+    async fn construction_fails_when_server_does_not_advertise_xtest() {
+        let server = FakeXServer::start(false, false);
+        match server.connect() {
+            Ok(_) => panic!("missing XTEST extension must not construct"),
+            Err(err) => assert!(
+                matches!(&err, AgentShellError::BackendUnavailable(m)
+                    if m.contains("XTest extension unavailable")),
+                "got: {err:?}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_key_emits_modifier_press_and_reverse_release() {
+        use agent_shell_core::types::{Key, KeyCombo, ModifierMask};
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        let combo = KeyCombo {
+            keys: vec![Key::Char('A')],
+            modifiers: ModifierMask::CTRL,
+        };
+        xt.send_key(&combo).await.expect("inject ctrl+A");
+        let events = wait_x_events(&server.events, 6).await;
+        assert_eq!(
+            events,
+            vec![
+                XEvent::Key(37, true), // Left Control
+                XEvent::Key(50, true), // temporary shift
+                XEvent::Key(38, true), // 'a'
+                XEvent::Key(38, false),
+                XEvent::Key(50, false),
+                XEvent::Key(37, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_text_injects_shifted_symbols() {
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        xt.type_text("a!", 0).await.expect("type two characters");
+        let events = wait_x_events(&server.events, 6).await;
+        assert_eq!(
+            events,
+            vec![
+                XEvent::Key(38, true),
+                XEvent::Key(38, false),
+                XEvent::Key(50, true),
+                XEvent::Key(10, true), // '1'
+                XEvent::Key(10, false),
+                XEvent::Key(50, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_move_and_clicks_map_to_xtest_events() {
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        xt.mouse_move(120, 340).await.expect("move");
+        xt.mouse_click(MouseButton::Left).await.expect("left click");
+        xt.mouse_click(MouseButton::Back).await.expect("back click");
+        let events = wait_x_events(&server.events, 5).await;
+        assert_eq!(
+            events,
+            vec![
+                XEvent::Motion(120, 340),
+                XEvent::Button(1, true),
+                XEvent::Button(1, false),
+                XEvent::Button(8, true),
+                XEvent::Button(8, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_scroll_uses_separate_buttons_per_axis() {
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        xt.mouse_scroll(2, -1).await.expect("scroll up and right");
+        let events = wait_x_events(&server.events, 6).await;
+        assert_eq!(
+            events,
+            vec![
+                XEvent::Button(4, true), // wheel up
+                XEvent::Button(4, false),
+                XEvent::Button(7, true), // wheel right (x2)
+                XEvent::Button(7, false),
+                XEvent::Button(7, true),
+                XEvent::Button(7, false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mouse_move_rejects_coordinates_outside_i16() {
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        let err = xt.mouse_move(40_000, 0).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("out of i16 range")),
+            "got: {err:?}"
+        );
+        assert!(
+            server.events.lock().unwrap().is_empty(),
+            "rejected coordinates must not reach the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn unmapped_characters_are_rejected_before_injection() {
+        use agent_shell_core::types::{Key, KeyCombo, ModifierMask};
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        let combo = KeyCombo {
+            keys: vec![Key::Char('€')],
+            modifiers: ModifierMask::NONE,
+        };
+        let err = xt.send_key(&combo).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("cannot inject character")),
+            "got: {err:?}"
+        );
+        let err = xt.type_text("€", 0).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("cannot type character")),
+            "got: {err:?}"
+        );
+        assert!(server.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unavailable_instance_rejects_every_operation() {
+        use agent_shell_core::types::{Key, KeyCombo, ModifierMask};
+        let server = FakeXServer::start(true, false);
+        let connected = server.connect().expect("fake X");
+        let unavailable = XTestInput {
+            conn: Arc::clone(&connected.conn),
+            root: connected.root,
+            available: false,
+            inject_lock: tokio::sync::Mutex::new(()),
+        };
+        let combo = KeyCombo {
+            keys: vec![Key::Named(KeyName::Return)],
+            modifiers: ModifierMask::NONE,
+        };
+        let mut results = vec![
+            unavailable.send_key(&combo).await,
+            unavailable.type_text("a", 0).await,
+            unavailable.mouse_move(1, 2).await,
+            unavailable.mouse_click(MouseButton::Left).await,
+            unavailable.mouse_scroll(0, 1).await,
+        ];
+        assert!(!unavailable.is_available().await);
+        for result in results.drain(..) {
+            assert!(
+                matches!(&result, Err(AgentShellError::BackendUnavailable(m))
+                    if m.contains("XTest extension unavailable")),
+                "got: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connection_failure_maps_to_input_error() {
+        use agent_shell_core::types::{Key, KeyCombo, ModifierMask};
+        let server = FakeXServer::start(true, true); // 协商后关闭连接
+        let xt = server.connect().expect("handshake completes before close");
+        // 等对端真正关闭连接，下一次 flush 才会得到 EPIPE。
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let combo = KeyCombo {
+            keys: vec![Key::Named(KeyName::Return)],
+            modifiers: ModifierMask::NONE,
+        };
+        let err = xt.send_key(&combo).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("x11 request")),
+            "got: {err:?}"
+        );
+    }
+
+    /// 每个命名键都必须映射到 Xorg 默认 keymap 的 PC/AT evdev+8 键码；
+    /// 表项缺一即该键无法注入。
+    #[test]
+    fn named_keycode_covers_every_named_key() {
+        use KeyName::*;
+        let expected: &[(KeyName, u8)] = &[
+            (Return, 36),
+            (Escape, 9),
+            (BackSpace, 22),
+            (Tab, 23),
+            (Space, 65),
+            (Left, 113),
+            (Right, 114),
+            (Up, 111),
+            (Down, 116),
+            (Home, 110),
+            (End, 115),
+            (PageUp, 112),
+            (PageDown, 117),
+            (Insert, 118),
+            (Delete, 119),
+            (Menu, 135),
+            (F1, 67),
+            (F2, 68),
+            (F3, 69),
+            (F4, 70),
+            (F5, 71),
+            (F6, 72),
+            (F7, 73),
+            (F8, 74),
+            (F9, 75),
+            (F10, 76),
+            (F11, 95),
+            (F12, 96),
+        ];
+        for (name, code) in expected {
+            assert_eq!(named_keycode(*name), Some(*code), "{name:?}");
+        }
+    }
+
+    /// US QWERTY 的字母、数字、标点与 shift 符号折叠：可键入字符给出确定的
+    /// 键码与 shift 需求，不可键入字符返回 None（文本路径据此明确报错）。
+    #[test]
+    fn char_keycode_maps_letters_digits_punctuation_and_shift_symbols() {
+        // 小写 a..z 连续键码；大写复用同一键码并要求 shift。
+        for (i, c) in ('a'..='z').enumerate() {
+            let code = 38 + i as u8;
+            assert_eq!(char_keycode(c), Some((code, false)), "{c}");
+            assert_eq!(
+                char_keycode(c.to_ascii_uppercase()),
+                Some((code, true)),
+                "{c}"
+            );
+        }
+        // 1..9 连续，0 固定在 19。
+        for (i, c) in ('1'..='9').enumerate() {
+            assert_eq!(char_keycode(c), Some((10 + i as u8, false)), "{c}");
+        }
+        assert_eq!(char_keycode('0'), Some((19, false)));
+        // 未折回的标点基键。
+        let base: &[(char, u8)] = &[
+            ('.', 60),
+            (',', 59),
+            ('/', 61),
+            (';', 47),
+            ('\'', 48),
+            ('[', 34),
+            (']', 35),
+            ('\\', 51),
+            ('`', 49),
+            ('-', 20),
+            ('=', 21),
+            (' ', 65),
+        ];
+        for (c, code) in base {
+            assert_eq!(char_keycode(*c), Some((*code, false)), "{c}");
+        }
+        // shift 符号折回底键并标记 shift。
+        let shifted: &[(char, u8)] = &[
+            ('!', 10),
+            ('@', 11),
+            ('#', 12),
+            ('$', 13),
+            ('%', 14),
+            ('^', 15),
+            ('&', 16),
+            ('*', 17),
+            ('(', 18),
+            (')', 19),
+            ('_', 20),
+            ('+', 21),
+            ('{', 34),
+            ('}', 35),
+            ('|', 51),
+            (':', 47),
+            ('\"', 48),
+            ('<', 59),
+            ('>', 60),
+            ('?', 61),
+            ('~', 49),
+        ];
+        for (c, code) in shifted {
+            assert_eq!(char_keycode(*c), Some((*code, true)), "{c}");
+        }
+        assert_eq!(
+            char_keycode('é'),
+            None,
+            "outside US QWERTY must be rejected"
+        );
+        assert_eq!(char_keycode('\n'), None, "newline is not typed as a key");
+    }
 }

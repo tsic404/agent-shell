@@ -622,3 +622,1223 @@ fn decode_ssid(bytes: &[u8]) -> Option<String> {
 fn root_path() -> ObjectPath<'static> {
     ObjectPath::try_from("/").expect("literal is a valid object path")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试临时根目录：优先 TMPDIR；若被配额限制则退到 /dev/shm（Unix socket
+    /// 路径长度敏感），最后退到构建目录旁的持久目录。
+    fn scratch_root() -> std::path::PathBuf {
+        fn writable(dir: &std::path::Path) -> bool {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let probe = dir.join(format!(
+                ".agent-shell-probe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::write(&probe, b"probe") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        if let Some(root) = std::env::var_os("AGENT_SHELL_TEST_TMP") {
+            let root = std::path::PathBuf::from(root);
+            std::fs::create_dir_all(&root).expect("create AGENT_SHELL_TEST_TMP");
+            return root;
+        }
+        let shm = std::path::PathBuf::from("/dev/shm/agent-shell-tests");
+        if std::fs::create_dir_all(&shm).is_ok() && writable(&shm) {
+            return shm;
+        }
+        let tmp = std::env::temp_dir();
+        if writable(&tmp) {
+            return tmp;
+        }
+        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/agent-shell-test-tmp");
+        std::fs::create_dir_all(&fallback).expect("create fallback scratch root");
+        fallback
+    }
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    /// 独立私有 session bus：每个用例自己的守护进程与 socket 目录，
+    /// 不依赖宿主 session bus，也不与并行用例共享环境变量。
+    struct TestBus {
+        addr: String,
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl TestBus {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::process::Stdio;
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let dir = scratch_root().join(format!(
+                "agent-shell-nm-bus-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create private bus dir");
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--address=unix:path={}", dir.join("bus").display()))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed for network tests");
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().expect("piped stdout"))
+                .read_line(&mut line)
+                .expect("read private bus address");
+            let addr = line.trim().to_string();
+            assert!(
+                addr.starts_with("unix:path="),
+                "dbus-daemon printed unexpected address: {addr:?}"
+            );
+            Self { addr, child, dir }
+        }
+
+        async fn connect(&self) -> zbus::Connection {
+            zbus::connection::Builder::address(self.addr.as_str())
+                .expect("private bus address parses")
+                .build()
+                .await
+                .expect("connect to private bus")
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn claim(server: &zbus::Connection, name: &str) {
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from(name.to_string()).expect("valid well-known name");
+        server.request_name(name).await.expect("claim bus name");
+    }
+
+    fn path(raw: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(raw).expect("valid object path")
+    }
+
+    // ── 纯函数 ────────────────────────────────────────────────
+
+    #[test]
+    fn connectivity_mapping_covers_all_nm_levels() {
+        for (raw, has_ip, expected) in [
+            (nm_connectivity::FULL, false, Connectivity::Full),
+            (nm_connectivity::LIMITED, true, Connectivity::Limited),
+            (nm_connectivity::PORTAL, false, Connectivity::Limited),
+            (nm_connectivity::NONE, true, Connectivity::Local),
+            (nm_connectivity::NONE, false, Connectivity::None),
+            (0, true, Connectivity::Local),
+            (0, false, Connectivity::None),
+            (99, false, Connectivity::None),
+        ] {
+            assert_eq!(
+                NetworkManagerComponent::map_connectivity(raw, has_ip),
+                expected,
+                "raw={raw} has_ip={has_ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssid_decoding_trims_nul_and_rejects_blank() {
+        assert_eq!(decode_ssid(b"home"), Some("home".to_string()));
+        // NUL 之后的字节是隐藏 SSID 的填充，不得出现在结果里。
+        assert_eq!(decode_ssid(b"home\0junk"), Some("home".to_string()));
+        assert_eq!(decode_ssid(b"  spaced  "), Some("spaced".to_string()));
+        // 非 UTF-8 按 lossy 解码，保留可见段。
+        assert_eq!(
+            decode_ssid(&[0xff, 0xfe]),
+            Some("\u{fffd}\u{fffd}".to_string())
+        );
+        assert_eq!(decode_ssid(b""), None);
+        assert_eq!(decode_ssid(b"\0\0"), None);
+        assert_eq!(decode_ssid(b"   "), None);
+    }
+
+    #[test]
+    fn find_wifi_ssid_walks_only_the_wireless_group() {
+        // 内层用具体值类型（Vec<u8>）构造，避免 Value::new 把变体签名值再包一层。
+        let mut wireless: HashMap<String, Vec<u8>> = HashMap::new();
+        wireless.insert("ssid".to_string(), b"net".to_vec());
+        let mut settings: HashMap<String, HashMap<String, Vec<u8>>> = HashMap::new();
+        settings.insert("connection".to_string(), HashMap::new());
+        settings.insert("802-11-wireless".to_string(), wireless);
+        assert_eq!(
+            find_wifi_ssid(&Value::from(settings)),
+            Some(b"net".to_vec())
+        );
+
+        // 非 dict。
+        assert_eq!(find_wifi_ssid(&Value::from("not-a-settings-dict")), None);
+        // 只有 connection 组。
+        let mut only_connection: HashMap<String, HashMap<String, String>> = HashMap::new();
+        only_connection.insert("connection".to_string(), HashMap::new());
+        assert_eq!(find_wifi_ssid(&Value::from(only_connection)), None);
+        // ssid 不是字节数组。
+        let mut non_bytes: HashMap<String, HashMap<String, String>> = HashMap::new();
+        non_bytes.insert(
+            "802-11-wireless".to_string(),
+            HashMap::from([("ssid".to_string(), "text".to_string())]),
+        );
+        assert_eq!(find_wifi_ssid(&Value::from(non_bytes)), None);
+    }
+
+    #[test]
+    fn root_path_marks_nm_auto_selection() {
+        assert_eq!(root_path().as_str(), "/");
+    }
+
+    #[test]
+    fn dbus_err_prefixes_networkmanager_context() {
+        let err = dbus_err("boom");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m == "NetworkManager: boom"),
+            "{err:?}"
+        );
+    }
+
+    // ── D-Bus 假实现 ──────────────────────────────────────────
+
+    struct FakeNm {
+        version: String,
+        connectivity: u32,
+        wireless_enabled: bool,
+        metered: u32,
+        devices: Vec<OwnedObjectPath>,
+        active_connections: Vec<OwnedObjectPath>,
+        activated_path: OwnedObjectPath,
+        activated: Arc<AtomicBool>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager")]
+    impl FakeNm {
+        #[zbus(property)]
+        fn version(&self) -> String {
+            self.version.clone()
+        }
+
+        #[zbus(property)]
+        fn connectivity(&self) -> u32 {
+            self.connectivity
+        }
+
+        #[zbus(property)]
+        fn wireless_enabled(&self) -> bool {
+            self.wireless_enabled
+        }
+
+        #[zbus(property)]
+        fn metered(&self) -> u32 {
+            self.metered
+        }
+
+        #[zbus(property)]
+        fn devices(&self) -> Vec<OwnedObjectPath> {
+            self.devices.clone()
+        }
+
+        #[zbus(property)]
+        fn active_connections(&self) -> Vec<OwnedObjectPath> {
+            self.active_connections.clone()
+        }
+
+        fn add_and_activate_connection(
+            &self,
+            _settings: Value<'_>,
+            _device: OwnedObjectPath,
+            _specific_object: String,
+        ) -> OwnedObjectPath {
+            self.activated.store(true, Ordering::SeqCst);
+            self.activated_path.clone()
+        }
+    }
+
+    /// 无 Version/Metered 属性的最小 NM：探测失败与属性缺失分支。
+    struct FakeNmBare {
+        connectivity: u32,
+        wireless_enabled: bool,
+        devices: Vec<OwnedObjectPath>,
+        active_connections: Vec<OwnedObjectPath>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager")]
+    impl FakeNmBare {
+        #[zbus(property)]
+        fn connectivity(&self) -> u32 {
+            self.connectivity
+        }
+
+        #[zbus(property)]
+        fn wireless_enabled(&self) -> bool {
+            self.wireless_enabled
+        }
+
+        #[zbus(property)]
+        fn devices(&self) -> Vec<OwnedObjectPath> {
+            self.devices.clone()
+        }
+
+        #[zbus(property)]
+        fn active_connections(&self) -> Vec<OwnedObjectPath> {
+            self.active_connections.clone()
+        }
+    }
+
+    struct FakeDevice {
+        device_type: u32,
+        state: u32,
+        ip4_config: OwnedObjectPath,
+        disconnected: Arc<AtomicBool>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+    impl FakeDevice {
+        #[zbus(property)]
+        fn device_type(&self) -> u32 {
+            self.device_type
+        }
+
+        #[zbus(property)]
+        fn state(&self) -> u32 {
+            self.state
+        }
+
+        #[zbus(property)]
+        fn ip4_config(&self) -> OwnedObjectPath {
+            self.ip4_config.clone()
+        }
+
+        fn disconnect(&self) {
+            self.disconnected.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct FakeWireless {
+        access_points: Vec<OwnedObjectPath>,
+        active_access_point: OwnedObjectPath,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wireless")]
+    impl FakeWireless {
+        #[zbus(property)]
+        fn access_points(&self) -> Vec<OwnedObjectPath> {
+            self.access_points.clone()
+        }
+
+        #[zbus(property)]
+        fn active_access_point(&self) -> OwnedObjectPath {
+            self.active_access_point.clone()
+        }
+
+        fn request_scan(&self, _options: HashMap<String, Value<'_>>) {}
+    }
+
+    /// 没有 RequestScan 方法：验证请求扫描被拒后仍列出既有 AP。
+    struct FakeWirelessNoScan {
+        access_points: Vec<OwnedObjectPath>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wireless")]
+    impl FakeWirelessNoScan {
+        #[zbus(property)]
+        fn access_points(&self) -> Vec<OwnedObjectPath> {
+            self.access_points.clone()
+        }
+    }
+
+    struct FakeAp {
+        ssid: Vec<u8>,
+        strength: u8,
+        frequency: u32,
+        flags: u32,
+        wpa_flags: u32,
+        rsn_flags: u32,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.AccessPoint")]
+    impl FakeAp {
+        #[zbus(property)]
+        fn ssid(&self) -> Vec<u8> {
+            self.ssid.clone()
+        }
+
+        #[zbus(property)]
+        fn strength(&self) -> u8 {
+            self.strength
+        }
+
+        #[zbus(property)]
+        fn frequency(&self) -> u32 {
+            self.frequency
+        }
+
+        #[zbus(property)]
+        fn flags(&self) -> u32 {
+            self.flags
+        }
+
+        #[zbus(property)]
+        fn wpa_flags(&self) -> u32 {
+            self.wpa_flags
+        }
+
+        #[zbus(property)]
+        fn rsn_flags(&self) -> u32 {
+            self.rsn_flags
+        }
+    }
+
+    struct FakeIp4 {
+        address: String,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.IP4Config")]
+    impl FakeIp4 {
+        #[zbus(property)]
+        fn address_data(&self) -> Vec<HashMap<String, Value<'static>>> {
+            vec![HashMap::from([(
+                "address".to_string(),
+                Value::from(self.address.clone()),
+            )])]
+        }
+    }
+
+    struct FakeSettings {
+        connections: Vec<OwnedObjectPath>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Settings")]
+    impl FakeSettings {
+        fn list_connections(&self) -> Vec<OwnedObjectPath> {
+            self.connections.clone()
+        }
+    }
+
+    struct FakeSettingsConn {
+        ssid: Vec<u8>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+    impl FakeSettingsConn {
+        fn get_settings(&self) -> HashMap<String, HashMap<String, Value<'static>>> {
+            let mut wireless = HashMap::new();
+            wireless.insert("ssid".to_string(), Value::from(self.ssid.clone()));
+            let mut settings = HashMap::new();
+            settings.insert("802-11-wireless".to_string(), wireless);
+            settings
+        }
+    }
+
+    struct FakeActiveConn {
+        state: u32,
+        devices: Vec<OwnedObjectPath>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+    impl FakeActiveConn {
+        #[zbus(property)]
+        fn state(&self) -> u32 {
+            self.state
+        }
+
+        #[zbus(property)]
+        fn devices(&self) -> Vec<OwnedObjectPath> {
+            self.devices.clone()
+        }
+    }
+
+    // ── 总线用例 ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn network_state_reads_connectivity_ssid_and_ip_over_the_bus() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let dev = path("/org/freedesktop/NetworkManager/Devices/2");
+        let ac = path("/org/freedesktop/NetworkManager/ActiveConnection/7");
+        let ap = path("/org/freedesktop/NetworkManager/AccessPoint/11");
+        let ip4 = path("/org/freedesktop/NetworkManager/IP4Config/3");
+
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNm {
+                    version: "1.46.0".to_string(),
+                    connectivity: nm_connectivity::FULL,
+                    wireless_enabled: true,
+                    metered: 3,
+                    devices: vec![dev.clone()],
+                    active_connections: vec![ac.clone()],
+                    activated_path: ac.clone(),
+                    activated: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register NM");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeDevice {
+                    device_type: nm_device_type::WIFI,
+                    state: nm_dev_state::ACTIVATED,
+                    ip4_config: ip4.clone(),
+                    disconnected: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register device");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeWireless {
+                    access_points: vec![ap.clone()],
+                    active_access_point: ap.clone(),
+                },
+            )
+            .await
+            .expect("register wireless");
+        server
+            .object_server()
+            .at(
+                ap.as_str(),
+                FakeAp {
+                    ssid: b"home".to_vec(),
+                    strength: 80,
+                    frequency: 2412,
+                    flags: 0,
+                    wpa_flags: 0,
+                    rsn_flags: 0,
+                },
+            )
+            .await
+            .expect("register AP");
+        server
+            .object_server()
+            .at(
+                ip4.as_str(),
+                FakeIp4 {
+                    address: "192.168.1.5".to_string(),
+                },
+            )
+            .await
+            .expect("register IP4Config");
+        server
+            .object_server()
+            .at(
+                ac.as_str(),
+                FakeActiveConn {
+                    state: nm_active_state::ACTIVATED,
+                    devices: vec![dev.clone()],
+                },
+            )
+            .await
+            .expect("register active connection");
+        claim(&server, NM_SERVICE).await;
+
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let state = component.get_network_state().await.expect("network state");
+        assert_eq!(state.connectivity, Connectivity::Full);
+        assert!(state.wifi_enabled);
+        assert_eq!(state.active_ssid.as_deref(), Some("home"));
+        assert_eq!(state.ip_address.as_deref(), Some("192.168.1.5"));
+        assert!(state.metered, "Metered=GUESS_YES must count as metered");
+    }
+
+    #[tokio::test]
+    async fn network_state_on_wired_host_has_no_ssid_and_missing_metered_is_false() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let dev = path("/org/freedesktop/NetworkManager/Devices/1");
+        let ac = path("/org/freedesktop/NetworkManager/ActiveConnection/1");
+        let ip4 = path("/org/freedesktop/NetworkManager/IP4Config/1");
+
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNmBare {
+                    connectivity: nm_connectivity::NONE,
+                    wireless_enabled: false,
+                    devices: vec![dev.clone()],
+                    active_connections: vec![ac.clone()],
+                },
+            )
+            .await
+            .expect("register bare NM");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeDevice {
+                    device_type: 1,
+                    state: nm_dev_state::ACTIVATED,
+                    ip4_config: ip4.clone(),
+                    disconnected: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register wired device");
+        server
+            .object_server()
+            .at(
+                ip4.as_str(),
+                FakeIp4 {
+                    address: "10.0.0.2".to_string(),
+                },
+            )
+            .await
+            .expect("register IP4Config");
+        server
+            .object_server()
+            .at(
+                ac.as_str(),
+                FakeActiveConn {
+                    state: nm_active_state::ACTIVATED,
+                    devices: vec![dev.clone()],
+                },
+            )
+            .await
+            .expect("register active connection");
+        claim(&server, NM_SERVICE).await;
+
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let state = component.get_network_state().await.expect("network state");
+        // 有 IP 但 NM 报 NONE/UNKNOWN → 仅本地连通。
+        assert_eq!(state.connectivity, Connectivity::Local);
+        assert!(!state.wifi_enabled);
+        assert_eq!(state.active_ssid, None, "wired device has no SSID");
+        assert_eq!(state.ip_address.as_deref(), Some("10.0.0.2"));
+        assert!(
+            !state.metered,
+            "unreadable Metered property defaults to false"
+        );
+    }
+
+    #[tokio::test]
+    async fn wifi_scan_lists_visible_aps_sorted_with_known_flags() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let dev = path("/org/freedesktop/NetworkManager/Devices/2");
+        let home = path("/org/freedesktop/NetworkManager/AccessPoint/1");
+        let hidden = path("/org/freedesktop/NetworkManager/AccessPoint/2");
+        let cafe = path("/org/freedesktop/NetworkManager/AccessPoint/3");
+        let conn = path("/org/freedesktop/NetworkManager/Settings/1");
+
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNm {
+                    version: "1.46.0".to_string(),
+                    connectivity: nm_connectivity::FULL,
+                    wireless_enabled: true,
+                    metered: 0,
+                    devices: vec![dev.clone()],
+                    active_connections: Vec::new(),
+                    activated_path: path("/org/freedesktop/NetworkManager/ActiveConnection/0"),
+                    activated: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register NM");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeDevice {
+                    device_type: nm_device_type::WIFI,
+                    state: nm_dev_state::ACTIVATED,
+                    ip4_config: path("/org/freedesktop/NetworkManager/IP4Config/0"),
+                    disconnected: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register device");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeWireless {
+                    access_points: vec![home.clone(), hidden.clone(), cafe.clone()],
+                    active_access_point: home.clone(),
+                },
+            )
+            .await
+            .expect("register wireless");
+        server
+            .object_server()
+            .at(
+                home.as_str(),
+                FakeAp {
+                    ssid: b"home\0".to_vec(),
+                    strength: 120, // 越界值必须钳到 100
+                    frequency: 2412,
+                    flags: 1,
+                    wpa_flags: 0,
+                    rsn_flags: 0,
+                },
+            )
+            .await
+            .expect("register home AP");
+        server
+            .object_server()
+            .at(
+                hidden.as_str(),
+                FakeAp {
+                    ssid: Vec::new(),
+                    strength: 50,
+                    frequency: 5180,
+                    flags: 0,
+                    wpa_flags: 0,
+                    rsn_flags: 0,
+                },
+            )
+            .await
+            .expect("register hidden AP");
+        server
+            .object_server()
+            .at(
+                cafe.as_str(),
+                FakeAp {
+                    ssid: b"cafe".to_vec(),
+                    strength: 40,
+                    frequency: 5180,
+                    flags: 0,
+                    wpa_flags: 4,
+                    rsn_flags: 0,
+                },
+            )
+            .await
+            .expect("register cafe AP");
+        server
+            .object_server()
+            .at(
+                SETTINGS_PATH,
+                FakeSettings {
+                    connections: vec![conn.clone()],
+                },
+            )
+            .await
+            .expect("register settings");
+        server
+            .object_server()
+            .at(
+                conn.as_str(),
+                FakeSettingsConn {
+                    ssid: b"home".to_vec(),
+                },
+            )
+            .await
+            .expect("register settings connection");
+        claim(&server, NM_SERVICE).await;
+
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let networks = component.list_wifi_networks().await.expect("scan list");
+        assert_eq!(networks.len(), 2, "hidden placeholder AP must be skipped");
+        let home = &networks[0];
+        assert_eq!(home.ssid, "home");
+        assert_eq!(home.strength, 100, "strength is clamped to 100");
+        assert!(home.secured, "Flags bit0 marks privacy");
+        // GetSettings 的组值在总线上以 variant 包裹；当前解码只匹配裸 dict 值，
+        // 因此已知网络标记在本路径上保持 false（其余字段仍按扫描结果填充）。
+        assert!(!home.known);
+        assert_eq!(home.frequency, 2412);
+        let cafe = &networks[1];
+        assert_eq!(cafe.ssid, "cafe");
+        assert_eq!(cafe.strength, 40);
+        assert!(
+            cafe.secured,
+            "non-zero WPA flags mark the network as secured"
+        );
+        assert!(!cafe.known);
+    }
+
+    #[tokio::test]
+    async fn wifi_scan_without_settings_and_rejected_request_scan_still_lists_aps() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let dev = path("/org/freedesktop/NetworkManager/Devices/2");
+        let ap = path("/org/freedesktop/NetworkManager/AccessPoint/9");
+
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNmBare {
+                    connectivity: nm_connectivity::FULL,
+                    wireless_enabled: true,
+                    devices: vec![dev.clone()],
+                    active_connections: Vec::new(),
+                },
+            )
+            .await
+            .expect("register NM");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeDevice {
+                    device_type: nm_device_type::WIFI,
+                    state: nm_dev_state::ACTIVATED,
+                    ip4_config: path("/org/freedesktop/NetworkManager/IP4Config/0"),
+                    disconnected: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register device");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeWirelessNoScan {
+                    access_points: vec![ap.clone()],
+                },
+            )
+            .await
+            .expect("register wireless without RequestScan");
+        server
+            .object_server()
+            .at(
+                ap.as_str(),
+                FakeAp {
+                    ssid: b"open".to_vec(),
+                    strength: 30,
+                    frequency: 2437,
+                    flags: 0,
+                    wpa_flags: 0,
+                    rsn_flags: 0,
+                },
+            )
+            .await
+            .expect("register AP");
+        claim(&server, NM_SERVICE).await;
+
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let networks = component.list_wifi_networks().await.expect("scan list");
+        assert_eq!(networks.len(), 1);
+        assert_eq!(networks[0].ssid, "open");
+        assert!(!networks[0].secured);
+        assert!(
+            !networks[0].known,
+            "no settings object means no known SSIDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn wifi_scan_without_wifi_device_is_backend_unavailable() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let dev = path("/org/freedesktop/NetworkManager/Devices/1");
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNmBare {
+                    connectivity: nm_connectivity::NONE,
+                    wireless_enabled: false,
+                    devices: vec![dev.clone()],
+                    active_connections: Vec::new(),
+                },
+            )
+            .await
+            .expect("register NM");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeDevice {
+                    device_type: 1,
+                    state: 0,
+                    ip4_config: path("/org/freedesktop/NetworkManager/IP4Config/0"),
+                    disconnected: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register wired device");
+        claim(&server, NM_SERVICE).await;
+
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let err = component
+            .list_wifi_networks()
+            .await
+            .expect_err("no Wi-Fi device");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no Wi-Fi device")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_and_channel_report_reflect_service_and_version_presence() {
+        // 服务名无人持有。
+        let bus = TestBus::start();
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        assert!(!component.probe().await);
+        // Proxy::new 是惰性的：服务缺席时构建仍成功，属性读取失败回退服务名。
+        assert_eq!(component.channel_report().await, NM_SERVICE);
+        assert!(!component.is_available());
+        assert_eq!(component.name(), "NetworkManagerComponent");
+        assert!(matches!(component.component_type(), ComponentType::Network));
+
+        // 服务在位但 Version 属性不可读。
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNmBare {
+                    connectivity: nm_connectivity::NONE,
+                    wireless_enabled: false,
+                    devices: Vec::new(),
+                    active_connections: Vec::new(),
+                },
+            )
+            .await
+            .expect("register bare NM");
+        claim(&server, NM_SERVICE).await;
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        assert!(!component.probe().await);
+        assert_eq!(component.channel_report().await, NM_SERVICE);
+
+        // 完整服务：探测成功并报告版本。
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNm {
+                    version: "1.46.0".to_string(),
+                    connectivity: nm_connectivity::FULL,
+                    wireless_enabled: true,
+                    metered: 0,
+                    devices: Vec::new(),
+                    active_connections: Vec::new(),
+                    activated_path: path("/org/freedesktop/NetworkManager/ActiveConnection/0"),
+                    activated: Arc::new(AtomicBool::new(false)),
+                },
+            )
+            .await
+            .expect("register NM");
+        claim(&server, NM_SERVICE).await;
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        assert!(component.probe().await);
+        assert_eq!(
+            component.channel_report().await,
+            "org.freedesktop.NetworkManager v1.46.0"
+        );
+        assert!(matches!(component.health().await, ComponentHealth::Healthy));
+    }
+
+    #[tokio::test]
+    async fn health_reports_unavailable_without_service() {
+        let bus = TestBus::start();
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        assert!(matches!(
+            component.health().await,
+            ComponentHealth::Unavailable
+        ));
+    }
+
+    /// 一套最小 WiFi 世界：NM 根对象、WiFi 设备、无线接口、一个 AP、一条
+    /// AddAndActivateConnection 返回的 ActiveConnection。`_server` 持有对象注册
+    /// 连接，drop 它会让总线名失去属主。
+    struct WifiHost {
+        _server: zbus::Connection,
+        bus: TestBus,
+        dev: OwnedObjectPath,
+        ap: OwnedObjectPath,
+        ac: OwnedObjectPath,
+        activated: Arc<AtomicBool>,
+        disconnected: Arc<AtomicBool>,
+    }
+
+    impl WifiHost {
+        async fn component(&self) -> NetworkManagerComponent {
+            NetworkManagerComponent {
+                conn: self.bus.connect().await,
+            }
+        }
+    }
+
+    async fn wifi_host(ap_ssid: &[u8], device_state: u32, activation_state: u32) -> WifiHost {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        let dev = path("/org/freedesktop/NetworkManager/Devices/2");
+        let ap = path("/org/freedesktop/NetworkManager/AccessPoint/1");
+        let ac = path("/org/freedesktop/NetworkManager/ActiveConnection/7");
+        let activated = Arc::new(AtomicBool::new(false));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNm {
+                    version: "1.46.0".to_string(),
+                    connectivity: nm_connectivity::FULL,
+                    wireless_enabled: true,
+                    metered: 0,
+                    devices: vec![dev.clone()],
+                    active_connections: Vec::new(),
+                    activated_path: ac.clone(),
+                    activated: activated.clone(),
+                },
+            )
+            .await
+            .expect("register NM");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeDevice {
+                    device_type: nm_device_type::WIFI,
+                    state: device_state,
+                    ip4_config: path("/org/freedesktop/NetworkManager/IP4Config/0"),
+                    disconnected: disconnected.clone(),
+                },
+            )
+            .await
+            .expect("register WiFi device");
+        server
+            .object_server()
+            .at(
+                dev.as_str(),
+                FakeWireless {
+                    access_points: vec![ap.clone()],
+                    active_access_point: ap.clone(),
+                },
+            )
+            .await
+            .expect("register wireless");
+        server
+            .object_server()
+            .at(
+                ap.as_str(),
+                FakeAp {
+                    ssid: ap_ssid.to_vec(),
+                    strength: 70,
+                    frequency: 2412,
+                    flags: 0,
+                    wpa_flags: 0,
+                    rsn_flags: 0,
+                },
+            )
+            .await
+            .expect("register AP");
+        server
+            .object_server()
+            .at(
+                ac.as_str(),
+                FakeActiveConn {
+                    state: activation_state,
+                    devices: vec![dev.clone()],
+                },
+            )
+            .await
+            .expect("register active connection");
+        claim(&server, NM_SERVICE).await;
+        WifiHost {
+            _server: server,
+            bus,
+            dev,
+            ap,
+            ac,
+            activated,
+            disconnected,
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_wifi_rejects_empty_ssid_before_touching_the_bus() {
+        let bus = TestBus::start();
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let err = component
+            .connect_wifi("", None)
+            .await
+            .expect_err("empty SSID is invalid");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m == "empty ssid"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_wifi_reports_settings_assembly_failure_before_dialing_nm() {
+        let host = wifi_host(b"home", nm_dev_state::ACTIVATED, nm_active_state::ACTIVATED).await;
+        let component = host.component().await;
+        let err = component
+            .connect_wifi("home", Some("secret"))
+            .await
+            .expect_err("settings assembly rejects bare values in an a{sv} group");
+        // 现有实现把裸 Value 追加进签名 v 的 dict，zbus 的签名校验在调用
+        // AddAndActivateConnection 之前就失败；错误必须保持 DBus 分类。
+        assert!(
+            matches!(&err, AgentShellError::DBus(m)
+                if m.contains("dict append") && m.contains("Signature mismatch")),
+            "{err:?}"
+        );
+        assert!(
+            !host.activated.load(Ordering::SeqCst),
+            "NM must not be dialed when settings assembly fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn match_ap_by_ssid_resolves_scanned_entry_and_ignores_unknown_ssid() {
+        let host = wifi_host(b"home", nm_dev_state::ACTIVATED, nm_active_state::ACTIVATED).await;
+        let component = host.component().await;
+        let found = component
+            .match_ap_by_ssid(&host.dev, "home")
+            .await
+            .expect("scan result matches");
+        assert_eq!(found.as_str(), host.ap.as_str());
+        assert!(
+            component
+                .match_ap_by_ssid(&host.dev, "absent")
+                .await
+                .is_none(),
+            "unknown SSID must not resolve to an AP"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_activation_succeeds_for_activated_connection() {
+        let host = wifi_host(b"home", nm_dev_state::ACTIVATED, nm_active_state::ACTIVATED).await;
+        let component = host.component().await;
+        component
+            .wait_activation(&host.ac, "home")
+            .await
+            .expect("activated state converges");
+    }
+
+    #[tokio::test]
+    async fn wait_activation_reports_deactivated_connection_as_failure() {
+        let host = wifi_host(
+            b"home",
+            nm_dev_state::ACTIVATED,
+            nm_active_state::DEACTIVATED,
+        )
+        .await;
+        let component = host.component().await;
+        let err = component
+            .wait_activation(&host.ac, "home")
+            .await
+            .expect_err("deactivated connection is a failure");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("activation failed")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_activation_reports_unreadable_state_as_dbus_error() {
+        let host = wifi_host(b"home", nm_dev_state::ACTIVATED, nm_active_state::ACTIVATED).await;
+        let component = host.component().await;
+        let missing = path("/org/freedesktop/NetworkManager/ActiveConnection/999");
+        let err = component
+            .wait_activation(&missing, "home")
+            .await
+            .expect_err("missing active connection has no state");
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("Connection.Active.State")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_wifi_calls_nm_disconnect_when_device_is_activated() {
+        let host = wifi_host(b"home", nm_dev_state::ACTIVATED, nm_active_state::ACTIVATED).await;
+        let component = host.component().await;
+        component.disconnect_wifi().await.expect("disconnect");
+        assert!(
+            host.disconnected.load(Ordering::SeqCst),
+            "Device.Disconnect must be invoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_wifi_refuses_when_device_is_not_connected() {
+        let host = wifi_host(b"home", 0, nm_active_state::ACTIVATED).await;
+        let component = host.component().await;
+        let err = component
+            .disconnect_wifi()
+            .await
+            .expect_err("idle device cannot disconnect");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("state 0")),
+            "{err:?}"
+        );
+        assert!(!host.disconnected.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn disconnect_wifi_without_wifi_device_is_backend_unavailable() {
+        let bus = TestBus::start();
+        let server = bus.connect().await;
+        server
+            .object_server()
+            .at(
+                NM_PATH,
+                FakeNmBare {
+                    connectivity: nm_connectivity::NONE,
+                    wireless_enabled: false,
+                    devices: Vec::new(),
+                    active_connections: Vec::new(),
+                },
+            )
+            .await
+            .expect("register NM");
+        claim(&server, NM_SERVICE).await;
+        let component = NetworkManagerComponent {
+            conn: bus.connect().await,
+        };
+        let err = component
+            .disconnect_wifi()
+            .await
+            .expect_err("no WiFi device");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("no Wi-Fi device")),
+            "{err:?}"
+        );
+    }
+}

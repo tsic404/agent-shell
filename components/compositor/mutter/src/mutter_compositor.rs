@@ -742,12 +742,15 @@ mod tests {
 
     impl TestBus {
         async fn start() -> Self {
-            let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("dbus-daemon must be installed for mutter doctor tests");
+            let mut child = {
+                let _fork_guard = crate::fork_guard::lock();
+                std::process::Command::new("dbus-daemon")
+                    .args(["--session", "--nofork", "--print-address=1"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("dbus-daemon must be installed for mutter doctor tests")
+            };
             let stdout = child.stdout.take().expect("piped stdout");
             let addr = read_address_line(stdout);
             assert!(
@@ -817,14 +820,29 @@ mod tests {
                 return (false, "shell-side failure: Eval unavailable".to_string());
             }
             if script.contains("workspace_manager") {
-                (
+                return (
                     true,
                     serde_json::to_string(GNOME_LIST_WORKSPACES_PAYLOAD)
                         .expect("encode shell Eval result"),
-                )
-            } else {
-                (true, "null".to_string())
+                );
             }
+            // 窗口列表脚本（唯一带 hasFocus 的 JS 片段）。
+            if script.contains("get_window_actors") && script.contains("hasFocus") {
+                return (
+                    true,
+                    serde_json::to_string(GNOME_LIST_WINDOWS_PAYLOAD)
+                        .expect("encode shell Eval result"),
+                );
+            }
+            // 聚焦脚本返回 'true'/'false' 字符串（窗口是否找到）。
+            if script.contains("meta_window.activate") {
+                let found = script.contains("52877633");
+                return (
+                    true,
+                    format!("\"{}\"", if found { "true" } else { "false" }),
+                );
+            }
+            (true, "null".to_string())
         }
 
         #[zbus(property)]
@@ -913,7 +931,7 @@ mod tests {
     /// 采集自 gnome-text-editor 窗口：几何是 `get_frame_rect` 四边显式取值的
     /// 结果；`workspace` 是 0 基序号；`windowType` 是契约枚举名。载荷形状即
     /// 扩展与 daemon 之间的线格式。
-    const GNOME_LIST_WINDOWS_PAYLOAD: &str = r#"[{"id":52877633,"title":"New Document (Draft) - Text Editor","appId":"org.gnome.TextEditor","pid":619,"minimized":false,"maximized":false,"fullscreen":false,"geometry":{"x":290,"y":156,"width":700,"height":520},"workspace":0,"windowType":"Normal","keepAbove":false,"hasFocus":false}]"#;
+    const GNOME_LIST_WINDOWS_PAYLOAD: &str = r#"[{"id":52877633,"title":"New Document (Draft) - Text Editor","appId":"org.gnome.TextEditor","pid":619,"minimized":false,"maximized":false,"fullscreen":false,"geometry":{"x":290,"y":156,"width":700,"height":520},"workspace":0,"windowType":"Normal","keepAbove":false,"hasFocus":true}]"#;
 
     /// GNOME 51.1 真机会话 `ListWorkspaces` 的返回串（两工作区，第 1 个当前）。
     const GNOME_LIST_WORKSPACES_PAYLOAD: &str = r#"[{"id":0,"name":"Workspace 1","number":1,"isActive":true},{"id":1,"name":"Workspace 2","number":2,"isActive":false}]"#;
@@ -1251,5 +1269,208 @@ mod tests {
             wayland_display_name(Some("".into()), Some("3".into())),
             "fd:3"
         );
+    }
+
+    /// Eval 路径（<47）：窗口分发方法全部走 org.gnome.Shell.Eval 且
+    /// 不支持移动/缩放/工作区切换/事件流。
+    #[tokio::test]
+    async fn eval_path_dispatches_window_ops_and_rejects_unsupported_ones() {
+        use agent_shell_core::error::AgentShellError;
+        use agent_shell_core::types::{DesktopEnvironment, WindowId, WorkspaceId};
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell(&bus).await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Eval);
+
+        let windows = comp.list_windows().await.expect("eval windows");
+        assert_eq!(windows.len(), 1);
+        let id = windows[0].id.clone();
+        assert_eq!(id.native_id, "52877633");
+        assert_eq!(
+            comp.get_window_info(&id).await.unwrap().title,
+            windows[0].title
+        );
+
+        let active = comp
+            .get_active_window()
+            .await
+            .expect("eval active window")
+            .expect("hasFocus=true makes it active");
+        assert_eq!(active.id, id);
+
+        comp.focus_window(&id).await.expect("focus found window");
+        let absent = WindowId {
+            native_id: "424242".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert!(
+            matches!(
+                comp.focus_window(&absent).await,
+                Err(AgentShellError::DBus(_))
+            ),
+            "shell-side false must surface as an eval error"
+        );
+        let injection = WindowId {
+            native_id: "1; rm -rf /".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert!(matches!(
+            comp.focus_window(&injection).await,
+            Err(AgentShellError::DBus(_))
+        ));
+
+        comp.close_window(&id).await.expect("close");
+        comp.minimize_window(&id).await.expect("minimize");
+        comp.unminimize_window(&id).await.expect("unminimize");
+        comp.maximize_window(&id).await.expect("maximize");
+
+        assert!(matches!(
+            comp.move_window(&id, 1, 2).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.resize_window(&id, 10, 20).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.set_window_geometry(&id, agent_shell_core::types::Rect::default())
+                .await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        let ws = WorkspaceId {
+            native_id: "0".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert!(matches!(
+            comp.activate_workspace(&ws).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.move_window_to_workspace(&id, &ws).await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            comp.subscribe().await,
+            Err(AgentShellError::NotImplemented(_))
+        ));
+
+        let missing = WindowId {
+            native_id: "777".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert!(matches!(
+            comp.get_window_info(&missing).await,
+            Err(AgentShellError::WindowNotFound(_))
+        ));
+
+        // DisplayConfig 服务不在 fake bus 上：健康降级、布局读取报错。
+        assert!(matches!(
+            comp.health().await,
+            agent_shell_core::component::ComponentHealth::Degraded(_)
+        ));
+        assert!(comp.list_monitors().await.is_err());
+
+        // 异步 doctor 补齐 ScreenSaver 探测（未注册 → ⚠）。
+        let lines = comp.doctor_lines_async().await;
+        assert!(lines[3].contains("ScreenSaver ⚠"), "{lines:?}");
+        assert!(lines[1].contains("GNOME 45.2 (Eval 可用)"), "{lines:?}");
+
+        let caps = comp.capabilities();
+        assert!(caps.window_management);
+        assert!(!caps.workspace_management);
+        assert!(caps.monitor_layout);
+        assert!(!caps.window_events);
+        assert!(!caps.workspace_events);
+        assert!(!caps.native_input);
+        assert!(!caps.native_capture);
+        assert!(!caps.virtual_desktops);
+        assert_eq!(comp.name(), "mutter-compositor");
+        assert!(comp.is_available());
+    }
+
+    /// Extension 路径（47+）：窗口方法经 org.gnome.Shell.AgentShell 调用，
+    /// 三个 D-Bus 信号归一化为统一事件；坏载荷跳过不中断流。
+    #[tokio::test]
+    async fn extension_path_dispatches_window_ops() {
+        use agent_shell_core::error::AgentShellError;
+        use agent_shell_core::types::{DesktopEnvironment, WindowId};
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_version(&bus, "51.1", true).await;
+        let _agent = spawn_fake_agent_shell(&bus, GNOME_LIST_WINDOWS_PAYLOAD).await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Extension);
+
+        let windows = comp.list_windows().await.expect("extension windows");
+        assert_eq!(windows.len(), 1);
+        let id = windows[0].id.clone();
+        assert!(comp
+            .get_active_window()
+            .await
+            .expect("active call")
+            .is_none());
+
+        comp.focus_window(&id).await.expect("extension focus");
+        comp.close_window(&id).await.expect("extension close");
+        comp.minimize_window(&id).await.expect("extension minimize");
+        comp.unminimize_window(&id)
+            .await
+            .expect("extension unminimize");
+        comp.maximize_window(&id).await.expect("extension maximize");
+        comp.move_window(&id, 5, 6).await.expect("extension move");
+
+        let bad = WindowId {
+            native_id: "not-a-number".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert!(matches!(
+            comp.focus_window(&bad).await,
+            Err(AgentShellError::BackendUnavailable(_))
+        ));
+        assert!(matches!(
+            comp.move_window(&bad, 0, 0).await,
+            Err(AgentShellError::BackendUnavailable(_))
+        ));
+
+        let missing = WindowId {
+            native_id: "999".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert!(matches!(
+            comp.get_window_info(&missing).await,
+            Err(AgentShellError::WindowNotFound(_))
+        ));
+
+        // 事件流可订阅；信号归一化在 extension.rs 单测覆盖（本连接无匹配
+        // 规则，广播信号不进入 MessageStream）。
+        let stream = comp.subscribe().await.expect("extension signals");
+        drop(stream);
+
+        assert!(comp.list_monitors().await.is_err());
+        assert!(matches!(
+            comp.health().await,
+            agent_shell_core::component::ComponentHealth::Degraded(_)
+        ));
+    }
+
+    /// ScreenSaver 服务在位性探测：注册即 ✓，并缓存结果供后续渲染。
+    #[tokio::test]
+    async fn screensaver_probe_reflects_registered_service() {
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell(&bus).await;
+        let conn = bus.connect().await;
+        use zbus::names::WellKnownName;
+        conn.request_name(
+            WellKnownName::try_from("org.gnome.ScreenSaver".to_string()).expect("valid name"),
+        )
+        .await
+        .expect("claim screensaver name");
+
+        let comp = build(&bus, None).await;
+        assert!(comp.ensure_screensaver_probe().await);
+        assert!(comp.ensure_screensaver_probe().await, "cached true");
+        let lines = comp.doctor_lines();
+        assert!(lines[3].contains("ScreenSaver ✓"), "{lines:?}");
     }
 }

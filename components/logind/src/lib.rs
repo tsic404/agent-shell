@@ -370,6 +370,7 @@ mod tests {
     struct MockLogin1 {
         reboot: Arc<Mutex<PowerReply>>,
         poweroff: Arc<Mutex<PowerReply>>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     #[zbus::interface(name = "org.freedesktop.login1.Manager")]
@@ -396,6 +397,108 @@ mod tests {
                 )),
                 PowerReply::Failed => Err(zbus::fdo::Error::Failed("mock failure".to_string())),
             }
+        }
+
+        fn list_sessions(&self) -> Vec<(String, u32, String, String, OwnedObjectPath)> {
+            vec![(
+                "session-1".to_string(),
+                1000,
+                "alice".to_string(),
+                "seat0".to_string(),
+                session_path(),
+            )]
+        }
+
+        fn get_session(&self, id: String) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.calls.lock().push(format!("GetSession({id})"));
+            if id == "session-1" {
+                Ok(session_path())
+            } else {
+                Err(zbus::fdo::Error::Failed(format!("unknown session {id}")))
+            }
+        }
+
+        fn reboot(&self, interactive: bool) {
+            self.calls.lock().push(format!("Reboot({interactive})"));
+        }
+
+        fn power_off(&self, interactive: bool) {
+            self.calls.lock().push(format!("PowerOff({interactive})"));
+        }
+    }
+
+    /// mock 会话对象路径：ObjectPath 元素只允许字母/数字/下划线。
+    const SESSION_PATH: &str = "/org/freedesktop/login1/session/s1";
+
+    fn session_path() -> OwnedObjectPath {
+        OwnedObjectPath::try_from(SESSION_PATH).expect("static session path")
+    }
+
+    struct MockSession {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl MockSession {
+        #[zbus(property)]
+        fn id(&self) -> String {
+            "session-1".to_string()
+        }
+
+        #[zbus(property)]
+        fn user(&self) -> (u32, OwnedObjectPath) {
+            (
+                1000,
+                OwnedObjectPath::try_from("/org/freedesktop/login1/user/_1000")
+                    .expect("static user path"),
+            )
+        }
+
+        #[zbus(property)]
+        fn name(&self) -> String {
+            "alice".to_string()
+        }
+
+        #[zbus(property)]
+        fn seat(&self) -> (String, OwnedObjectPath) {
+            (
+                "seat0".to_string(),
+                OwnedObjectPath::try_from("/org/freedesktop/login1/seat/seat0")
+                    .expect("static seat path"),
+            )
+        }
+
+        #[zbus(property)]
+        fn display(&self) -> String {
+            ":1".to_string()
+        }
+
+        #[zbus(property)]
+        fn remote(&self) -> bool {
+            false
+        }
+
+        #[zbus(property)]
+        fn remote_host(&self) -> String {
+            String::new()
+        }
+
+        #[zbus(property)]
+        fn state(&self) -> String {
+            "active".to_string()
+        }
+
+        #[zbus(property, name = "TTY")]
+        fn tty(&self) -> String {
+            "tty3".to_string()
+        }
+
+        fn lock(&self) {
+            self.calls.lock().push("Session.Lock".to_string());
+        }
+
+        fn unlock(&self) {
+            self.calls.lock().push("Session.Unlock".to_string());
         }
     }
 
@@ -474,13 +577,16 @@ mod tests {
         zbus::Connection,
         Arc<Mutex<PowerReply>>,
         Arc<Mutex<PowerReply>>,
+        Arc<Mutex<Vec<String>>>,
         LogindComponent,
     ) {
         let reboot = Arc::new(Mutex::new(PowerReply::Challenge));
         let poweroff = Arc::new(Mutex::new(PowerReply::Challenge));
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let mock = MockLogin1 {
             reboot: Arc::clone(&reboot),
             poweroff: Arc::clone(&poweroff),
+            calls: Arc::clone(&calls),
         };
         let server = bus.connect().await;
         server
@@ -488,6 +594,16 @@ mod tests {
             .at("/org/freedesktop/login1", mock)
             .await
             .expect("register mock login1 manager");
+        server
+            .object_server()
+            .at(
+                SESSION_PATH,
+                MockSession {
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .await
+            .expect("register mock login1 session");
         let name =
             WellKnownName::try_from("org.freedesktop.login1".to_string()).expect("valid bus name");
         server
@@ -497,13 +613,13 @@ mod tests {
         let comp = LogindComponent {
             conn: bus.connect().await,
         };
-        (server, reboot, poweroff, comp)
+        (server, reboot, poweroff, calls, comp)
     }
 
     #[tokio::test]
     async fn can_reboot_poweroff_yes_true_no_false() {
         let bus = TestBus::start().await;
-        let (_server, reboot, poweroff, comp) = spawn_mock_login1(&bus).await;
+        let (_server, reboot, poweroff, _calls, comp) = spawn_mock_login1(&bus).await;
         *reboot.lock() = PowerReply::Yes;
         *poweroff.lock() = PowerReply::No;
         assert!(comp.can_reboot().await.unwrap(), "yes 应归 true");
@@ -514,7 +630,7 @@ mod tests {
     async fn can_reboot_poweroff_challenge_normalizes_to_false() {
         let bus = TestBus::start().await;
         // spawn_mock_login1 默认 Challenge——真机无 polkit 授权的实际回复。
-        let (_server, _reboot, _poweroff, comp) = spawn_mock_login1(&bus).await;
+        let (_server, _reboot, _poweroff, _calls, comp) = spawn_mock_login1(&bus).await;
         assert!(!comp.can_reboot().await.unwrap(), "challenge 应归 false");
         assert!(!comp.can_poweroff().await.unwrap(), "challenge 应归 false");
     }
@@ -522,7 +638,7 @@ mod tests {
     #[tokio::test]
     async fn can_reboot_poweroff_access_denied_maps_to_permission() {
         let bus = TestBus::start().await;
-        let (_server, reboot, poweroff, comp) = spawn_mock_login1(&bus).await;
+        let (_server, reboot, poweroff, _calls, comp) = spawn_mock_login1(&bus).await;
         *reboot.lock() = PowerReply::Denied;
         *poweroff.lock() = PowerReply::Denied;
         assert!(matches!(
@@ -538,7 +654,7 @@ mod tests {
     #[tokio::test]
     async fn can_reboot_poweroff_unmatched_error_maps_to_dbus() {
         let bus = TestBus::start().await;
-        let (_server, reboot, poweroff, comp) = spawn_mock_login1(&bus).await;
+        let (_server, reboot, poweroff, _calls, comp) = spawn_mock_login1(&bus).await;
         *reboot.lock() = PowerReply::Failed;
         *poweroff.lock() = PowerReply::Failed;
         assert!(matches!(
@@ -549,5 +665,96 @@ mod tests {
             comp.can_poweroff().await,
             Err(AgentShellError::DBus(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn list_sessions_reads_properties_from_each_session_object() {
+        let bus = TestBus::start().await;
+        let (_server, _reboot, _poweroff, _calls, comp) = spawn_mock_login1(&bus).await;
+        let sessions = comp.list_sessions().await.expect("list sessions");
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.id, "session-1");
+        assert_eq!(session.uid, 1000);
+        assert_eq!(session.user_name, "alice");
+        assert_eq!(session.seat, "seat0");
+        assert_eq!(session.display, ":1");
+        assert!(!session.remote);
+        assert_eq!(session.remote_host, None, "empty RemoteHost maps to None");
+        assert_eq!(session.state, "active");
+        assert_eq!(session.tty.as_deref(), Some("tty3"));
+    }
+
+    #[tokio::test]
+    async fn get_session_resolves_id_through_manager() {
+        let bus = TestBus::start().await;
+        let (_server, _reboot, _poweroff, calls, comp) = spawn_mock_login1(&bus).await;
+        let session = comp.get_session("session-1").await.expect("known session");
+        assert_eq!(session.id, "session-1");
+        assert_eq!(session.user_name, "alice");
+        assert_eq!(
+            calls.lock().clone(),
+            vec!["GetSession(session-1)".to_string()]
+        );
+
+        let err = comp.get_session("missing").await.expect_err("unknown id");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("GetSession(missing)"),
+            "error must name the lookup: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_and_unlock_call_the_session_object() {
+        let bus = TestBus::start().await;
+        let (_server, _reboot, _poweroff, calls, comp) = spawn_mock_login1(&bus).await;
+        comp.lock_session("session-1").await.expect("lock");
+        comp.unlock_session("session-1").await.expect("unlock");
+        assert_eq!(
+            calls.lock().clone(),
+            vec![
+                "GetSession(session-1)".to_string(),
+                "Session.Lock".to_string(),
+                "GetSession(session-1)".to_string(),
+                "Session.Unlock".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reboot_and_poweroff_request_non_interactive_calls() {
+        let bus = TestBus::start().await;
+        let (_server, _reboot, _poweroff, calls, comp) = spawn_mock_login1(&bus).await;
+        comp.reboot().await.expect("reboot");
+        comp.poweroff().await.expect("poweroff");
+        assert_eq!(
+            calls.lock().clone(),
+            vec!["Reboot(false)".to_string(), "PowerOff(false)".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_component_identity_and_health_follow_manager_reachability() {
+        let bus = TestBus::start().await;
+        let (_server, _reboot, _poweroff, _calls, comp) = spawn_mock_login1(&bus).await;
+        assert_eq!(comp.name(), "logind");
+        assert_eq!(comp.component_type(), ComponentType::SessionManager);
+        assert!(comp.is_available());
+        assert_eq!(comp.health().await, ComponentHealth::Healthy);
+
+        // 独立的私有 bus（无人声明 org.freedesktop.login1）：健康检查必须降级而非 panic。
+        let bare_bus = TestBus::start().await;
+        let bare = LogindComponent {
+            conn: bare_bus.connect().await,
+        };
+        let health = bare.health().await;
+        let ComponentHealth::Degraded(reason) = health else {
+            panic!("expected Degraded, got {health:?}");
+        };
+        assert!(
+            reason.starts_with("org.freedesktop.login1 unreachable"),
+            "unexpected reason: {reason}"
+        );
     }
 }

@@ -472,6 +472,17 @@ fn parse_brightnessctl_machine_output(out: &str) -> Vec<BrightnessState> {
 mod tests {
     use super::*;
 
+    /// 测试临时目录：优先 /dev/shm（宿主 TMPDIR 可能被配额限制），否则回退
+    /// tempfile 的默认位置。
+    fn tempdir() -> tempfile::TempDir {
+        let root = PathBuf::from("/dev/shm/agent-shell-tests");
+        let _ = std::fs::create_dir_all(&root);
+        tempfile::Builder::new()
+            .tempdir_in(&root)
+            .or_else(|_| tempfile::tempdir())
+            .expect("tempdir")
+    }
+
     /// 不存在的 brightnessctl 路径：覆盖依赖缺失分支，无需真实二进制。
     const MISSING_CTL: &str = "/nonexistent/brightnessctl";
 
@@ -510,7 +521,7 @@ mod tests {
     async fn missing_brightnessctl_reports_install_hint_and_tried_fallback() {
         // 依赖缺失且无 sysfs 背光设备（台式机/VM）：报错须带安装命令与已尝试的
         // 兜底路径，而非裸 "brightnessctl not installed"。
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         let ctl = controller(MISSING_CTL, dir.path());
         let err = ctl.get().await.expect_err("no brightness backend");
         assert!(
@@ -532,7 +543,7 @@ mod tests {
     async fn sysfs_backlight_read_when_brightnessctl_missing() {
         // brightnessctl 缺失 → sysfs 兜底读生效：`actual_brightness` 优先于
         // `brightness`，多设备按名称排序输出。
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         let intel = write_device(dir.path(), "intel_backlight", 2400, 2400);
         std::fs::write(intel.join("actual_brightness"), "1200").expect("write actual_brightness");
         write_device(dir.path(), "amdgpu_bl1", 100, 250);
@@ -552,7 +563,7 @@ mod tests {
     #[tokio::test]
     async fn sysfs_backlight_set_writes_scaled_absolute_value() {
         // brightnessctl 缺失 → set 落 sysfs `brightness`：50% × 250 = 125。
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         let dev = write_device(dir.path(), "amdgpu_bl1", 40, 250);
         controller(MISSING_CTL, dir.path())
             .set(50)
@@ -568,7 +579,7 @@ mod tests {
     async fn sysfs_device_without_readable_brightness_reports_execution_failure() {
         // 设备已发现（max_brightness 可读）但亮度属性读不出：后端存在仅执行
         // 失败 → 保留读取详情报 BackendError（exit 1），不得退化成 exit 2。
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         let dev = write_device(dir.path(), "amdgpu_bl1", 100, 250);
         std::fs::remove_file(dev.join("brightness")).expect("drop brightness attr");
 
@@ -587,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn sysfs_partial_read_keeps_readable_devices() {
         // 多设备中单个读取失败（热插拔竞态）不拖垮整体：可读设备照常返回。
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         write_device(dir.path(), "intel_backlight", 1200, 2400);
         let broken = write_device(dir.path(), "amdgpu_bl1", 100, 250);
         std::fs::remove_file(broken.join("brightness")).expect("drop brightness attr");
@@ -722,7 +733,7 @@ mod tests {
         // 必须报 BackendError（exit 1）并带 powerdevil 根因，不得吞成 exit 2。
         let bus = TestBus::start().await;
         let _server = bus.spawn_failing_powerdevil().await;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         let ctl = controller_on_bus(bus.connect().await, MISSING_CTL, dir.path());
 
         let err = ctl.get().await.expect_err("powerdevil query fails");
@@ -751,7 +762,7 @@ mod tests {
         // 该层属「不可用」静默下沉，最终仍是 BackendUnavailable（exit 2）+
         // 安装指引，不因 KDE 层新增分类而变成 exit 1。
         let bus = TestBus::start().await;
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir();
         let ctl = controller_on_bus(bus.connect().await, MISSING_CTL, dir.path());
 
         let err = ctl.get().await.expect_err("no brightness backend");

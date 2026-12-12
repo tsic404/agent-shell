@@ -276,3 +276,368 @@ impl agent_shell_core::component::LauncherComponent for GnomeLauncher {
         self.0.launch_uri(uri).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{claim_name, release_name, EnvSandbox, TempDir, TestBus};
+
+    macro_rules! require_bus {
+        () => {
+            match TestBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+                    return;
+                }
+            }
+        };
+    }
+
+    /// org.gnome.ScreenSaver 最小实现（只需 Lock 成功）。
+    struct FakeScreenSaver;
+
+    #[zbus::interface(name = "org.gnome.ScreenSaver")]
+    impl FakeScreenSaver {
+        fn lock(&self) {}
+
+        fn get_active(&self) -> bool {
+            false
+        }
+    }
+
+    fn fake_gsettings_logging(log: &std::path::Path) -> String {
+        format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display())
+    }
+
+    #[tokio::test]
+    async fn gsd_power_probe_returns_none_when_service_is_absent() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+
+        let probed = GnomePower::try_new()
+            .await
+            .expect("empty private bus is reachable");
+        assert!(
+            probed.is_none(),
+            "no gsd.Power on the bus → UPower fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn gsd_power_probe_reports_session_bus_failure() {
+        let mut env = EnvSandbox::clean();
+        env.point_at_dead_bus();
+
+        let err = match GnomePower::try_new().await {
+            Ok(_) => panic!("unreachable session bus must surface as DBus error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(err.to_string().contains("session bus"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn gsd_power_health_and_lock_route_through_gnome_interfaces() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+        let gsd = bus.connect().await;
+        claim_name(&gsd, GNOME_POWER_SERVICE).await;
+        let screensaver = bus.connect().await;
+        screensaver
+            .object_server()
+            .at("/org/gnome/ScreenSaver", FakeScreenSaver)
+            .await
+            .expect("register ScreenSaver");
+        claim_name(&screensaver, GNOME_SCREENSAVER).await;
+
+        let power = GnomePower::try_new()
+            .await
+            .expect("probe must not fail")
+            .expect("gsd.Power service is registered");
+        assert_eq!(power.name(), "gnome-gsd-power");
+        assert_eq!(power.component_type(), ComponentType::Power);
+        assert!(power.is_available());
+        assert_eq!(power.health().await, ComponentHealth::Healthy);
+        power
+            .lock_screen()
+            .await
+            .expect("org.gnome.ScreenSaver.Lock succeeds");
+
+        let err = power.logout().await.expect_err("logout is not wired yet");
+        assert!(
+            matches!(err, AgentShellError::NotImplemented(_)),
+            "got {err:?}"
+        );
+
+        let failures = [
+            power.suspend().await,
+            power.hibernate().await,
+            power.power_off().await,
+            power.get_battery_status().await.map(|_| ()),
+        ];
+        for failure in failures {
+            assert!(
+                matches!(failure, Err(AgentShellError::DBus(_))),
+                "login1 is absent on the private bus, got {failure:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gsd_power_health_degrades_when_service_leaves_bus() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+        let owner = bus.connect().await;
+        claim_name(&owner, GNOME_POWER_SERVICE).await;
+
+        let power = GnomePower::try_new()
+            .await
+            .expect("probe must not fail")
+            .expect("gsd.Power service is registered");
+        assert_eq!(power.health().await, ComponentHealth::Healthy);
+
+        release_name(&owner, GNOME_POWER_SERVICE).await;
+        assert_eq!(
+            power.health().await,
+            ComponentHealth::Degraded("gsd.Power left the bus".into())
+        );
+    }
+
+    #[test]
+    fn scheme_to_gsettings_maps_each_color_scheme() {
+        assert_eq!(scheme_to_gsettings(ColorScheme::Dark), "prefer-dark");
+        assert_eq!(scheme_to_gsettings(ColorScheme::Light), "default");
+        assert_eq!(scheme_to_gsettings(ColorScheme::NoPreference), "default");
+    }
+
+    #[tokio::test]
+    async fn appearance_reads_color_scheme_values() {
+        let dir = TempDir::new("gnome-scheme-get");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        dir.write_script("gsettings", "printf '%s\\n' \"'prefer-dark'\"\n");
+        assert_eq!(
+            GnomeAppearance
+                .get_color_scheme()
+                .await
+                .expect("dark scheme"),
+            ColorScheme::Dark
+        );
+
+        dir.write_script("gsettings", "printf '%s\\n' \"'prefer-light'\"\n");
+        assert_eq!(
+            GnomeAppearance
+                .get_color_scheme()
+                .await
+                .expect("light scheme"),
+            ColorScheme::Light
+        );
+
+        dir.write_script("gsettings", "printf '%s\\n' \"'default'\"\n");
+        assert_eq!(
+            GnomeAppearance
+                .get_color_scheme()
+                .await
+                .expect("default scheme"),
+            ColorScheme::NoPreference
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_color_scheme_get_failure_carries_stderr() {
+        let dir = TempDir::new("gnome-scheme-get-fail");
+        dir.write_script("gsettings", "printf '%s\\n' 'no schema' >&2\nexit 2\n");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        let err = GnomeAppearance
+            .get_color_scheme()
+            .await
+            .expect_err("non-zero gsettings exit must surface");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(msg)
+                if msg.contains("gsettings get color-scheme") && msg.contains("no schema")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_writes_mapped_color_scheme_values() {
+        let dir = TempDir::new("gnome-scheme-set");
+        let log = dir.path.join("calls.log");
+        dir.write_script("gsettings", &fake_gsettings_logging(&log));
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        GnomeAppearance
+            .set_color_scheme(ColorScheme::Dark)
+            .await
+            .expect("dark scheme applies");
+        GnomeAppearance
+            .set_color_scheme(ColorScheme::Light)
+            .await
+            .expect("light scheme applies");
+        GnomeAppearance
+            .set_color_scheme(ColorScheme::NoPreference)
+            .await
+            .expect("no-preference applies as default");
+
+        let calls = std::fs::read_to_string(&log).expect("cli log written");
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![
+                "set org.gnome.desktop.interface color-scheme prefer-dark",
+                "set org.gnome.desktop.interface color-scheme default",
+                "set org.gnome.desktop.interface color-scheme default",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_color_scheme_set_failure_carries_stderr() {
+        let dir = TempDir::new("gnome-scheme-set-fail");
+        dir.write_script("gsettings", "printf '%s\\n' 'denied' >&2\nexit 2\n");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        let err = GnomeAppearance
+            .set_color_scheme(ColorScheme::Dark)
+            .await
+            .expect_err("non-zero gsettings exit must surface");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(msg)
+                if msg.contains("gsettings set color-scheme") && msg.contains("denied")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_wallpaper_uri_is_written_to_both_keys() {
+        let dir = TempDir::new("gnome-wallpaper-uri");
+        let log = dir.path.join("calls.log");
+        dir.write_script("gsettings", &fake_gsettings_logging(&log));
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        GnomeAppearance
+            .set_wallpaper("file:///tmp/wall.png")
+            .await
+            .expect("URI wallpaper applies without canonicalization");
+
+        let calls = std::fs::read_to_string(&log).expect("cli log written");
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![
+                "set org.gnome.desktop.background picture-uri file:///tmp/wall.png",
+                "set org.gnome.desktop.background picture-uri-dark file:///tmp/wall.png",
+            ],
+            "Wayland GNOME needs both light and dark wallpaper keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_wallpaper_local_file_is_canonicalized() {
+        let dir = TempDir::new("gnome-wallpaper-file");
+        let log = dir.path.join("calls.log");
+        dir.write_script("gsettings", &fake_gsettings_logging(&log));
+        let image = dir.write_file("wall.png", "not really a png");
+        let canonical = std::fs::canonicalize(&image).expect("canonical temp file");
+        let expected = format!("file://{}", canonical.display());
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        GnomeAppearance
+            .set_wallpaper(image.to_str().expect("utf-8 path"))
+            .await
+            .expect("local wallpaper applies");
+
+        let calls = std::fs::read_to_string(&log).expect("cli log written");
+        for line in calls.lines() {
+            assert!(
+                line.ends_with(&expected),
+                "each key must receive the canonical file URI, got {line:?}"
+            );
+        }
+        assert_eq!(calls.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn appearance_wallpaper_missing_path_fails_before_cli() {
+        let dir = TempDir::new("gnome-wallpaper-missing");
+        let log = dir.path.join("calls.log");
+        dir.write_script("gsettings", &fake_gsettings_logging(&log));
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        let missing = dir.path.join("absent.png");
+        let err = GnomeAppearance
+            .set_wallpaper(missing.to_str().expect("utf-8 path"))
+            .await
+            .expect_err("nonexistent wallpaper path must be rejected");
+        assert!(
+            matches!(&err, AgentShellError::Other(msg) if msg.to_string().contains("absent.png")),
+            "got {err:?}"
+        );
+        assert!(
+            !log.exists(),
+            "canonicalize failure must abort before invoking gsettings"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_wallpaper_cli_failure_carries_stderr() {
+        let dir = TempDir::new("gnome-wallpaper-fail");
+        dir.write_script(
+            "gsettings",
+            "printf '%s\\n' 'gsettings exploded' >&2\nexit 1\n",
+        );
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        let err = GnomeAppearance
+            .set_wallpaper("file:///tmp/wall.png")
+            .await
+            .expect_err("non-zero gsettings exit must surface");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(msg)
+                if msg.contains("picture-uri") && msg.contains("gsettings exploded")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn appearance_health_tracks_gsettings_availability() {
+        let dir = TempDir::new("gnome-appearance-health");
+        let mut env = EnvSandbox::clean();
+        env.set("PATH", dir.path.to_str().expect("utf-8 temp path"));
+
+        dir.write_script("gsettings", "exit 0\n");
+        assert_eq!(GnomeAppearance.health().await, ComponentHealth::Healthy);
+
+        dir.write_script("gsettings", "exit 1\n");
+        assert_eq!(
+            GnomeAppearance.health().await,
+            ComponentHealth::Degraded("gsettings schema unavailable".into())
+        );
+
+        std::fs::remove_file(dir.path.join("gsettings")).expect("remove fake cli");
+        assert_eq!(
+            GnomeAppearance.health().await,
+            ComponentHealth::Degraded("gsettings schema unavailable".into()),
+            "missing binary must degrade the same way as a failing one"
+        );
+    }
+
+    #[test]
+    fn launcher_reports_gnome_identity_and_delegated_availability() {
+        let launcher = GnomeLauncher::default();
+        assert_eq!(launcher.name(), "gnome-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert!(launcher.is_available());
+    }
+}

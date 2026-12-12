@@ -311,10 +311,47 @@ fn split_command(cmd: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// 测试临时根目录：优先 TMPDIR；若被配额限制则退到 /dev/shm（Unix socket
+    /// 路径长度敏感），最后退到构建目录旁的持久目录。
+    fn scratch_root() -> std::path::PathBuf {
+        fn writable(dir: &std::path::Path) -> bool {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let probe = dir.join(format!(
+                ".agent-shell-probe-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::write(&probe, b"probe") {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&probe);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        if let Some(root) = std::env::var_os("AGENT_SHELL_TEST_TMP") {
+            let root = std::path::PathBuf::from(root);
+            std::fs::create_dir_all(&root).expect("create AGENT_SHELL_TEST_TMP");
+            return root;
+        }
+        let shm = std::path::PathBuf::from("/dev/shm/agent-shell-tests");
+        if std::fs::create_dir_all(&shm).is_ok() && writable(&shm) {
+            return shm;
+        }
+        let tmp = std::env::temp_dir();
+        if writable(&tmp) {
+            return tmp;
+        }
+        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/agent-shell-test-tmp");
+        std::fs::create_dir_all(&fallback).expect("create fallback scratch root");
+        fallback
+    }
+
     #[test]
     fn parses_desktop_entry_fields() {
-        let dir =
-            std::env::temp_dir().join(format!("agent-shell-launcher-test-{}", std::process::id()));
+        let dir = scratch_root().join(format!("agent-shell-launcher-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("firefox.desktop");
         std::fs::write(
@@ -334,8 +371,7 @@ mod tests {
     #[test]
     fn tolerates_empty_lines_and_extra_sections() {
         // 🔴1 回归：section 间空行/无 `=` 行不得让解析提前返回 None。
-        let dir =
-            std::env::temp_dir().join(format!("agent-shell-launcher-blank-{}", std::process::id()));
+        let dir = scratch_root().join(format!("agent-shell-launcher-blank-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("multi.desktop");
         std::fs::write(
@@ -350,7 +386,7 @@ mod tests {
 
     #[test]
     fn skips_no_display_entries() {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = scratch_root().join(format!(
             "agent-shell-launcher-nodisp-{}",
             std::process::id()
         ));
@@ -382,5 +418,209 @@ mod tests {
         let apps = l.list_installed_apps().await.unwrap();
         let ids: std::collections::HashSet<_> = apps.iter().map(|a| &a.app_id).collect();
         assert_eq!(ids.len(), apps.len());
+    }
+
+    // ── 启动路径（fake gio / 私有 PATH） ──────────────────────
+
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = scratch_root().join(format!(
+                "agent-shell-launcher-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct PathGuard {
+        old: Option<OsString>,
+    }
+
+    impl PathGuard {
+        fn only(dir: &Path) -> Self {
+            let old = std::env::var_os("PATH");
+            std::env::set_var("PATH", dir);
+            Self { old }
+        }
+
+        fn prepend(dir: &Path) -> Self {
+            let old = std::env::var_os("PATH");
+            let mut paths = vec![dir.to_path_buf()];
+            if let Some(path) = &old {
+                paths.extend(std::env::split_paths(path));
+            }
+            std::env::set_var("PATH", std::env::join_paths(paths).expect("join PATH"));
+            Self { old }
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = std::fs::metadata(&path)
+            .expect("script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod script");
+        path
+    }
+
+    #[tokio::test]
+    async fn launch_uri_falls_back_to_gio_open_when_portal_is_absent() {
+        let _guard = ENV_LOCK.lock().await;
+        let _dbus = EnvGuard::set(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agent-shell-test-bus",
+        );
+        let dir = TempDir::new("gio-open");
+        write_script(dir.path(), "gio", "printf '%s\\n' \"$@\" > \"$0.args\"");
+        let _path = PathGuard::prepend(dir.path());
+        DesktopFileLauncher::new()
+            .launch_uri("https://example.com/doc")
+            .await
+            .expect("gio open");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("gio.args"))
+                .expect("gio args captured")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["open", "https://example.com/doc"]
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_uri_reports_gio_failure_as_backend_unavailable() {
+        let _guard = ENV_LOCK.lock().await;
+        let _dbus = EnvGuard::set(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/agent-shell-test-bus",
+        );
+        let dir = TempDir::new("gio-fail");
+        write_script(dir.path(), "gio", "echo 'no handler' >&2; exit 4");
+        let _path = PathGuard::prepend(dir.path());
+        let err = DesktopFileLauncher::new()
+            .launch_uri("https://example.com/doc")
+            .await
+            .expect_err("gio exits non-zero");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m) if m.contains("exited with")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_by_command_spawns_without_blocking_on_the_child() {
+        let dir = TempDir::new("by-command");
+        let script = write_script(dir.path(), "app", "printf started > \"$0.out\"");
+        DesktopFileLauncher::new()
+            .launch_app(&AppTarget::ByCommand(script.to_string_lossy().into_owned()))
+            .await
+            .expect("spawn command");
+        let marker = dir.path().join("app.out");
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("child wrote marker"),
+            "started"
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_by_empty_command_is_rejected() {
+        let err = DesktopFileLauncher::new()
+            .launch_app(&AppTarget::ByCommand("   ".into()))
+            .await
+            .expect_err("empty command");
+        assert!(matches!(&err, AgentShellError::Other(_)), "{err:?}");
+        assert!(err.to_string().contains("empty command"));
+    }
+
+    #[tokio::test]
+    async fn launch_missing_desktop_entry_is_window_not_found() {
+        let err = DesktopFileLauncher::new()
+            .launch_app(&AppTarget::ByAppId("definitely-missing-app".into()))
+            .await
+            .expect_err("no desktop file");
+        assert!(
+            matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("definitely-missing-app")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_reports_gio_availability() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir = TempDir::new("health");
+        write_script(dir.path(), "gio", "exit 0");
+        let _path = PathGuard::prepend(dir.path());
+        assert!(matches!(
+            DesktopFileLauncher::new().health().await,
+            ComponentHealth::Healthy
+        ));
+
+        let empty = TempDir::new("health-missing");
+        let _path = PathGuard::only(empty.path());
+        assert!(matches!(
+            DesktopFileLauncher::new().health().await,
+            ComponentHealth::Degraded(_)
+        ));
     }
 }

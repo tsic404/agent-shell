@@ -145,4 +145,48 @@ mod tests {
     fn stub_setxkbmap(dir: &Path, out: &str) -> std::path::PathBuf {
         stub_script(dir, "setxkbmap", &format!("printf '%s' '{out}'"))
     }
+
+    #[test]
+    fn query_drops_empty_layout_entries_but_keeps_indices() {
+        let layouts = parse_setxkbmap_query("layout: us,,de\n").unwrap();
+        assert_eq!(
+            layouts
+                .iter()
+                .map(|l| (l.index, l.layout.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "us"), (2, "de")]
+        );
+        assert!(parse_setxkbmap_query("layout: ,\n").is_none());
+    }
+
+    #[test]
+    fn query_variant_line_alone_is_none() {
+        assert!(parse_setxkbmap_query("variant: phonetic\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn non_zero_exit_reports_stderr_as_other() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_script(
+            dir.path(),
+            "setxkbmap",
+            "echo 'Cannot open display' >&2; exit 1",
+        );
+        let err = layouts(&bin).await.unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+        assert!(err.to_string().contains("Cannot open display"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn empty_query_output_is_unavailable() {
+        let _guard = crate::testsupport::fork_guard().await;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_script(dir.path(), "setxkbmap", "exit 0");
+        let err = layouts(&bin).await.unwrap_err();
+        let AgentShellError::BackendUnavailable(msg) = &err else {
+            panic!("expected BackendUnavailable, got {err:?}");
+        };
+        assert!(msg.contains("no layout"), "got {msg}");
+    }
 }

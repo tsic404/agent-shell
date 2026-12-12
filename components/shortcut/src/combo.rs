@@ -372,4 +372,121 @@ mod tests {
         let ctrl_alt_pageup = combo(ctrl_alt(), Key::Named(KeyName::PageUp));
         assert_eq!(canonical(&ctrl_alt_pageup), "ctrl+alt+pageup");
     }
+
+    /// 逐一遍历全部命名键，钉住三张转换表的每一行（CLI 名 / keysym / Qt 键值）。
+    #[test]
+    fn every_named_key_maps_to_cli_keysym_and_qt_forms() {
+        use KeyName::*;
+        let cases: &[(KeyName, &str, &str, i32)] = &[
+            (Return, "return", "Return", 0x0100_0004),
+            (Escape, "escape", "Escape", 0x0100_0000),
+            (BackSpace, "backspace", "BackSpace", 0x0100_0003),
+            (Tab, "tab", "Tab", 0x0100_0001),
+            (Space, "space", "space", 0x20),
+            (Left, "left", "Left", 0x0100_0012),
+            (Right, "right", "Right", 0x0100_0014),
+            (Up, "up", "Up", 0x0100_0013),
+            (Down, "down", "Down", 0x0100_0015),
+            (Home, "home", "Home", 0x0100_0010),
+            (End, "end", "End", 0x0100_0011),
+            (PageUp, "pageup", "Prior", 0x0100_0016),
+            (PageDown, "pagedown", "Next", 0x0100_0017),
+            (Insert, "insert", "Insert", 0x0100_0006),
+            (Delete, "delete", "Delete", 0x0100_0007),
+            (Menu, "menu", "Menu", 0x0100_0055),
+            (F1, "f1", "F1", 0x0100_0030),
+            (F2, "f2", "F2", 0x0100_0031),
+            (F3, "f3", "F3", 0x0100_0032),
+            (F4, "f4", "F4", 0x0100_0033),
+            (F5, "f5", "F5", 0x0100_0034),
+            (F6, "f6", "F6", 0x0100_0035),
+            (F7, "f7", "F7", 0x0100_0036),
+            (F8, "f8", "F8", 0x0100_0037),
+            (F9, "f9", "F9", 0x0100_0038),
+            (F10, "f10", "F10", 0x0100_0039),
+            (F11, "f11", "F11", 0x0100_003a),
+            (F12, "f12", "F12", 0x0100_003b),
+        ];
+        assert_eq!(cases.len(), 28, "one case per KeyName variant");
+        for &(named, label, keysym, qt) in cases {
+            let c = combo(ModifierMask::NONE, Key::Named(named));
+            assert_eq!(canonical(&c), label, "canonical for {named:?}");
+            assert_eq!(
+                gtk_accelerator(&c).expect("single named key"),
+                keysym,
+                "gtk accelerator for {named:?}"
+            );
+            assert_eq!(
+                hyprland_bind(&c).expect("single named key"),
+                format!(", {keysym}"),
+                "hyprland bind for {named:?}"
+            );
+            assert_eq!(
+                qt_keycode(&c).expect("named key"),
+                qt,
+                "qt keycode for {named:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_modifiers_compose_in_each_backend_order() {
+        let all = ModifierMask {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            meta: true,
+        };
+        let upper_a = combo(all, Key::Char('A'));
+        // 规范形式固定 ctrl→alt→shift→meta；字符键统一小写。
+        assert_eq!(canonical(&upper_a), "ctrl+alt+shift+meta+a");
+        assert_eq!(
+            gtk_accelerator(&upper_a).expect("char key"),
+            "<Control><Alt><Shift><Super>a"
+        );
+        // Hyprland 的修饰键顺序是 SUPER→SHIFT→CTRL→ALT，字符键大写。
+        assert_eq!(
+            hyprland_bind(&upper_a).expect("char key"),
+            "SUPER SHIFT CTRL ALT, A"
+        );
+        assert_eq!(
+            qt_keycode(&upper_a).expect("char key"),
+            0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x1000_0000 | 0x41
+        );
+    }
+
+    #[test]
+    fn canonical_without_keys_lists_only_modifiers() {
+        let modifiers_only = KeyCombo {
+            keys: vec![],
+            modifiers: ModifierMask {
+                meta: true,
+                shift: true,
+                ..ModifierMask::NONE
+            },
+        };
+        assert_eq!(canonical(&modifiers_only), "shift+meta");
+    }
+
+    #[test]
+    fn qt_keycode_rejects_non_graphic_ascii() {
+        // 空格字符是控制/空白字符：没有 Qt::Key_* 对应值。
+        let space = combo(ModifierMask::NONE, Key::Char(' '));
+        assert_eq!(
+            qt_keycode(&space).expect_err("space has no Qt keycode"),
+            "key ' ' has no Qt keycode"
+        );
+    }
+
+    #[test]
+    fn multi_key_rejection_names_the_actual_key_count() {
+        let three = KeyCombo {
+            keys: vec![Key::Char('a'), Key::Char('b'), Key::Char('c')],
+            modifiers: ModifierMask::NONE,
+        };
+        assert_eq!(
+            single_key(&three).expect_err("multi-key sequence"),
+            "global shortcut requires exactly one key (got 3)"
+        );
+    }
 }

@@ -264,6 +264,7 @@ impl agent_shell_a11y::PointerInput for PointerChannel<'_> {
 mod tests {
     use super::*;
     use agent_shell_core::types::KeyName::*;
+    use std::time::Duration;
 
     #[test]
     fn parse_combo_covers_full_key_table() {
@@ -345,5 +346,282 @@ mod tests {
     fn click_unknown_button_is_invalid_params() {
         let err = mouse_button("middle-click").unwrap_err();
         assert_eq!(err.0, agent_shell_rpc::RpcErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn prepare_parses_every_input_kind() {
+        use agent_shell_rpc::InputKind;
+        match prepare(InputKind::Key, &serde_json::json!({ "combo": "ctrl+t" })).unwrap() {
+            PreparedOp::Key(combo) => {
+                assert!(combo.modifiers.ctrl);
+                assert_eq!(combo.keys.len(), 1);
+            }
+            _ => panic!("key kind must prepare a Key op"),
+        }
+        match prepare(InputKind::TypeText, &serde_json::json!({ "text": "hello" })).unwrap() {
+            PreparedOp::TypeText(text) => assert_eq!(text, "hello"),
+            _ => panic!("type kind must prepare TypeText"),
+        }
+        match prepare(
+            InputKind::Click,
+            &serde_json::json!({ "button": "right", "at": [10, 20] }),
+        )
+        .unwrap()
+        {
+            PreparedOp::Click(button, at) => {
+                assert_eq!(button, MouseButton::Right);
+                assert_eq!(at, Some((10, 20)));
+            }
+            _ => panic!("click kind must prepare Click"),
+        }
+        // 缺 button 默认 left；at 缺省/null 表示当前位置。
+        match prepare(InputKind::Click, &serde_json::json!({ "at": null })).unwrap() {
+            PreparedOp::Click(button, at) => {
+                assert_eq!(button, MouseButton::Left);
+                assert_eq!(at, None);
+            }
+            _ => panic!("click kind must prepare Click"),
+        }
+        match prepare(InputKind::Scroll, &serde_json::json!({ "dx": 3, "dy": -4 })).unwrap() {
+            PreparedOp::Scroll(dx, dy) => assert_eq!((dx, dy), (3, -4)),
+            _ => panic!("scroll kind must prepare Scroll"),
+        }
+        match prepare(InputKind::Scroll, &serde_json::json!({})).unwrap() {
+            PreparedOp::Scroll(dx, dy) => assert_eq!((dx, dy), (0, 0)),
+            _ => panic!("scroll kind must prepare Scroll"),
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_bad_payloads_before_backend() {
+        use agent_shell_rpc::InputKind;
+        for (kind, payload) in [
+            (InputKind::Key, serde_json::json!({})),
+            (InputKind::Key, serde_json::json!({ "combo": 3 })),
+            (InputKind::TypeText, serde_json::json!({})),
+            (InputKind::TypeText, serde_json::json!({ "text": null })),
+            (
+                InputKind::Click,
+                serde_json::json!({ "button": "middle-click" }),
+            ),
+            (InputKind::Click, serde_json::json!({ "at": [1] })),
+            (InputKind::Click, serde_json::json!({ "at": "10,20" })),
+        ] {
+            let err = match prepare(kind, &payload) {
+                Ok(_) => panic!("{kind:?} {payload} must be rejected"),
+                Err(err) => err,
+            };
+            assert_eq!(err.0, agent_shell_rpc::RpcErrorCode::InvalidParams);
+        }
+    }
+
+    struct FakeBackend {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        failure: Option<AgentShellError>,
+    }
+
+    #[async_trait::async_trait]
+    impl agent_shell_input::InputService for FakeBackend {
+        fn name(&self) -> &'static str {
+            "fake-input"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn send_key(&self, combo: &KeyCombo) -> agent_shell_core::error::Result<()> {
+            if let Some(failure) = &self.failure {
+                return Err(clone_error(failure));
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("key:{}", combo.keys.len()));
+            Ok(())
+        }
+        async fn type_text(
+            &self,
+            text: &str,
+            _delay_ms: u32,
+        ) -> agent_shell_core::error::Result<()> {
+            if let Some(failure) = &self.failure {
+                return Err(clone_error(failure));
+            }
+            self.calls.lock().unwrap().push(format!("text:{text}"));
+            Ok(())
+        }
+        async fn mouse_move(&self, x: i32, y: i32) -> agent_shell_core::error::Result<()> {
+            if let Some(failure) = &self.failure {
+                return Err(clone_error(failure));
+            }
+            self.calls.lock().unwrap().push(format!("move:{x},{y}"));
+            Ok(())
+        }
+        async fn mouse_click(&self, button: MouseButton) -> agent_shell_core::error::Result<()> {
+            if let Some(failure) = &self.failure {
+                return Err(clone_error(failure));
+            }
+            self.calls.lock().unwrap().push(format!("click:{button:?}"));
+            Ok(())
+        }
+        async fn mouse_scroll(&self, dx: i32, dy: i32) -> agent_shell_core::error::Result<()> {
+            if let Some(failure) = &self.failure {
+                return Err(clone_error(failure));
+            }
+            self.calls.lock().unwrap().push(format!("scroll:{dx},{dy}"));
+            Ok(())
+        }
+    }
+
+    /// `AgentShellError` 不实现 Clone；测试失败模式只有少数变体，按需重建。
+    fn clone_error(error: &AgentShellError) -> AgentShellError {
+        match error {
+            AgentShellError::Permission(m) => AgentShellError::Permission(m.clone()),
+            AgentShellError::BackendUnavailable(m) => {
+                AgentShellError::BackendUnavailable(m.clone())
+            }
+            other => AgentShellError::Input(other.to_string()),
+        }
+    }
+
+    async fn fake_dispatcher(
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        failure: Option<AgentShellError>,
+    ) -> InputDispatcher {
+        InputDispatcher::from_candidates(vec![Box::new(FakeBackend { calls, failure })]).await
+    }
+
+    #[tokio::test]
+    async fn execute_routes_each_prepared_op_to_backend() {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dispatcher = fake_dispatcher(std::sync::Arc::clone(&calls), None).await;
+        let combo = parse_combo("ctrl+c").expect("combo");
+        for op in [
+            PreparedOp::Key(combo),
+            PreparedOp::TypeText("hello".into()),
+            PreparedOp::Click(MouseButton::Left, None),
+            PreparedOp::Click(MouseButton::Right, Some((10, 20))),
+            PreparedOp::Scroll(3, -4),
+        ] {
+            execute(&dispatcher, op).await.expect("execute");
+        }
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[
+                "key:1",
+                "text:hello",
+                "click:Left",
+                "move:10,20",
+                "click:Right",
+                "scroll:3,-4",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_maps_backend_failures_to_rpc_codes() {
+        for (failure, expected) in [
+            (
+                AgentShellError::Permission("denied".into()),
+                agent_shell_rpc::RpcErrorCode::Denied,
+            ),
+            (
+                AgentShellError::BackendUnavailable("missing".into()),
+                agent_shell_rpc::RpcErrorCode::BackendUnavailable,
+            ),
+            (
+                AgentShellError::Input("boom".into()),
+                agent_shell_rpc::RpcErrorCode::BackendError,
+            ),
+        ] {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let dispatcher = fake_dispatcher(calls, Some(failure)).await;
+            let (code, _) = execute(&dispatcher, PreparedOp::TypeText("hello".into()))
+                .await
+                .unwrap_err();
+            assert_eq!(code, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn pointer_channel_without_input_carries_assembly_reason() {
+        use agent_shell_a11y::PointerInput;
+        let mut d = crate::test_support::TestDaemon::start(Duration::from_secs(1)).await;
+        d.install_acceptance_input_unavailable(Some("portal missing ConnectToEIS"));
+        let channel = pointer_channel(&d);
+        assert!(matches!(channel, PointerChannel::Unavailable(Some(_))));
+        for error in [
+            channel.mouse_move(1, 2).await.unwrap_err(),
+            channel.mouse_click(MouseButton::Left).await.unwrap_err(),
+        ] {
+            match error {
+                AgentShellError::BackendUnavailable(msg) => {
+                    assert!(msg.contains("portal missing ConnectToEIS"), "{msg}")
+                }
+                other => panic!("expected BackendUnavailable, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pointer_channel_without_reason_uses_generic_message() {
+        use agent_shell_a11y::PointerInput;
+        let mut d = crate::test_support::TestDaemon::start(Duration::from_secs(1)).await;
+        d.install_acceptance_input_unavailable(None);
+        let channel = pointer_channel(&d);
+        assert!(matches!(channel, PointerChannel::Unavailable(None)));
+        let error = channel.mouse_move(1, 2).await.unwrap_err();
+        match error {
+            AgentShellError::BackendUnavailable(msg) => {
+                assert!(msg.contains("no injection backend assembled"), "{msg}")
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pointer_channel_with_input_delegates_to_dispatcher() {
+        use agent_shell_a11y::PointerInput;
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handle = agent_shell_input::InputComponentHandle::from_candidates(
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            vec![Box::new(FakeBackend {
+                calls: std::sync::Arc::clone(&calls),
+                failure: None,
+            })],
+        )
+        .await
+        .expect("fake chain");
+        let mut d = crate::test_support::TestDaemon::start(Duration::from_secs(1)).await;
+        d.install_acceptance_input_unavailable(None);
+        // 用验收夹具替换空槽，走 Assembled 分支。
+        let mut d = d;
+        d.input = Some(handle);
+        let channel = pointer_channel(&d);
+        assert!(matches!(channel, PointerChannel::Assembled(_)));
+        channel.mouse_move(10, 20).await.expect("move");
+        channel
+            .mouse_click(MouseButton::Right)
+            .await
+            .expect("click");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &["move:10,20", "click:Right"]
+        );
+    }
+
+    #[test]
+    fn mouse_button_maps_all_known_buttons() {
+        for (name, expected) in [
+            ("left", MouseButton::Left),
+            ("middle", MouseButton::Middle),
+            ("right", MouseButton::Right),
+            ("back", MouseButton::Back),
+            ("forward", MouseButton::Forward),
+        ] {
+            assert_eq!(mouse_button(name).unwrap(), expected, "{name}");
+        }
+        let err = mouse_button("scroll-up").unwrap_err();
+        assert_eq!(err.0, agent_shell_rpc::RpcErrorCode::InvalidParams);
+        assert!(err.1.contains("scroll-up"), "{}", err.1);
     }
 }

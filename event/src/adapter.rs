@@ -286,3 +286,361 @@ impl MoveMerger {
 
 /// 便捷重导出：测试与调用方常用 `Duration`。
 pub const MOVE_MERGE_WINDOW: Duration = throttle::WINDOW_MERGE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::normalize::WindowResolver;
+    use crate::{DesktopEvent, EventFilter, EventRing, EventSource};
+    use agent_shell_core::types::{DesktopEnvironment, Rect, WindowId, WindowInfo, WindowType};
+    use futures::stream::BoxStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// 一次性原始事件源：`events()` 回放固定列表后结束。
+    struct FakeSource {
+        name: &'static str,
+        kind: EventSource,
+        events: Vec<RawEvent>,
+    }
+
+    impl FakeSource {
+        fn new(name: &'static str, kind: EventSource, events: Vec<RawEvent>) -> Self {
+            Self { name, kind, events }
+        }
+    }
+
+    impl RawSource for FakeSource {
+        fn source_name(&self) -> &'static str {
+            self.name
+        }
+
+        fn source_kind(&self) -> EventSource {
+            self.kind.clone()
+        }
+
+        fn events(&self) -> BoxStream<'static, RawEvent> {
+            futures::stream::iter(self.events.clone()).boxed()
+        }
+    }
+
+    fn window_info(native: &str, geometry: Rect) -> WindowInfo {
+        WindowInfo {
+            id: WindowId {
+                native_id: native.into(),
+                de_type: DesktopEnvironment::Hyprland,
+            },
+            title: format!("title-{native}"),
+            app_id: "org.example".into(),
+            pid: 11,
+            geometry,
+            frame_geometry: Rect::default(),
+            states: vec![],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 0,
+            desktop_file: None,
+            window_type: WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        }
+    }
+
+    fn resolver(map: Vec<(String, WindowInfo)>) -> WindowResolver {
+        Arc::new(move |id: &str| {
+            let found = map
+                .iter()
+                .find(|(key, _)| key == id)
+                .map(|(_, info)| info.clone());
+            Box::pin(async move { found })
+        })
+    }
+
+    fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[tokio::test]
+    async fn normalizer_reports_registered_sources_in_debug_and_count() {
+        let mut normalizer = EventNormalizer::new(EventHub::new());
+        assert_eq!(normalizer.source_count(), 0);
+        assert_eq!(normalizer.ring().capacity(), 1000, "默认环形缓冲容量");
+
+        normalizer.add_source(Box::new(FakeSource::new(
+            "kwin-scripting",
+            EventSource::KWinWayland,
+            vec![],
+        )));
+        normalizer.add_source(Box::new(FakeSource::new(
+            "hyprland-socket2",
+            EventSource::Hyprland,
+            vec![],
+        )));
+        assert_eq!(normalizer.source_count(), 2);
+
+        let debug = format!("{normalizer:?}");
+        assert!(debug.contains("kwin-scripting"), "{debug}");
+        assert!(debug.contains("hyprland-socket2"), "{debug}");
+        assert!(debug.contains("EventNormalizer"), "{debug}");
+
+        let names = normalizer.run();
+        assert_eq!(names, vec!["kwin-scripting", "hyprland-socket2"]);
+    }
+
+    #[tokio::test]
+    async fn normalizer_publishes_normalized_events_and_mirrors_them_into_ring() {
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(EventFilter::all());
+        let mut normalizer = EventNormalizer::new(hub);
+        let ring = normalizer.ring().clone();
+        normalizer.add_source(Box::new(FakeSource::new(
+            "sway-ipc",
+            EventSource::Sway,
+            vec![
+                RawEvent::SwayWindowClose { id: "9".into() },
+                RawEvent::PowerStateChanged(agent_shell_core::services::PowerState::On),
+            ],
+        )));
+        normalizer.run();
+
+        let first = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("first event within timeout")
+            .expect("hub still open");
+        match first {
+            DesktopEvent::WindowClosed { id, source, .. } => {
+                assert_eq!(id.native_id, "9");
+                assert_eq!(id.de_type, DesktopEnvironment::Sway);
+                assert_eq!(source, EventSource::Sway);
+            }
+            other => panic!("expected WindowClosed, got {other:?}"),
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("second event within timeout")
+            .expect("hub still open");
+        assert!(matches!(
+            second,
+            DesktopEvent::PowerStateChanged {
+                state: agent_shell_core::services::PowerState::On,
+                ..
+            }
+        ));
+
+        // ring 由 normalizer 持有：发布路径自动双写，顺序与发布一致
+        let snapshot = ring.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(matches!(
+            &snapshot[0],
+            DesktopEvent::WindowClosed { id, .. } if id.native_id == "9"
+        ));
+        assert!(matches!(
+            &snapshot[1],
+            DesktopEvent::PowerStateChanged { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn normalizer_with_resolver_maps_open_events_and_drops_unresolvable() {
+        let hub = EventHub::new();
+        // 保持一个 hub 句柄存活：源任务结束后通道仍打开，才能断言「无事件」。
+        let _hub_keepalive = hub.clone();
+        let mut sub = hub.subscribe(EventFilter::all());
+        let mut normalizer = EventNormalizer::new(hub).with_resolver(resolver(vec![(
+            "w1".into(),
+            window_info("w1", rect(0, 0, 10, 10)),
+        )]));
+        let ring = normalizer.ring().clone();
+        normalizer.add_source(Box::new(FakeSource::new(
+            "kwin-scripting",
+            EventSource::KWinWayland,
+            vec![
+                RawEvent::KWinWindowAdded { id: "w1".into() },
+                RawEvent::KWinWindowAdded { id: "gone".into() },
+            ],
+        )));
+        normalizer.run();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("event within timeout")
+            .expect("hub open");
+        match event {
+            DesktopEvent::WindowOpened { info, source, .. } => {
+                assert_eq!(info.id.native_id, "w1");
+                assert_eq!(source, EventSource::KWinWayland);
+            }
+            other => panic!("expected WindowOpened, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.recv())
+                .await
+                .is_err(),
+            "解析失败的原始事件不得发布"
+        );
+        assert_eq!(ring.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn normalizer_without_resolver_drops_open_and_move_events() {
+        let hub = EventHub::new();
+        let _hub_keepalive = hub.clone();
+        let mut sub = hub.subscribe(EventFilter::all());
+        let mut normalizer = EventNormalizer::new(hub);
+        normalizer.add_source(Box::new(FakeSource::new(
+            "kwin-scripting",
+            EventSource::KWinX11,
+            vec![
+                RawEvent::KWinWindowAdded { id: "w1".into() },
+                RawEvent::HyprlandMoveWindow {
+                    address: "w1".into(),
+                },
+                RawEvent::KWinWindowRemoved { id: "w1".into() },
+            ],
+        )));
+        let ring = normalizer.ring().clone();
+        normalizer.run();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("event within timeout")
+            .expect("hub open");
+        match event {
+            DesktopEvent::WindowClosed { id, source, .. } => {
+                assert_eq!(id.native_id, "w1");
+                assert_eq!(id.de_type, DesktopEnvironment::KDE);
+                assert_eq!(source, EventSource::KWinX11);
+            }
+            other => panic!("expected WindowClosed, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sub.recv())
+                .await
+                .is_err(),
+            "无 resolver 时 open/move 均不得发布（禁止零值几何）"
+        );
+        assert_eq!(ring.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn normalizer_flushes_pending_move_with_resolved_geometry_at_stream_end() {
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe(EventFilter::all());
+        let resolved = rect(11, 22, 333, 444);
+        let mut normalizer = EventNormalizer::new(hub)
+            .with_resolver(resolver(vec![("w1".into(), window_info("w1", resolved))]));
+        normalizer.add_source(Box::new(FakeSource::new(
+            "hyprland-socket2",
+            EventSource::Hyprland,
+            vec![
+                RawEvent::HyprlandMoveWindow {
+                    address: "w1".into(),
+                },
+                RawEvent::HyprlandMoveWindow {
+                    address: "w1".into(),
+                },
+            ],
+        )));
+        let ring = normalizer.ring().clone();
+        normalizer.run();
+
+        let event = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("flush within timeout")
+            .expect("hub open");
+        match event {
+            DesktopEvent::WindowMoved {
+                id,
+                geometry,
+                source,
+                ..
+            } => {
+                assert_eq!(id.native_id, "w1");
+                assert_eq!(geometry, resolved, "flush 必须发布解析出的真实几何");
+                assert_eq!(source, EventSource::Hyprland);
+            }
+            other => panic!("expected WindowMoved, got {other:?}"),
+        }
+        assert_eq!(ring.len(), 1, "同窗口连续移动在 100ms 内合并为一条");
+    }
+
+    #[tokio::test]
+    async fn normalizer_writes_into_injected_ring() {
+        let hub = EventHub::new();
+        let shared = EventRing::new(5);
+        let mut normalizer = EventNormalizer::new(hub).with_ring(shared.clone());
+        normalizer.add_source(Box::new(FakeSource::new(
+            "sway-ipc",
+            EventSource::Sway,
+            vec![RawEvent::SwayWindowClose { id: "3".into() }],
+        )));
+        normalizer.run();
+
+        // 等待发布任务完成：注入的环与 normalizer.ring() 是同一实例
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while shared.is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(shared.len(), 1);
+        assert!(matches!(
+            &shared.snapshot()[0],
+            DesktopEvent::WindowClosed { id, .. } if id.native_id == "3"
+        ));
+    }
+
+    #[test]
+    fn move_merger_collapses_repeated_moves_into_final_geometry() {
+        let mut merger = MoveMerger::default();
+        assert_eq!(merger.observe("w1", rect(1, 1, 10, 10)), None);
+        assert_eq!(merger.observe("w1", rect(2, 2, 10, 10)), None);
+        assert_eq!(merger.observe("w1", rect(3, 3, 10, 10)), None);
+        assert_eq!(merger.pending_count(), 1, "同窗口只保留一条 pending");
+        assert!(merger.drain_expired().is_empty(), "窗口期内不得提前发布");
+
+        std::thread::sleep(throttle::WINDOW_MERGE + Duration::from_millis(20));
+        let flushed = merger.drain_expired();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].0, "w1");
+        assert_eq!(flushed[0].1, rect(3, 3, 10, 10), "只发布最终几何");
+        assert_eq!(merger.pending_count(), 0);
+    }
+
+    #[test]
+    fn move_merger_returns_expired_geometry_on_next_observe() {
+        let mut merger = MoveMerger::default();
+        assert_eq!(merger.observe("w1", rect(1, 1, 10, 10)), None);
+        std::thread::sleep(throttle::WINDOW_MERGE + Duration::from_millis(20));
+        assert_eq!(
+            merger.observe("w1", rect(9, 9, 10, 10)),
+            Some(rect(1, 1, 10, 10)),
+            "过期 pending 的几何须交还调用方发布"
+        );
+        assert_eq!(merger.pending_count(), 1, "新移动成为新的 pending");
+    }
+
+    #[test]
+    fn move_merger_gc_drops_only_entries_past_merge_window() {
+        let mut merger = MoveMerger::default();
+        merger.observe("old", rect(0, 0, 1, 1));
+        std::thread::sleep(throttle::WINDOW_MERGE + Duration::from_millis(20));
+        merger.observe("fresh", rect(0, 0, 2, 2));
+
+        merger.gc();
+        assert_eq!(merger.pending_count(), 1, "仅过期条目被回收");
+        let flushed = merger.drain_expired();
+        assert!(flushed.is_empty(), "fresh 仍在窗口期内");
+        assert_eq!(merger.pending_count(), 1);
+    }
+
+    #[test]
+    fn move_merge_window_is_100ms() {
+        assert_eq!(MOVE_MERGE_WINDOW, Duration::from_millis(100));
+        assert_eq!(MOVE_MERGE_WINDOW, throttle::WINDOW_MERGE);
+    }
+}

@@ -161,3 +161,165 @@ fn assemble_clipboard(session: SessionType) -> Option<Box<dyn ClipboardComponent
     };
     Some(Box::new(WlClipboard::with_session(kind)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::KDE_POWER_SERVICE;
+    use crate::test_support::{claim_name, EnvSandbox, TestBus};
+    use agent_shell_core::component::ComponentType;
+    use agent_shell_core::error::AgentShellError;
+
+    macro_rules! require_bus {
+        () => {
+            match TestBus::start() {
+                Some(bus) => bus,
+                None => {
+                    eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+                    return;
+                }
+            }
+        };
+    }
+
+    #[test]
+    fn session_type_prefers_wayland_env_and_falls_back_to_x11() {
+        let mut env = EnvSandbox::clean();
+        assert_eq!(
+            SessionType::from_env(),
+            SessionType::X11,
+            "no display variables → X11 fallback"
+        );
+        env.set("DISPLAY", ":0");
+        assert_eq!(
+            SessionType::from_env(),
+            SessionType::X11,
+            "DISPLAY alone must not select the Wayland channel"
+        );
+        env.set("WAYLAND_DISPLAY", "wayland-0");
+        assert_eq!(SessionType::from_env(), SessionType::Wayland);
+        drop(env);
+        let mut env = EnvSandbox::clean();
+        env.set("WAYLAND_SOCKET", "3");
+        assert_eq!(
+            SessionType::from_env(),
+            SessionType::Wayland,
+            "WAYLAND_SOCKET is the fd-passing Wayland indicator"
+        );
+    }
+
+    #[tokio::test]
+    async fn assembly_without_session_bus_propagates_powerdevil_probe_error() {
+        let mut env = EnvSandbox::clean();
+        env.point_at_dead_bus();
+
+        let err = KdeBackend::new(SessionType::X11)
+            .assemble()
+            .await
+            .expect_err("KDE powerdevil probe cannot run without a session bus");
+        assert!(matches!(err, AgentShellError::DBus(_)), "got {err:?}");
+        assert!(
+            err.to_string().contains("session bus"),
+            "error must name the session bus, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn x11_assembly_without_services_falls_back_to_upower_and_keeps_de_wrappers() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+
+        let registry = KdeBackend::new(SessionType::X11)
+            .assemble()
+            .await
+            .expect("KDE backend assembles against an empty bus");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no DISPLAY → KWin X11 slot empty"
+        );
+        assert!(registry.capture.is_none());
+        assert!(registry.display_layout.is_none());
+
+        assert_eq!(
+            registry
+                .component(ComponentType::Power)
+                .map(|c| (c.name(), c.component_type())),
+            Some(("upower-power", ComponentType::Power)),
+            "powerdevil absent → UPower fallback"
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Notification)
+                .map(|c| c.name()),
+            Some("freedesktop-notification")
+        );
+        let appearance = registry
+            .component(ComponentType::Appearance)
+            .expect("KDE appearance wrapper is unconditional");
+        assert_eq!(appearance.name(), "kde-appearance");
+        assert_eq!(appearance.component_type(), ComponentType::Appearance);
+        let launcher = registry
+            .component(ComponentType::Launcher)
+            .expect("KDE launcher wrapper is unconditional");
+        assert_eq!(launcher.name(), "kde-launcher");
+        assert_eq!(launcher.component_type(), ComponentType::Launcher);
+        assert_eq!(
+            registry
+                .component(ComponentType::Clipboard)
+                .map(|c| c.name()),
+            Some("wl-x-clipboard")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::InitSystem)
+                .map(|c| c.name()),
+            Some("systemd")
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::SessionManager)
+                .map(|c| c.name()),
+            Some("logind")
+        );
+    }
+
+    #[tokio::test]
+    async fn wayland_assembly_prefers_powerdevil_when_service_is_registered() {
+        let bus = require_bus!();
+        let mut env = EnvSandbox::clean();
+        env.point_at(&bus.addr);
+        let owner = bus.connect().await;
+        claim_name(&owner, KDE_POWER_SERVICE).await;
+
+        let registry = KdeBackend::new(SessionType::Wayland)
+            .assemble()
+            .await
+            .expect("KDE backend assembles with powerdevil present");
+
+        assert!(
+            registry.compositor.is_none(),
+            "no WAYLAND_DISPLAY → KWin Wayland slot empty"
+        );
+        let power = registry
+            .component(ComponentType::Power)
+            .expect("powerdevil wins over UPower");
+        assert_eq!(power.name(), "kde-powerdevil");
+        assert_eq!(power.component_type(), ComponentType::Power);
+        assert!(power.is_available());
+        assert_eq!(
+            registry
+                .component(ComponentType::Clipboard)
+                .map(|c| c.name()),
+            Some("wl-x-clipboard"),
+            "Wayland session → wl-clipboard channel"
+        );
+        assert_eq!(
+            registry
+                .component(ComponentType::Launcher)
+                .map(|c| c.name()),
+            Some("kde-launcher")
+        );
+    }
+}

@@ -382,4 +382,180 @@ mod tests {
             BackendKind::Kde
         );
     }
+
+    struct StubSystem;
+
+    #[async_trait::async_trait]
+    impl DesktopComponent for StubSystem {
+        fn name(&self) -> &'static str {
+            "stub-system"
+        }
+        fn component_type(&self) -> ComponentType {
+            ComponentType::InitSystem
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn health(&self) -> ComponentHealth {
+            ComponentHealth::Degraded("systemd inactive".into())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SystemComponent for StubSystem {
+        async fn daemon_reload(&self) -> Result<()> {
+            unimplemented!()
+        }
+        async fn list_units(&self) -> Result<Vec<crate::services::SystemdUnit>> {
+            Ok(vec![])
+        }
+        async fn list_timers(&self) -> Result<Vec<crate::services::SystemdTimer>> {
+            Ok(vec![])
+        }
+        async fn start_unit(&self, _name: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn stop_unit(&self, _name: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn enable_unit(&self, _name: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn disable_unit(&self, _name: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn unit_status(&self, _name: &str) -> Result<crate::types::UnitStatus> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn backend_kind_maps_every_desktop_environment() {
+        use DesktopEnvironment::*;
+        let cases = [
+            (KDE, BackendKind::Kde),
+            (DDE, BackendKind::Dde),
+            (GNOME, BackendKind::Gnome),
+            (Hyprland, BackendKind::Hyprland),
+            (Sway, BackendKind::Sway),
+            (X11Generic, BackendKind::X11Generic),
+            (WLRWayland, BackendKind::WlrWayland),
+            (Tty, BackendKind::Tty),
+            // 已识别但无专用装配器的 DE 一律按 X11 兜底。
+            (Budgie, BackendKind::X11Generic),
+            (XFCE, BackendKind::X11Generic),
+            (Cinnamon, BackendKind::X11Generic),
+            (Cosmic, BackendKind::X11Generic),
+            (LXQt, BackendKind::X11Generic),
+            (MATE, BackendKind::X11Generic),
+            (Unknown, BackendKind::X11Generic),
+        ];
+        assert_eq!(cases.len(), 15, "every DesktopEnvironment variant");
+        for (de, expected) in cases {
+            assert_eq!(BackendKind::from(de), expected, "{de:?}");
+        }
+    }
+
+    #[test]
+    fn session_aware_fallback_covers_every_environment_class() {
+        use DesktopEnvironment::*;
+        // 有专用装配器的 DE 不受会话类型影响。
+        for (de, expected) in [
+            (KDE, BackendKind::Kde),
+            (DDE, BackendKind::Dde),
+            (GNOME, BackendKind::Gnome),
+            (Hyprland, BackendKind::Hyprland),
+            (Sway, BackendKind::Sway),
+        ] {
+            assert_eq!(BackendKind::with_session_fallback(de, true), expected);
+            assert_eq!(BackendKind::with_session_fallback(de, false), expected);
+        }
+        // wlr 系 DE 与未适配 DE 在 Wayland 会话走 wlr 兜底，X11 会话走 X11 兜底。
+        for de in [WLRWayland, Budgie, XFCE] {
+            assert_eq!(
+                BackendKind::with_session_fallback(de, true),
+                BackendKind::WlrWayland,
+                "{de:?} on Wayland"
+            );
+            assert_eq!(
+                BackendKind::with_session_fallback(de, false),
+                BackendKind::X11Generic,
+                "{de:?} on X11"
+            );
+        }
+        // TTY 永远 TTY；其余未适配 DE 即便在 Wayland 会话也没有 wlr 保证。
+        assert_eq!(
+            BackendKind::with_session_fallback(Tty, true),
+            BackendKind::Tty
+        );
+        assert_eq!(
+            BackendKind::with_session_fallback(Tty, false),
+            BackendKind::Tty
+        );
+        for de in [Cinnamon, Cosmic, LXQt, MATE, X11Generic, Unknown] {
+            assert_eq!(
+                BackendKind::with_session_fallback(de, true),
+                BackendKind::X11Generic,
+                "{de:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_type_all_lists_each_slot_exactly_once() {
+        let all = ComponentType::all();
+        assert_eq!(all.len(), 13);
+        for ct in all {
+            assert_eq!(
+                all.iter().filter(|candidate| **candidate == ct).count(),
+                1,
+                "duplicate {ct:?}"
+            );
+        }
+        assert_eq!(all[0], ComponentType::Compositor);
+        assert_eq!(all[12], ComponentType::SessionManager);
+    }
+
+    #[test]
+    fn empty_registry_lookup_covers_every_component_type() {
+        let r = ComponentRegistry::empty();
+        for ct in ComponentType::all() {
+            assert!(r.component(ct).is_none(), "expected empty slot for {ct:?}");
+        }
+        assert_eq!(r.len(), 0);
+        assert!(r.is_empty());
+        // Debug 按 ComponentType::all 顺序列出已装配组件名。
+        assert_eq!(format!("{r:?}"), "ComponentRegistry { components: [] }");
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_each_present_component_in_slot_order() {
+        let mut r = ComponentRegistry::empty();
+        r.init_system = Some(Box::new(StubSystem));
+        r.compositor = Some(Box::new(Stub));
+        assert_eq!(r.len(), 2);
+        assert!(!r.is_empty());
+        assert_eq!(
+            format!("{r:?}"),
+            "ComponentRegistry { components: [\"stub\", \"stub-system\"] }"
+        );
+        let report = r.doctor().await;
+        assert_eq!(
+            report,
+            vec![
+                ("stub", ComponentHealth::Healthy),
+                (
+                    "stub-system",
+                    ComponentHealth::Degraded("systemd inactive".into())
+                ),
+            ]
+        );
+        assert_eq!(
+            r.component(ComponentType::InitSystem)
+                .expect("init system slot")
+                .name(),
+            "stub-system"
+        );
+        assert!(r.component(ComponentType::AudioServer).is_none());
+    }
 }

@@ -1,0 +1,25 @@
+# AC-123 只计隔离单测：下列 lib/bin 用例的断言依赖另一个进程完成契约面
+# （sh/sleep 子进程生命周期，或真实 agent-shell-daemon 二进制），属进程级
+# 契约用例。它们在正常 CI 的 `cargo test --all-targets` 中照常执行，但不向
+# AC-123 命中贡献——否则被测二进制在子进程里的执行会被当成单测覆盖。
+#
+# 边界：测试用私有 dbus-daemon 只是隔离夹具，被测代码在本进程内运行，
+# 不符合本清单；cli 的 tests/ 集成目标本来就不在 --lib --bins 计量范围内。
+# 每行是一个 libtest 过滤名（--skip）；新增同类用例时同步登记。
+server::tests::closed_error_reports_child_exit_status
+server::tests::shutdown_kills_spawned_child_and_clears_it
+server::tests::spawn_stderr_drain_keeps_only_the_tail_cap
+server::tests::default_entry_does_not_adopt_silent_listener
+tests::hostname_set_propagates_mock_failure
+tests::command_slot_wait_returns_stored_pidfd
+tests::command_slot_wait_wakes_on_late_store
+tests::process_kill_terminates_child_and_reports_accepted
+tests::kill_via_pidfd_ignores_reaped_process
+client::tests::read_line_surfaces_daemon_stderr_on_early_exit
+client::tests::subscribe_surfaces_daemon_stderr_when_exits_before_response
+client::tests::subscribe_treats_post_response_eof_as_clean_end
+client::tests::call_rpc_times_out_with_readable_error
+# audit 的多进程写者契约：父用例拉起 current_exe 子进程写审计记录，子进程里的
+# 执行不是隔离单测；两条路径（并发多进程、被杀进程）都靠子进程完成断言。
+audit::tests::cross_process_writers_keep_every_record
+audit::tests::killed_process_records_stay_readable

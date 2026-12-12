@@ -1056,4 +1056,177 @@ mod tests {
             assert!(key_bit_enabled(code), "code {code} not in KEYBIT set");
         }
     }
+
+    #[tokio::test]
+    async fn detached_injection_covers_every_operation() {
+        use agent_shell_core::types::{Key, ModifierMask};
+        let input = UinputInput::detached_fixed(Some(rect(1920, 1080)));
+        assert_eq!(input.name(), "uinput");
+        assert!(input.is_available().await);
+        assert!(
+            matches!(&input.health().await, ComponentHealth::Degraded(m) if m.contains("not yet created")),
+            "device creation is lazy"
+        );
+        assert!(
+            input.supports(Op::Move(1, 1)),
+            "fixed geometry enables moves"
+        );
+
+        let combo = KeyCombo {
+            keys: vec![Key::Named(KeyName::Return)],
+            modifiers: ModifierMask::CTRL,
+        };
+        // 首次操作触发 Detached 注册与设备稳定等待，后续操作复用已创建设备。
+        input
+            .send_key(&combo)
+            .await
+            .expect("detached key injection");
+        assert!(
+            matches!(input.health().await, ComponentHealth::Healthy),
+            "registered device is healthy"
+        );
+        input.type_text("A", 0).await.expect("detached text");
+        input.mouse_move(960, 540).await.expect("detached move");
+        input
+            .mouse_click(MouseButton::Left)
+            .await
+            .expect("detached click");
+        input.mouse_scroll(0, -1).await.expect("vertical scroll");
+        input.mouse_scroll(2, 0).await.expect("horizontal scroll");
+        input
+            .mouse_scroll(0, 0)
+            .await
+            .expect("zero scroll is a no-op");
+        input
+            .ensure_ready(Op::Click(MouseButton::Left))
+            .await
+            .expect("detached channel is ready");
+    }
+
+    #[tokio::test]
+    async fn detached_move_without_geometry_reports_backend_unavailable() {
+        let input = UinputInput::detached_fixed(None);
+        let err = input.mouse_move(10, 20).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no desktop geometry")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_injection_rejects_unmapped_characters() {
+        use agent_shell_core::types::{Key, ModifierMask};
+        let input = UinputInput::detached_fixed(Some(rect(1920, 1080)));
+        let err = input.type_text("€", 0).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("cannot type character")),
+            "got: {err:?}"
+        );
+        let combo = KeyCombo {
+            keys: vec![Key::Char('€')],
+            modifiers: ModifierMask::NONE,
+        };
+        let err = input.send_key(&combo).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("cannot inject character")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn file_backed_device_persists_input_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("uinput.bin");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create event sink");
+        write_all_once(&file, b"abc").expect("single write");
+        write_event(&file, EV_KEY, 30, 1).expect("key event");
+        sync(&file).expect("sync event");
+        drop(file);
+
+        let bytes = std::fs::read(&path).expect("read events");
+        assert_eq!(bytes.len(), 3 + 24 + 24);
+        assert_eq!(&bytes[..3], b"abc");
+        assert_eq!(&bytes[3 + 16..3 + 18], &EV_KEY.to_ne_bytes(), "type");
+        assert_eq!(&bytes[3 + 18..3 + 20], &30u16.to_ne_bytes(), "code");
+        assert_eq!(&bytes[3 + 20..3 + 24], &1i32.to_ne_bytes(), "value");
+        assert_eq!(&bytes[27 + 16..27 + 18], &EV_SYN.to_ne_bytes(), "syn type");
+        assert_eq!(
+            &bytes[27 + 18..27 + 20],
+            &SYN_REPORT.to_ne_bytes(),
+            "syn code"
+        );
+    }
+
+    #[test]
+    fn write_and_sync_errors_map_to_input_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("read-only.bin");
+        std::fs::write(&path, b"").expect("seed file");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("open read-only");
+        let input = UinputInput::assemble(
+            Device::Uinput(file),
+            DesktopGeometry::fixed(Some(rect(1920, 1080))),
+        );
+        let err = input.emit(EV_KEY, 30, 1).unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("uinput write:")),
+            "got: {err:?}"
+        );
+        let err = input.sync().unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Input(m) if m.contains("uinput write:")),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn register_device_on_non_uinput_file_fails_with_ioctl_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("not-uinput");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create regular file");
+        let err = register_device(&file).expect_err("regular files reject uinput ioctls");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::ENOTTY),
+            "first UI_SET_* ioctl must fail on a regular file"
+        );
+    }
+
+    #[test]
+    fn write_all_once_reports_short_write() {
+        use std::os::fd::FromRawFd as _;
+
+        let mut fds = [0i32; 2];
+        // SAFETY: fds 是长度 2 的有效数组；pipe2 写入两个 fd。
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: pipe2 成功返回的两个 fd 各自所有权移入 File。
+        let write_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let _read_file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+
+        // 空管道 + 超过管道容量的单次写入：非阻塞 write 只接收可容纳的字节，
+        // 即返回短写（内核管道容量上限远小于 8 MiB）。
+        let payload = vec![0u8; 8 * 1024 * 1024];
+        let err = write_all_once(&write_file, &payload).expect_err("short write must fail");
+        assert!(
+            err.to_string().contains("short write to uinput"),
+            "got: {err}"
+        );
+    }
 }

@@ -686,3 +686,560 @@ impl EventFilter {
         self.mask & kind.bit() != 0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_shell_core::types::{
+        Key, KeyCombo, KeyName, ModifierMask, MonitorId, MonitorInfo, WindowType, WorkspaceInfo,
+    };
+    use std::time::{Duration, Instant};
+
+    fn window_id(native: &str) -> WindowId {
+        WindowId {
+            native_id: native.into(),
+            de_type: DesktopEnvironment::KDE,
+        }
+    }
+
+    fn window_info(native: &str) -> WindowInfo {
+        WindowInfo {
+            id: window_id(native),
+            title: format!("title-{native}"),
+            app_id: "org.example.app".into(),
+            pid: 4242,
+            geometry: Rect {
+                x: 1,
+                y: 2,
+                width: 300,
+                height: 200,
+            },
+            frame_geometry: Rect::default(),
+            states: vec![WindowState::Maximized],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 3,
+            desktop_file: None,
+            window_type: WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        }
+    }
+
+    fn workspace_info(id: &str, number: u32) -> WorkspaceInfo {
+        WorkspaceInfo {
+            id: WorkspaceId {
+                native_id: id.into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            name: format!("ws-{id}"),
+            number,
+            is_active: true,
+            monitor_ids: vec![],
+            window_ids: vec![],
+        }
+    }
+
+    fn monitor_info() -> MonitorInfo {
+        MonitorInfo {
+            id: MonitorId {
+                native_id: "eDP-1".into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+            name: "eDP-1".into(),
+            geometry: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            physical_geometry: Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            scale: 1.0,
+            is_primary: true,
+            workspace_id: None,
+        }
+    }
+
+    fn combo() -> KeyCombo {
+        KeyCombo {
+            keys: vec![Key::Named(KeyName::Tab)],
+            modifiers: ModifierMask::default(),
+        }
+    }
+
+    /// 全部事件源及其 `de_type()` 期望值——覆盖映射表的每个分支。
+    fn sources_with_de() -> Vec<(EventSource, DesktopEnvironment)> {
+        vec![
+            (EventSource::KWinWayland, DesktopEnvironment::KDE),
+            (EventSource::KWinX11, DesktopEnvironment::KDE),
+            (EventSource::X11Generic, DesktopEnvironment::KDE),
+            (EventSource::MutterShell, DesktopEnvironment::GNOME),
+            (EventSource::MutterEval, DesktopEnvironment::GNOME),
+            (EventSource::MutterExtension, DesktopEnvironment::GNOME),
+            (EventSource::Hyprland, DesktopEnvironment::Hyprland),
+            (EventSource::Treeland, DesktopEnvironment::DDE),
+            (EventSource::Sway, DesktopEnvironment::Sway),
+            (EventSource::WlrWayland, DesktopEnvironment::WLRWayland),
+            (EventSource::AtSpi, DesktopEnvironment::Unknown),
+            (EventSource::Input, DesktopEnvironment::Unknown),
+            (EventSource::Portal, DesktopEnvironment::Unknown),
+            (EventSource::Power, DesktopEnvironment::Unknown),
+        ]
+    }
+
+    /// 每个实体变体各一条：`(事件, 期望 kind, 期望 priority)`。
+    fn entity_events(now: Instant) -> Vec<(DesktopEvent, EventKind, EventPriority)> {
+        use EventPriority::{High, Low, Medium};
+        vec![
+            (
+                DesktopEvent::WindowOpened {
+                    info: window_info("w1"),
+                    source: EventSource::KWinWayland,
+                    occurred_at: now,
+                },
+                EventKind::WindowOpened,
+                High,
+            ),
+            (
+                DesktopEvent::WindowClosed {
+                    id: window_id("w2"),
+                    source: EventSource::Hyprland,
+                    occurred_at: now,
+                },
+                EventKind::WindowClosed,
+                High,
+            ),
+            (
+                DesktopEvent::WindowFocused {
+                    info: window_info("w3"),
+                    source: EventSource::Sway,
+                    occurred_at: now,
+                },
+                EventKind::WindowFocused,
+                High,
+            ),
+            (
+                DesktopEvent::WindowMoved {
+                    id: window_id("w4"),
+                    geometry: Rect::default(),
+                    source: EventSource::Hyprland,
+                    occurred_at: now,
+                },
+                EventKind::WindowMoved,
+                Medium,
+            ),
+            (
+                DesktopEvent::WindowStateChanged {
+                    id: window_id("w5"),
+                    states: vec![WindowState::Maximized],
+                    source: EventSource::KWinX11,
+                    occurred_at: now,
+                },
+                EventKind::WindowStateChanged,
+                Medium,
+            ),
+            (
+                DesktopEvent::WindowMetadataChanged {
+                    id: window_id("w6"),
+                    title: Some("t".into()),
+                    app_id: None,
+                    source: EventSource::KWinX11,
+                    occurred_at: now,
+                },
+                EventKind::WindowMetadataChanged,
+                Low,
+            ),
+            (
+                DesktopEvent::WindowStackingChanged {
+                    ids: vec![window_id("w7")],
+                    source: EventSource::WlrWayland,
+                    occurred_at: now,
+                },
+                EventKind::WindowStackingChanged,
+                Low,
+            ),
+            (
+                DesktopEvent::WorkspaceChanged {
+                    info: workspace_info("1", 1),
+                    source: EventSource::MutterShell,
+                    occurred_at: now,
+                },
+                EventKind::WorkspaceChanged,
+                Medium,
+            ),
+            (
+                DesktopEvent::WorkspaceListChanged {
+                    workspaces: vec![workspace_info("1", 1)],
+                    source: EventSource::MutterEval,
+                    occurred_at: now,
+                },
+                EventKind::WorkspaceListChanged,
+                Medium,
+            ),
+            (
+                DesktopEvent::WorkspaceWindowMoved {
+                    window_id: window_id("w8"),
+                    from: None,
+                    to: Some(WorkspaceId {
+                        native_id: "2".into(),
+                        de_type: DesktopEnvironment::KDE,
+                    }),
+                    source: EventSource::Sway,
+                    occurred_at: now,
+                },
+                EventKind::WorkspaceWindowMoved,
+                Medium,
+            ),
+            (
+                DesktopEvent::MonitorHotplug {
+                    monitor: monitor_info(),
+                    added: false,
+                    source: EventSource::KWinWayland,
+                    occurred_at: now,
+                },
+                EventKind::MonitorHotplug,
+                Medium,
+            ),
+            (
+                DesktopEvent::MonitorChanged {
+                    info: monitor_info(),
+                    source: EventSource::Treeland,
+                    occurred_at: now,
+                },
+                EventKind::MonitorChanged,
+                Medium,
+            ),
+            (
+                DesktopEvent::PointerButton {
+                    window_id: Some(window_id("w9")),
+                    button: MouseButton::Middle,
+                    pressed: false,
+                    position: (-5, 17),
+                    source: EventSource::Input,
+                    occurred_at: now,
+                },
+                EventKind::PointerButton,
+                Medium,
+            ),
+            (
+                DesktopEvent::KeyComboPressed {
+                    combo: combo(),
+                    source: EventSource::Input,
+                    occurred_at: now,
+                },
+                EventKind::KeyComboPressed,
+                Medium,
+            ),
+            (
+                DesktopEvent::AppLaunched {
+                    app_id: "org.example.app".into(),
+                    pid: 7,
+                    desktop_file: Some("app.desktop".into()),
+                    source: EventSource::AtSpi,
+                    occurred_at: now,
+                },
+                EventKind::AppLaunched,
+                Low,
+            ),
+            (
+                DesktopEvent::AppExited {
+                    pid: 8,
+                    source: EventSource::AtSpi,
+                    occurred_at: now,
+                },
+                EventKind::AppExited,
+                Low,
+            ),
+            (
+                DesktopEvent::FullscreenChanged {
+                    enabled: true,
+                    window_id: None,
+                    source: EventSource::Portal,
+                    occurred_at: now,
+                },
+                EventKind::FullscreenChanged,
+                Low,
+            ),
+            (
+                DesktopEvent::PowerStateChanged {
+                    state: PowerState::Suspend,
+                    source: EventSource::Power,
+                    occurred_at: now,
+                },
+                EventKind::PowerStateChanged,
+                Low,
+            ),
+            (
+                DesktopEvent::AccessibilityTreeChanged {
+                    app_pid: 9,
+                    change_type: AccessibilityChange::NodeAdded,
+                    source: EventSource::AtSpi,
+                    occurred_at: now,
+                },
+                EventKind::AccessibilityTreeChanged,
+                Low,
+            ),
+        ]
+    }
+
+    #[test]
+    fn event_source_de_type_covers_every_source() {
+        for (source, expected) in sources_with_de() {
+            assert_eq!(source.de_type(), expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn every_entity_event_reports_kind_source_time_and_priority() {
+        let now = Instant::now();
+        let events = entity_events(now);
+        assert_eq!(
+            events.len(),
+            EventKind::ALL.len(),
+            "变体表须与 EventKind::ALL 等长"
+        );
+        for (event, kind, priority) in events {
+            assert_eq!(event.kind(), Some(kind), "{event:?}");
+            assert_eq!(event.priority(), priority, "{event:?}");
+            assert!(event.source().is_some(), "{event:?}");
+            assert_eq!(event.occurred_at(), Some(now), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn noop_has_no_kind_source_or_time() {
+        let noop = DesktopEvent::Noop;
+        assert_eq!(noop.kind(), None);
+        assert_eq!(noop.source(), None);
+        assert_eq!(noop.occurred_at(), None);
+        assert_eq!(noop.priority(), EventPriority::Low);
+    }
+
+    #[test]
+    fn event_kind_names_round_trip_with_distinct_bits() {
+        assert_eq!(EventKind::ALL.len(), 19);
+        let mut union = 0;
+        for (index, kind) in EventKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind.bit(), 1 << index, "{kind:?} 位序须等于声明顺序");
+            assert_eq!(EventKind::from_name(kind.name()), Some(kind));
+            assert_eq!(union & kind.bit(), 0, "{kind:?} 位重复");
+            union |= kind.bit();
+        }
+        assert_eq!(EventKind::ALL_MASK, union);
+        assert_eq!(
+            EventKind::from_name("WindowOpened"),
+            Some(EventKind::WindowOpened)
+        );
+        assert_eq!(EventKind::from_name("windowopened"), None, "大小写敏感");
+        assert_eq!(EventKind::from_name("Noop"), None, "Noop 无种类");
+    }
+
+    #[test]
+    fn event_kind_categories_partition_all_kinds() {
+        let mut covered = 0;
+        for category in EventCategory::ALL {
+            let mut expected = 0;
+            for kind in EventKind::ALL {
+                if kind.category() == category {
+                    expected |= kind.bit();
+                }
+            }
+            assert_eq!(category.mask(), expected, "{category:?} 整类掩码");
+            assert_eq!(covered & category.mask(), 0, "{category:?} 与其他类别重叠");
+            covered |= category.mask();
+        }
+        assert_eq!(covered, EventKind::ALL_MASK, "类别须覆盖全部事件位");
+        assert_eq!(
+            EventKind::FullscreenChanged.category(),
+            EventCategory::Window,
+            "FullscreenChanged 归 window"
+        );
+        assert_eq!(
+            EventKind::AccessibilityTreeChanged.category(),
+            EventCategory::A11y
+        );
+    }
+
+    #[test]
+    fn event_category_names_round_trip() {
+        assert_eq!(EventCategory::ALL.len(), 7);
+        let names: Vec<&str> = EventCategory::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "window",
+                "workspace",
+                "monitor",
+                "input",
+                "app",
+                "a11y",
+                "power"
+            ]
+        );
+        for category in EventCategory::ALL {
+            assert_eq!(EventCategory::from_name(category.name()), Some(category));
+        }
+        assert_eq!(EventCategory::from_name("Window"), None, "大小写敏感");
+        assert_eq!(EventCategory::from_name("all"), None, "`all` 不是类别");
+    }
+
+    #[test]
+    fn apply_token_accepts_all_category_and_single_kind() {
+        let mut filter = EventFilter::default();
+        assert_eq!(filter.mask, 0, "默认过滤器不匹配任何事件");
+
+        assert!(filter.apply_token("all"));
+        assert_eq!(filter.mask, EventKind::ALL_MASK);
+
+        let mut filter = EventFilter::default();
+        assert!(filter.apply_token("input"));
+        assert_eq!(
+            filter.mask,
+            EventKind::PointerButton.bit() | EventKind::KeyComboPressed.bit()
+        );
+        assert!(!filter.apply_token("bogus"));
+        assert_eq!(
+            filter.mask,
+            EventKind::PointerButton.bit() | EventKind::KeyComboPressed.bit(),
+            "未识别 token 不得改动掩码"
+        );
+
+        // 事件枚举名只置单点位，不退化为整个类别
+        let mut filter = EventFilter::default();
+        assert!(filter.apply_token("WindowOpened"));
+        assert_eq!(filter.mask, EventKind::WindowOpened.bit());
+        assert!(filter.apply_token("MonitorHotplug"));
+        assert_eq!(
+            filter.mask,
+            EventKind::WindowOpened.bit() | EventKind::MonitorHotplug.bit()
+        );
+        assert_eq!(filter.priority, None);
+    }
+
+    #[test]
+    fn filter_matches_respects_mask_and_priority() {
+        let now = Instant::now();
+        let opened = DesktopEvent::WindowOpened {
+            info: window_info("w1"),
+            source: EventSource::KWinWayland,
+            occurred_at: now,
+        };
+        let click = DesktopEvent::PointerButton {
+            window_id: None,
+            button: MouseButton::Left,
+            pressed: true,
+            position: (0, 0),
+            source: EventSource::Input,
+            occurred_at: now,
+        };
+
+        let all = EventFilter::all();
+        assert!(all.matches(&opened) && all.matches(&click));
+        assert!(!all.matches(&DesktopEvent::Noop), "Noop 永不匹配");
+
+        let windows = EventFilter::windows_only();
+        assert!(windows.matches(&opened));
+        assert!(!windows.matches(&click), "窗口类别不含输入事件");
+
+        let mut high_only = EventFilter::all();
+        high_only.priority = Some(EventPriority::High);
+        assert!(high_only.matches(&opened));
+        assert!(!high_only.matches(&click), "优先级不符须拒绝");
+
+        assert!(!EventFilter::default().matches(&opened), "空掩码不匹配");
+    }
+
+    #[test]
+    fn valid_values_lists_all_then_categories_then_kinds() {
+        let values = EventFilter::valid_values();
+        assert_eq!(
+            values.len(),
+            1 + EventCategory::ALL.len() + EventKind::ALL.len()
+        );
+        assert_eq!(
+            &values[..8],
+            [
+                "all",
+                "window",
+                "workspace",
+                "monitor",
+                "input",
+                "app",
+                "a11y",
+                "power"
+            ]
+        );
+        assert_eq!(values[8], "WindowOpened");
+        assert_eq!(*values.last().unwrap(), "AccessibilityTreeChanged");
+        for token in values {
+            let mut filter = EventFilter::default();
+            assert!(
+                filter.apply_token(token),
+                "valid_values 的 {token} 必须可解析"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_event_serde_round_trip_keeps_relative_instant() {
+        let now = Instant::now();
+        let event = DesktopEvent::WindowClosed {
+            id: window_id("w42"),
+            source: EventSource::Hyprland,
+            occurred_at: now,
+        };
+        let json = serde_json::to_string(&event).expect("serialize event");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert!(
+            value["WindowClosed"]["occurred_at"].is_u64(),
+            "occurred_at 须编码为毫秒偏移数字：{json}"
+        );
+
+        let back: DesktopEvent = serde_json::from_str(&json).expect("deserialize event");
+        match back {
+            DesktopEvent::WindowClosed {
+                id,
+                source,
+                occurred_at,
+            } => {
+                assert_eq!(id, window_id("w42"));
+                assert_eq!(source, EventSource::Hyprland);
+                let delta = if occurred_at >= now {
+                    occurred_at - now
+                } else {
+                    now - occurred_at
+                };
+                assert!(
+                    delta < Duration::from_millis(100),
+                    "时间偏移失真：{delta:?}"
+                );
+            }
+            other => panic!("expected WindowClosed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn desktop_event_serde_round_trip_covers_window_opened_payload() {
+        let info = window_info("w1");
+        let event = DesktopEvent::WindowOpened {
+            info: info.clone(),
+            source: EventSource::KWinWayland,
+            occurred_at: Instant::now(),
+        };
+        let json = serde_json::to_string(&event).expect("serialize event");
+        let back: DesktopEvent = serde_json::from_str(&json).expect("deserialize event");
+        match back {
+            DesktopEvent::WindowOpened { info: got, .. } => {
+                assert_eq!(got.id, info.id);
+                assert_eq!(got.title, info.title);
+                assert_eq!(got.geometry, info.geometry);
+            }
+            other => panic!("expected WindowOpened, got {other:?}"),
+        }
+    }
+}

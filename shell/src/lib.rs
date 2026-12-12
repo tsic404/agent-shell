@@ -144,4 +144,200 @@ mod tests {
         assert!(reg.appearance.is_none());
         assert!(reg.launcher.is_none());
     }
+
+    use super::*;
+    use std::ffi::OsString;
+    use std::io::Read as _;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+
+    use agent_shell_core::registry::BackendKind;
+    use agent_shell_core::types::DesktopEnvironment;
+
+    /// env 切换串行化：装配器会读进程环境，并行用例不得互相看到半切换状态。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const ENV_KEYS: &[&str] = &[
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_RUNTIME_DIR",
+        "SWAYSOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "AT_SPI_BUS_ADDRESS",
+        "KDE_FULL_SESSION",
+        "GNOME_DESKTOP_SESSION_ID",
+        "SSH_CONNECTION",
+    ];
+
+    struct EnvSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvSandbox {
+        fn clean() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let saved: Vec<(&'static str, Option<OsString>)> =
+                ENV_KEYS.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            for key in ENV_KEYS {
+                std::env::remove_var(key);
+            }
+            Self { _lock: lock, saved }
+        }
+
+        fn point_at(&self, bus_addr: &str) {
+            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", bus_addr);
+            std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", bus_addr);
+        }
+    }
+
+    impl Drop for EnvSandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// 私有 session bus（不依赖测试机的真实总线）。
+    struct TestBus {
+        addr: String,
+        child: Child,
+    }
+
+    impl TestBus {
+        fn start() -> Option<Self> {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut stdout = child.stdout.take()?;
+            let mut bytes = Vec::new();
+            let mut byte = [0u8; 1];
+            while let Ok(1) = stdout.read(&mut byte) {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                bytes.push(byte[0]);
+            }
+            let addr = String::from_utf8(bytes).ok()?.trim().to_string();
+            if !addr.starts_with("unix:") {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Some(Self { addr, child })
+        }
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[tokio::test]
+    async fn every_compiled_backend_assembles_with_a_private_session_bus() {
+        let env = EnvSandbox::clean();
+        let Some(bus) = TestBus::start() else {
+            eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+            return;
+        };
+        env.point_at(&bus.addr);
+
+        // 无合成器 / 无 systemd / 无 logind：各后端仍必须完成装配而非报错。
+        // 后端 crate 由特性开关编入；`--no-default-features` 下只断言仍编译的
+        // 后端（与用例名「every compiled backend」一致）。
+        let compiled = [
+            (cfg!(feature = "kde"), DesktopEnvironment::KDE),
+            (cfg!(feature = "dde"), DesktopEnvironment::DDE),
+            (cfg!(feature = "gnome"), DesktopEnvironment::GNOME),
+            (cfg!(feature = "hyprland"), DesktopEnvironment::Hyprland),
+            (cfg!(feature = "sway"), DesktopEnvironment::Sway),
+            (true, DesktopEnvironment::X11Generic),
+            (true, DesktopEnvironment::WLRWayland),
+            (true, DesktopEnvironment::Tty),
+        ];
+        for (enabled, de) in compiled {
+            if !enabled {
+                continue;
+            }
+            let registry = assemble_for(de)
+                .await
+                .unwrap_or_else(|e| panic!("{de:?} assemble failed: {e}"));
+            assert!(
+                registry.compositor.is_none(),
+                "{de:?}: no display server, compositor slot must be empty"
+            );
+            assert!(registry.display_layout.is_none(), "{de:?}");
+            // systemd/logind 组件由总线可达性决定是否实例化，不在此断言；
+            // 本用例只钉住「无显示服务器时合成器必为空」与剪贴板装配。
+            if de == DesktopEnvironment::Tty {
+                assert!(registry.clipboard.is_none(), "TTY has no clipboard");
+                assert!(registry.audio.is_none());
+                assert!(registry.notification.is_none());
+            } else {
+                assert!(
+                    registry.clipboard.is_some(),
+                    "{de:?}: clipboard is always assembled for desktop backends"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn detect_and_assemble_selects_backend_from_xdg_current_desktop() {
+        // KDE 后端由 `kde` 特性编入；`--no-default-features` 下该后端不在
+        // 二进制里，本用例的前提不成立（默认特性的 CI 腿仍完整执行）。
+        if !cfg!(feature = "kde") {
+            return;
+        }
+        let env = EnvSandbox::clean();
+        let Some(bus) = TestBus::start() else {
+            eprintln!("SKIP: dbus-daemon unavailable; private session bus not started");
+            return;
+        };
+        env.point_at(&bus.addr);
+        std::env::set_var("XDG_CURRENT_DESKTOP", "KDE");
+
+        let shell = AgentShell::detect_and_assemble()
+            .await
+            .expect("KDE assembly must succeed on a private bus");
+        assert_eq!(shell.backend, BackendKind::Kde);
+        assert!(
+            shell.components.clipboard.is_some(),
+            "KDE backend always assembles a clipboard component"
+        );
+        assert!(shell.components.compositor.is_none());
+    }
+
+    #[tokio::test]
+    async fn assemble_for_budgie_and_xfce_reports_unsupported_de() {
+        let _env = EnvSandbox::clean();
+        for de in [DesktopEnvironment::Budgie, DesktopEnvironment::XFCE] {
+            let err = assemble_for(de).await.unwrap_err();
+            let AgentShellError::UnsupportedDE(msg) = &err else {
+                panic!("expected UnsupportedDE for {de:?}, got {err:?}");
+            };
+            assert!(msg.contains(&format!("{de:?}")), "got {msg}");
+        }
+    }
+
+    #[test]
+    fn unsupported_message_names_the_feature_and_rebuild_flag() {
+        let msg = unsupported("kde").to_string();
+        assert!(msg.contains("'kde'"), "got {msg}");
+        assert!(msg.contains("--features kde"), "got {msg}");
+    }
 }

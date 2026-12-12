@@ -1879,4 +1879,243 @@ mod tests {
         }
         d
     }
+
+    #[test]
+    fn op_capability_names_each_operation() {
+        let combo = combo(false);
+        let cases = [
+            (Op::Key(&combo), "键盘注入 (keyboard-injection)"),
+            (Op::Text("x", 0), "键盘注入 (keyboard-injection)"),
+            (Op::Move(1, 2), "绝对坐标定位 (absolute-pointer)"),
+            (
+                Op::Click(MouseButton::Left),
+                "指针按键注入 (pointer-button)",
+            ),
+            (Op::Scroll(0, 1), "滚轮注入 (pointer-scroll)"),
+        ];
+        for (op, expected) in cases {
+            assert_eq!(op.capability(), expected);
+        }
+    }
+
+    #[test]
+    fn setup_failure_display_preserves_inner_message() {
+        assert_eq!(
+            SetupFailure::CapabilityGap("missing keyboard".into()).to_string(),
+            "missing keyboard"
+        );
+        assert_eq!(
+            SetupFailure::Pending(AgentShellError::Permission("authorization pending".into()))
+                .to_string(),
+            AgentShellError::Permission("authorization pending".into()).to_string()
+        );
+        assert_eq!(
+            SetupFailure::Unavailable(AgentShellError::DBus("bus down".into())).to_string(),
+            AgentShellError::DBus("bus down".into()).to_string()
+        );
+    }
+
+    #[test]
+    fn transient_setup_failure_classification_matches_contract() {
+        for transient in [
+            AgentShellError::DBus("race".into()),
+            AgentShellError::Input("inject".into()),
+            AgentShellError::Timeout("slow".into()),
+        ] {
+            assert!(is_transient_setup_failure(&transient), "{transient:?}");
+        }
+        for permanent in [
+            AgentShellError::Permission("denied".into()),
+            AgentShellError::BackendUnavailable("missing binary".into()),
+        ] {
+            assert!(!is_transient_setup_failure(&permanent), "{permanent:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn default_health_normalizes_availability_probe() {
+        let live = FakeBackend::new("live", 0);
+        assert!(matches!(live.health().await, ComponentHealth::Healthy));
+        let dead = FakeBackend::new("dead", usize::MAX);
+        assert!(
+            matches!(&dead.health().await, ComponentHealth::Degraded(m) if m.contains("probe failed")),
+            "unavailable backend health must explain the failed probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_health_reports_unavailable_without_candidate() {
+        let empty = dispatch_with(Vec::new(), None);
+        assert!(matches!(
+            empty.active_health().await,
+            ComponentHealth::Unavailable
+        ));
+        let ok = dispatch_with(vec![Box::new(FakeBackend::new("ok", 0))], Some(0));
+        assert!(matches!(ok.active_health().await, ComponentHealth::Healthy));
+    }
+
+    #[tokio::test]
+    async fn from_candidates_exposes_names_and_selects_first_available() {
+        let d = InputDispatcher::from_candidates(vec![
+            Box::new(FakeBackend::new("dead", usize::MAX)),
+            Box::new(FakeBackend::new("live", 0)),
+        ])
+        .await;
+        assert_eq!(d.active_backend_name(), Some("live"));
+        assert_eq!(d.backend_names(), vec!["dead", "live"]);
+        assert_eq!(d.probe_failure(), None);
+        assert_eq!(d.recovering_backend_name(), None);
+    }
+
+    #[tokio::test]
+    async fn empty_chain_reports_no_available_backend() {
+        let d = dispatch_with(Vec::new(), None);
+        let err = d.send_key(&combo(true)).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("no available backend in this session")),
+            "got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_stops_when_backoff_exceeds_operation_budget() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let flaky = FlakySetupBackend {
+            fail_times: usize::MAX,
+            attempts: Arc::clone(&attempts),
+        };
+        let mut d = dispatch_with(vec![Box::new(flaky)], Some(0));
+        d.op_budget = Duration::from_millis(50);
+        let err = d.send_key(&combo(true)).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::DBus(m) if m.contains("session not started yet")),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "100ms backoff exceeds the 50ms budget; no second attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn demote_already_advanced_active_clears_recovering_only() {
+        let d = dispatch_with(
+            vec![
+                Box::new(FakeBackend::new("a", 0)),
+                Box::new(FakeBackend::new("b", 0)),
+            ],
+            Some(1),
+        );
+        d.state.lock().unwrap().recovering = Some(0);
+        d.demote(0);
+        assert_eq!(d.active_backend_name(), Some("b"));
+        assert_eq!(
+            d.recovering_backend_name(),
+            None,
+            "demoted candidate stops being recoverable"
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_recovering_leaves_other_candidate_marked() {
+        let d = dispatch_with(
+            vec![
+                Box::new(FakeBackend::new("a", 0)),
+                Box::new(FakeBackend::new("b", 0)),
+            ],
+            Some(0),
+        );
+        d.state.lock().unwrap().recovering = Some(1);
+        d.clear_recovering(0);
+        assert_eq!(d.recovering_backend_name(), Some("b"));
+    }
+
+    #[tokio::test]
+    async fn note_injection_switches_to_late_authorized_candidate_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("input-active.json");
+        let second_path = dir.path().join("no-switch.json");
+        let mut d = dispatch_with(
+            vec![
+                Box::new(FakeBackend::new("libei", 0)),
+                Box::new(FakeBackend::new("uinput", 0)),
+            ],
+            Some(1),
+        );
+        d.state_path = Some(state_path.clone());
+        d.state.lock().unwrap().recovering = Some(0);
+        d.note_injection(0, Some(0));
+        assert_eq!(d.active_backend_name(), Some("libei"));
+        assert_eq!(d.recovering_backend_name(), None);
+        let persisted: PersistedActive =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state file"))
+                .expect("valid json");
+        assert_eq!(persisted.active, "libei");
+
+        // 无 pending_from 且候选未切换：不得改写持久化状态。
+        d.state_path = Some(second_path.clone());
+        d.note_injection(1, None);
+        assert_eq!(d.active_backend_name(), Some("libei"));
+        assert!(
+            !second_path.exists(),
+            "unchanged selection must not persist"
+        );
+    }
+
+    #[test]
+    fn persist_active_create_dir_failure_skips_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("blocker file");
+        let target = blocker.join("state.json");
+        persist_active(&target, "libei");
+        assert!(
+            !target.exists(),
+            "no state may be written under a file parent"
+        );
+    }
+
+    #[test]
+    fn persist_active_write_tmp_failure_skips_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("state.json");
+        let tmp_dir = dir.path().join("state.json.tmp");
+        std::fs::create_dir(&tmp_dir).expect("tmp dir blocks the write");
+        persist_active(&target, "libei");
+        assert!(!target.exists());
+        assert!(
+            tmp_dir.is_dir(),
+            "failed tmp write leaves the blocker intact"
+        );
+    }
+
+    #[test]
+    fn persist_active_rename_failure_keeps_target_and_tmp_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("state.json");
+        std::fs::create_dir(&target).expect("target dir blocks rename");
+        persist_active(&target, "libei");
+        assert!(target.is_dir(), "failed rename must not replace the target");
+        let tmp = dir.path().join("state.json.tmp");
+        assert!(
+            tmp.is_file(),
+            "payload remains at the tmp path after failed rename"
+        );
+        let persisted: PersistedActive =
+            serde_json::from_str(&std::fs::read_to_string(&tmp).expect("tmp payload"))
+                .expect("valid json");
+        assert_eq!(persisted.active, "libei");
+    }
+
+    #[test]
+    fn clear_active_state_leaves_non_file_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("state.json");
+        std::fs::create_dir(&target).expect("target dir");
+        clear_active_state(&target);
+        assert!(target.is_dir(), "only a regular state file may be removed");
+        clear_active_state(&dir.path().join("absent.json"));
+    }
 }

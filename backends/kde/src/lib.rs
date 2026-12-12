@@ -17,3 +17,6 @@ pub use assemble::{KdeBackend, SessionType};
 pub mod native_input;
 
 pub use native_input::KWinNativeInput;
+
+#[cfg(test)]
+pub(crate) mod test_support;

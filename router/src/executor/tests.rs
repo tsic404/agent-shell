@@ -237,6 +237,9 @@ impl CompositorComponent for FailingListCompositor {
 struct MockInput {
     typed: Mutex<Vec<String>>,
     sent: Mutex<usize>,
+    moves: Mutex<Vec<(i32, i32)>>,
+    clicks: Mutex<Vec<MouseButton>>,
+    scrolls: Mutex<Vec<(i32, i32)>>,
 }
 
 #[async_trait]
@@ -249,13 +252,16 @@ impl InputDispatcher for MockInput {
         *self.sent.lock() += 1;
         Ok(())
     }
-    async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+    async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
+        self.moves.lock().push((x, y));
         Ok(())
     }
-    async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+    async fn mouse_click(&self, button: MouseButton) -> Result<()> {
+        self.clicks.lock().push(button);
         Ok(())
     }
-    async fn scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+    async fn scroll(&self, dx: i32, dy: i32) -> Result<()> {
+        self.scrolls.lock().push((dx, dy));
         Ok(())
     }
 }
@@ -868,4 +874,948 @@ async fn resolve_target_by_id_direct_query() {
         .expect("ById direct query");
 
     assert_eq!(got.app_id, "app");
+}
+
+// ═════════════════════ 执行路径覆盖：写命令 / 输入 / 截图 / 等待 / 目标解析 ═════════════════════
+
+/// 记录全部写操作调用的合成器 mock（断言「命令翻译成了哪次后端调用」）。
+struct RecordingCompositor {
+    windows: Vec<WindowInfo>,
+    workspaces: Vec<WorkspaceInfo>,
+    active: Option<WindowInfo>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingCompositor {
+    fn new(
+        windows: Vec<WindowInfo>,
+        workspaces: Vec<WorkspaceInfo>,
+        active: Option<WindowInfo>,
+    ) -> Self {
+        Self {
+            windows,
+            workspaces,
+            active,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn record(&self, entry: impl Into<String>) {
+        self.calls.lock().push(entry.into());
+    }
+
+    fn calls(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.calls)
+    }
+}
+
+#[async_trait]
+impl DesktopComponent for RecordingCompositor {
+    fn name(&self) -> &'static str {
+        "recording-compositor"
+    }
+    fn component_type(&self) -> ComponentType {
+        ComponentType::Compositor
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    async fn health(&self) -> ComponentHealth {
+        ComponentHealth::Degraded("recording mock".into())
+    }
+}
+
+#[async_trait]
+impl CompositorComponent for RecordingCompositor {
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            window_management: true,
+            ..BackendCapabilities::default()
+        }
+    }
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        Ok(self.windows.clone())
+    }
+    async fn get_active_window(&self) -> Result<Option<WindowInfo>> {
+        Ok(self.active.clone())
+    }
+    async fn focus_window(&self, id: &WindowId) -> Result<()> {
+        self.record(format!("focus:{}", id.native_id));
+        Ok(())
+    }
+    async fn move_window(&self, id: &WindowId, x: i32, y: i32) -> Result<()> {
+        self.record(format!("move:{}:{x}:{y}", id.native_id));
+        Ok(())
+    }
+    async fn resize_window(&self, id: &WindowId, w: i32, h: i32) -> Result<()> {
+        self.record(format!("resize:{}:{w}:{h}", id.native_id));
+        Ok(())
+    }
+    async fn minimize_window(&self, id: &WindowId) -> Result<()> {
+        self.record(format!("minimize:{}", id.native_id));
+        Ok(())
+    }
+    async fn unminimize_window(&self, id: &WindowId) -> Result<()> {
+        self.record(format!("unminimize:{}", id.native_id));
+        Ok(())
+    }
+    async fn maximize_window(&self, id: &WindowId) -> Result<()> {
+        self.record(format!("maximize:{}", id.native_id));
+        Ok(())
+    }
+    async fn close_window(&self, id: &WindowId) -> Result<()> {
+        self.record(format!("close:{}", id.native_id));
+        Ok(())
+    }
+    async fn set_window_geometry(&self, id: &WindowId, geo: Rect) -> Result<()> {
+        self.record(format!(
+            "geometry:{}:{},{},{},{}",
+            id.native_id, geo.x, geo.y, geo.width, geo.height
+        ));
+        Ok(())
+    }
+    async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
+        self.windows
+            .iter()
+            .find(|w| w.id == *id)
+            .cloned()
+            .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
+    }
+    async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
+        Ok(self.workspaces.clone())
+    }
+    async fn activate_workspace(&self, id: &WorkspaceId) -> Result<()> {
+        self.record(format!("activate:{}", id.native_id));
+        Ok(())
+    }
+    async fn move_window_to_workspace(&self, wid: &WindowId, ws: &WorkspaceId) -> Result<()> {
+        self.record(format!("move_to_ws:{}:{}", wid.native_id, ws.native_id));
+        Ok(())
+    }
+    async fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
+        Ok(vec![])
+    }
+    async fn subscribe(&self) -> Result<Box<dyn agent_shell_core::event::EventStream>> {
+        Err(AgentShellError::NotImplemented(
+            "recording mock events".into(),
+        ))
+    }
+}
+
+/// AT-SPI 元素 mock：文本、所属窗口名可配；`written` 为 `Some` 时 `set_text` 成功。
+struct TextElement {
+    text: String,
+    window_name: String,
+    written: Option<Arc<Mutex<Vec<String>>>>,
+}
+
+impl TextElement {
+    fn new(text: &str, window_name: &str) -> Self {
+        Self {
+            text: text.into(),
+            window_name: window_name.into(),
+            written: None,
+        }
+    }
+
+    fn with_set_text(text: &str, window_name: &str) -> Self {
+        Self {
+            text: text.into(),
+            window_name: window_name.into(),
+            written: Some(Arc::new(Mutex::new(Vec::new()))),
+        }
+    }
+}
+
+#[async_trait]
+impl A11yElement for TextElement {
+    async fn set_text(&self, text: &str) -> Result<()> {
+        match &self.written {
+            Some(written) => {
+                written.lock().push(text.to_string());
+                Ok(())
+            }
+            None => Err(AgentShellError::Input("element is read-only".into())),
+        }
+    }
+    async fn text(&self) -> Result<String> {
+        Ok(self.text.clone())
+    }
+    async fn find_parent_window_name(&self) -> Result<String> {
+        Ok(self.window_name.clone())
+    }
+}
+
+/// 固定元素集的 a11y 封装（定位永不失败）。
+struct StaticA11y {
+    elements: Vec<Arc<dyn A11yElement>>,
+}
+
+#[async_trait]
+impl ElementActions for StaticA11y {
+    async fn locate(&self, _target: &SemanticTarget) -> Result<Vec<Arc<dyn A11yElement>>> {
+        Ok(self.elements.clone())
+    }
+}
+
+/// a11y 服务不可用——定位失败，驱动降级路径。
+struct OfflineA11y;
+
+#[async_trait]
+impl ElementActions for OfflineA11y {
+    async fn locate(&self, _target: &SemanticTarget) -> Result<Vec<Arc<dyn A11yElement>>> {
+        Err(AgentShellError::NotImplemented("a11y bus offline".into()))
+    }
+}
+
+fn build_executor(
+    comp: Box<dyn CompositorComponent>,
+    input: Arc<MockInput>,
+    a11y: Arc<dyn ElementActions>,
+) -> (Executor, TestSecurity) {
+    let security = TestSecurity::new();
+    let ex = Executor::new(
+        comp,
+        input,
+        Arc::new(MockCapture),
+        a11y,
+        security.security(),
+        "*".into(),
+    );
+    (ex, security)
+}
+
+fn no_a11y() -> Arc<dyn ElementActions> {
+    Arc::new(StaticA11y { elements: vec![] })
+}
+
+fn by_id(native: &str) -> SemanticTarget {
+    SemanticTarget::ById(WindowId {
+        native_id: native.into(),
+        de_type: DesktopEnvironment::KDE,
+    })
+}
+
+fn workspace(native: &str, number: u32) -> WorkspaceInfo {
+    WorkspaceInfo {
+        id: WorkspaceId {
+            native_id: native.into(),
+            de_type: DesktopEnvironment::KDE,
+        },
+        name: format!("ws-{native}"),
+        number,
+        is_active: number == 1,
+        monitor_ids: vec![],
+        window_ids: vec![],
+    }
+}
+
+fn recording_executor(
+    comp: RecordingCompositor,
+) -> (
+    Executor,
+    Arc<Mutex<Vec<String>>>,
+    Arc<MockInput>,
+    TestSecurity,
+) {
+    let calls = comp.calls();
+    let input = Arc::new(MockInput::default());
+    let (ex, security) = build_executor(Box::new(comp), Arc::clone(&input), no_a11y());
+    (ex, calls, input, security)
+}
+
+// ───────────────────────── ListWindows / GetActiveWindow ─────────────────────────
+
+#[tokio::test]
+async fn list_windows_filter_by_app_id_returns_first_matching_window() {
+    let comp = RecordingCompositor::new(
+        vec![
+            win("w1", "Editor", "org.kde.kate"),
+            win("w2", "Terminal", "konsole"),
+        ],
+        vec![],
+        None,
+    );
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::ListWindows {
+            filter: Some(agent_shell_core::types::WindowFilter {
+                app_id: Some("konsole".into()),
+                workspace: None,
+            }),
+        })
+        .await
+        .expect("filter should match konsole");
+    match res {
+        CommandResult::Window(w) => {
+            assert_eq!(w.id.native_id, "w2");
+            assert_eq!(w.app_id, "konsole");
+        }
+        other => panic!("expected Window, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn list_windows_filter_by_workspace_matches_native_id_and_misses_otherwise() {
+    let mut target = win("w1", "Editor", "kate");
+    target.workspace_id = Some(WorkspaceId {
+        native_id: "2".into(),
+        de_type: DesktopEnvironment::KDE,
+    });
+    let comp = RecordingCompositor::new(vec![target, win("w2", "Term", "konsole")], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let hit = ex
+        .execute(Command::ListWindows {
+            filter: Some(agent_shell_core::types::WindowFilter {
+                app_id: None,
+                workspace: Some(2),
+            }),
+        })
+        .await
+        .expect("workspace 2 has a window");
+    assert!(matches!(hit, CommandResult::Window(w) if w.id.native_id == "w1"));
+
+    let miss = ex
+        .execute(Command::ListWindows {
+            filter: Some(agent_shell_core::types::WindowFilter {
+                app_id: None,
+                workspace: Some(9),
+            }),
+        })
+        .await
+        .expect_err("workspace 9 is empty");
+    assert!(
+        matches!(&miss, AgentShellError::WindowNotFound(m) if m.contains("filter")),
+        "got {miss:?}"
+    );
+}
+
+#[tokio::test]
+async fn list_windows_without_filter_on_empty_backend_is_window_not_found() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let err = ex
+        .execute(Command::ListWindows { filter: None })
+        .await
+        .expect_err("no window to return");
+    assert!(
+        matches!(err, AgentShellError::WindowNotFound(_)),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn get_active_window_returns_backend_active_window() {
+    let comp = RecordingCompositor::new(
+        vec![win("w1", "Editor", "kate")],
+        vec![],
+        Some(win("active", "Terminal", "konsole")),
+    );
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::GetActiveWindow)
+        .await
+        .expect("active window exists");
+    assert!(matches!(res, CommandResult::Window(w) if w.id.native_id == "active"));
+}
+
+#[tokio::test]
+async fn get_active_window_without_active_window_is_window_not_found() {
+    let comp = RecordingCompositor::new(vec![win("w1", "Editor", "kate")], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let err = ex
+        .execute(Command::GetActiveWindow)
+        .await
+        .expect_err("no active window");
+    assert!(
+        matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("active")),
+        "got {err:?}"
+    );
+}
+
+// ───────────────────────── 窗口写命令 ─────────────────────────
+
+#[tokio::test]
+async fn window_move_resize_and_geometry_dispatch_and_return_resolved_window() {
+    let comp = RecordingCompositor::new(vec![win("w1", "Editor", "kate")], vec![], None);
+    let (ex, calls, _, _security) = recording_executor(comp);
+
+    let moved = ex
+        .execute(Command::MoveWindow {
+            target: by_id("w1"),
+            x: 5,
+            y: 7,
+        })
+        .await
+        .expect("move succeeds");
+    assert!(matches!(moved, CommandResult::Window(w) if w.id.native_id == "w1"));
+
+    let resized = ex
+        .execute(Command::ResizeWindow {
+            target: by_id("w1"),
+            w: 300,
+            h: 200,
+        })
+        .await
+        .expect("resize succeeds");
+    assert!(matches!(resized, CommandResult::Window(_)));
+
+    let rect = Rect {
+        x: 1,
+        y: 2,
+        width: 3,
+        height: 4,
+    };
+    let placed = ex
+        .execute(Command::SetWindowGeometry {
+            target: by_id("w1"),
+            rect,
+        })
+        .await
+        .expect("set geometry succeeds");
+    assert!(matches!(placed, CommandResult::Window(_)));
+
+    assert_eq!(
+        calls.lock().as_slice(),
+        ["move:w1:5:7", "resize:w1:300:200", "geometry:w1:1,2,3,4"]
+    );
+}
+
+#[tokio::test]
+async fn minimize_and_close_return_success_and_dispatch_native_id() {
+    let comp = RecordingCompositor::new(vec![win("w1", "Editor", "kate")], vec![], None);
+    let (ex, calls, _, _security) = recording_executor(comp);
+
+    assert!(matches!(
+        ex.execute(Command::MinimizeWindow {
+            target: by_id("w1")
+        })
+        .await
+        .expect("minimize succeeds"),
+        CommandResult::Success
+    ));
+    assert!(matches!(
+        ex.execute(Command::CloseWindow {
+            target: by_id("w1")
+        })
+        .await
+        .expect("close succeeds"),
+        CommandResult::Success
+    ));
+    assert_eq!(calls.lock().as_slice(), ["minimize:w1", "close:w1"]);
+}
+
+// ───────────────────────── 工作区 ─────────────────────────
+
+#[tokio::test]
+async fn list_workspaces_returns_first_native_id_or_other_error() {
+    let comp = RecordingCompositor::new(vec![], vec![workspace("2", 2), workspace("3", 3)], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::ListWorkspaces)
+        .await
+        .expect("workspaces exist");
+    assert!(matches!(res, CommandResult::File(id) if id == "2"));
+
+    let empty = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, _, _security) = recording_executor(empty);
+    let err = ex
+        .execute(Command::ListWorkspaces)
+        .await
+        .expect_err("no workspace available");
+    assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn switch_workspace_activates_requested_workspace() {
+    let comp = RecordingCompositor::new(vec![], vec![workspace("2", 2)], None);
+    let (ex, calls, _, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::SwitchWorkspace {
+            id: WorkspaceId {
+                native_id: "2".into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+        })
+        .await
+        .expect("switch succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(calls.lock().as_slice(), ["activate:2"]);
+}
+
+#[tokio::test]
+async fn move_window_to_workspace_resolves_window_then_dispatches() {
+    let comp = RecordingCompositor::new(vec![win("w1", "Editor", "kate")], vec![], None);
+    let (ex, calls, _, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::MoveWindowToWorkspace {
+            window: by_id("w1"),
+            workspace: WorkspaceId {
+                native_id: "3".into(),
+                de_type: DesktopEnvironment::KDE,
+            },
+        })
+        .await
+        .expect("move to workspace succeeds");
+
+    assert!(matches!(res, CommandResult::Window(w) if w.id.native_id == "w1"));
+    assert_eq!(calls.lock().as_slice(), ["move_to_ws:w1:3"]);
+}
+
+// ───────────────────────── 输入 ─────────────────────────
+
+#[tokio::test]
+async fn send_key_forwards_combo_to_input_dispatcher() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, input, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::SendKey {
+            combo: KeyCombo {
+                keys: vec![Key::Char('k')],
+                modifiers: Default::default(),
+            },
+        })
+        .await
+        .expect("send key succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(*input.sent.lock(), 1);
+    assert!(input.typed.lock().is_empty());
+}
+
+#[tokio::test]
+async fn type_text_without_target_uses_keyboard_fallback() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, input, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::TypeText {
+            text: "plain text".into(),
+            target: None,
+        })
+        .await
+        .expect("type text succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(input.typed.lock().as_slice(), ["plain text"]);
+}
+
+#[tokio::test]
+async fn type_text_with_target_prefers_semantic_input_over_keyboard() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut element = TextElement::with_set_text("", "Terminal");
+    element.written = Some(Arc::clone(&written));
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![Arc::new(element)],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), Arc::clone(&input), a11y);
+
+    let res = ex
+        .execute(Command::TypeText {
+            text: "via a11y".into(),
+            target: Some(by_id("w1")),
+        })
+        .await
+        .expect("semantic type succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(written.lock().as_slice(), ["via a11y"]);
+    assert!(
+        input.typed.lock().is_empty(),
+        "AT-SPI 成功后不得再走键盘模拟"
+    );
+}
+
+#[tokio::test]
+async fn type_text_falls_back_when_target_matches_no_element() {
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), Arc::clone(&input), no_a11y());
+
+    let res = ex
+        .execute(Command::TypeText {
+            text: "fallback".into(),
+            target: Some(by_id("w1")),
+        })
+        .await
+        .expect("degraded type succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(input.typed.lock().as_slice(), ["fallback"]);
+}
+
+#[tokio::test]
+async fn type_text_falls_back_when_a11y_locate_errors() {
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _security) = build_executor(
+        Box::new(comp),
+        Arc::clone(&input),
+        Arc::new(OfflineA11y) as Arc<dyn ElementActions>,
+    );
+
+    let res = ex
+        .execute(Command::TypeText {
+            text: "offline fallback".into(),
+            target: Some(by_id("w1")),
+        })
+        .await
+        .expect("degraded type succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(input.typed.lock().as_slice(), ["offline fallback"]);
+}
+
+#[tokio::test]
+async fn mouse_click_with_target_moves_to_window_center_before_clicking() {
+    // win() 几何 (10,20,800,600) → 中心 (410,320)
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _, input, _security) = recording_executor(comp);
+
+    let res = ex
+        .execute(Command::MouseClick {
+            button: MouseButton::Right,
+            target: Some(by_id("w1")),
+        })
+        .await
+        .expect("click succeeds");
+
+    assert!(matches!(res, CommandResult::Success));
+    assert_eq!(input.moves.lock().as_slice(), [(410, 320)]);
+    assert_eq!(input.clicks.lock().as_slice(), [MouseButton::Right]);
+}
+
+#[tokio::test]
+async fn mouse_click_without_target_skips_move() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, input, _security) = recording_executor(comp);
+
+    ex.execute(Command::MouseClick {
+        button: MouseButton::Middle,
+        target: None,
+    })
+    .await
+    .expect("click succeeds");
+
+    assert!(input.moves.lock().is_empty(), "无目标时不得移动鼠标");
+    assert_eq!(input.clicks.lock().as_slice(), [MouseButton::Middle]);
+}
+
+#[tokio::test]
+async fn mouse_move_and_scroll_forward_coordinates() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, input, _security) = recording_executor(comp);
+
+    ex.execute(Command::MouseMove { x: 12, y: -3 })
+        .await
+        .expect("move succeeds");
+    ex.execute(Command::Scroll { dx: 0, dy: -4 })
+        .await
+        .expect("scroll succeeds");
+
+    assert_eq!(input.moves.lock().as_slice(), [(12, -3)]);
+    assert_eq!(input.scrolls.lock().as_slice(), [(0, -4)]);
+}
+
+// ───────────────────────── 截图 / a11y / 系统 ─────────────────────────
+
+#[tokio::test]
+async fn screenshot_writes_capture_bytes_to_requested_path() {
+    let dir = tempfile::tempdir().expect("temp dir for screenshot");
+    let path = dir.path().join("shot.png");
+    let path_text = path.to_string_lossy().into_owned();
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let input = Arc::new(MockInput::default());
+    let (ex, _security) = build_executor(Box::new(comp), input, no_a11y());
+
+    let res = ex
+        .execute(Command::Screenshot {
+            target: CaptureTarget::Screen,
+            output: Some(path_text.clone()),
+        })
+        .await
+        .expect("screenshot succeeds");
+
+    assert_eq!(
+        std::fs::read(&path).expect("screenshot file written"),
+        b"png-bytes"
+    );
+    assert!(matches!(res, CommandResult::File(p) if p == path_text));
+}
+
+#[tokio::test]
+async fn get_element_text_returns_first_element_text() {
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![
+            Arc::new(TextElement::new("hello", "Terminal")),
+            Arc::new(TextElement::new("second", "Terminal")),
+        ],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), input, a11y);
+
+    let res = ex
+        .execute(Command::GetElementText {
+            target: by_id("w1"),
+        })
+        .await
+        .expect("element text query succeeds");
+    assert!(matches!(res, CommandResult::File(t) if t == "hello"));
+}
+
+#[tokio::test]
+async fn get_element_text_without_elements_is_window_not_found() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let err = ex
+        .execute(Command::GetElementText {
+            target: by_id("missing"),
+        })
+        .await
+        .expect_err("no element located");
+    assert!(
+        matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("a11y element")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn get_a11y_tree_is_not_implemented() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let err = ex
+        .execute(Command::GetA11yTree { target: None })
+        .await
+        .expect_err("a11y tree not implemented");
+    assert!(
+        matches!(&err, AgentShellError::NotImplemented(m) if m.contains("a11y tree")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn wait_for_text_succeeds_when_element_contains_text() {
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![Arc::new(TextElement::new("hello world", "Terminal"))],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), input, a11y);
+
+    let res = ex
+        .execute(Command::WaitForText {
+            text: "hello".into(),
+            timeout: Duration::from_secs(1),
+        })
+        .await
+        .expect("text appears immediately");
+    assert!(matches!(res, CommandResult::Success));
+}
+
+#[tokio::test]
+async fn wait_for_text_times_out_when_text_absent() {
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![Arc::new(TextElement::new("unrelated", "Terminal"))],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), input, a11y);
+
+    let err = ex
+        .execute(Command::WaitForText {
+            text: "ghost".into(),
+            timeout: Duration::from_millis(150),
+        })
+        .await
+        .expect_err("absent text must time out");
+    assert!(
+        matches!(&err, AgentShellError::Timeout(m) if m.contains("ghost")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_info_and_backend_status_return_debug_payloads() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let info = ex
+        .execute(Command::GetDesktopInfo)
+        .await
+        .expect("desktop info succeeds");
+    match info {
+        CommandResult::File(text) => {
+            assert!(text.contains("BackendCapabilities"), "{text}");
+            assert!(text.contains("window_management: true"), "{text}");
+        }
+        other => panic!("expected File, got {other:?}"),
+    }
+
+    let status = ex
+        .execute(Command::GetBackendStatus)
+        .await
+        .expect("backend status succeeds");
+    assert!(
+        matches!(status, CommandResult::File(text) if text.contains("Degraded")),
+        "expected Degraded health dump"
+    );
+}
+
+// ───────────────────────── resolve_target ─────────────────────────
+
+#[tokio::test]
+async fn resolve_target_active_uses_backend_active_window() {
+    let comp = RecordingCompositor::new(vec![], vec![], Some(win("active", "Terminal", "konsole")));
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let got = ex
+        .resolve_target(&SemanticTarget::Active)
+        .await
+        .expect("active target resolves");
+    assert_eq!(got.id.native_id, "active");
+}
+
+#[tokio::test]
+async fn resolve_target_active_without_window_is_window_not_found() {
+    let comp = RecordingCompositor::new(vec![], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let err = ex
+        .resolve_target(&SemanticTarget::Active)
+        .await
+        .expect_err("no active window");
+    assert!(
+        matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("active")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn resolve_target_by_accessibility_matches_window_by_app_id_containment() {
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![Arc::new(TextElement::new("", "org.kde.konsole"))],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp =
+        RecordingCompositor::new(vec![win("w1", "Terminal", "org.kde.konsole")], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), input, a11y);
+
+    let got = ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: Some("frame".into()),
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect("AT-SPI window name expands to app_id");
+    assert_eq!(got.id.native_id, "w1");
+}
+
+#[tokio::test]
+async fn resolve_target_by_accessibility_matches_window_by_title_containment() {
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![Arc::new(TextElement::new("", "Konsole"))],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(
+        vec![win("w1", "Terminal — Konsole", "konsole-app")],
+        vec![],
+        None,
+    );
+    let (ex, _security) = build_executor(Box::new(comp), input, a11y);
+
+    let got = ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: Some("Konsole".into()),
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect("window title containing AT-SPI name matches");
+    assert_eq!(got.title, "Terminal — Konsole");
+}
+
+#[tokio::test]
+async fn resolve_target_by_accessibility_without_elements_is_window_not_found() {
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let input = Arc::new(MockInput::default());
+    let (ex, _security) = build_executor(Box::new(comp), input, no_a11y());
+
+    let err = ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: Some("nowhere".into()),
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect_err("no AT-SPI element");
+    assert!(
+        matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("AT-SPI element")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn resolve_target_by_accessibility_without_window_match_is_window_not_found() {
+    let a11y: Arc<dyn ElementActions> = Arc::new(StaticA11y {
+        elements: vec![Arc::new(TextElement::new("", "unrelated-window"))],
+    });
+    let input = Arc::new(MockInput::default());
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _security) = build_executor(Box::new(comp), input, a11y);
+
+    let err = ex
+        .resolve_target(&SemanticTarget::ByAccessibility {
+            role: None,
+            name: None,
+            parent_role: None,
+            parent_name: None,
+        })
+        .await
+        .expect_err("no matching compositor window");
+    assert!(
+        matches!(&err, AgentShellError::WindowNotFound(m) if m.contains("AT-SPI window")),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn resolve_target_unsupported_variants_report_not_implemented() {
+    let comp = RecordingCompositor::new(vec![win("w1", "Terminal", "konsole")], vec![], None);
+    let (ex, _, _, _security) = recording_executor(comp);
+
+    let cases = [
+        SemanticTarget::ByPid(4242),
+        SemanticTarget::ByDesktopFile("org.kde.kate.desktop".into()),
+        SemanticTarget::ByCoordinate { x: 1, y: 2 },
+        SemanticTarget::ByRegion(Rect::default()),
+    ];
+    for target in cases {
+        let err = ex
+            .resolve_target(&target)
+            .await
+            .expect_err("unsupported target must not resolve");
+        assert!(
+            matches!(&err, AgentShellError::NotImplemented(m) if m.contains("target resolution")),
+            "{target:?} got {err:?}"
+        );
+    }
 }

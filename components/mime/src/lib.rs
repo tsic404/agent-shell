@@ -538,4 +538,155 @@ mod tests {
         assert!(msg.contains("no-xdg-settings"), "got {msg}");
         assert!(msg.contains("mimeapps.list"), "got {msg}");
     }
+
+    /// 环境变量沙箱：串行化 env 读写，用例结束恢复原值。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvSandbox {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvSandbox {
+        fn clean(keys: &[&'static str]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let saved: Vec<(&'static str, Option<std::ffi::OsString>)> =
+                keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for EnvSandbox {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_empty_trimmed_maps_blank_stdout_to_unconfigured() {
+        assert_eq!(
+            non_empty_trimmed("  firefox.desktop\n"),
+            Some("firefox.desktop".into())
+        );
+        assert_eq!(non_empty_trimmed(" \t\r\n "), None);
+        assert_eq!(non_empty_trimmed(""), None);
+    }
+
+    #[test]
+    fn parse_defaults_ignores_malformed_lines_and_accepts_bare_value() {
+        let content = "  [Default Applications]  \n\
+                       not a key value pair\n\
+                       text/html=firefox.desktop\n\
+                       # trailing comment\n";
+        assert_eq!(
+            parse_mimeapps_defaults(content, &["text/html"]).as_deref(),
+            Some("firefox.desktop")
+        );
+        // 段名大小写不匹配 → 不读取。
+        assert_eq!(
+            parse_mimeapps_defaults(
+                "[default applications]\ntext/html=x.desktop\n",
+                &["text/html"]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn config_home_prefers_xdg_then_home_then_empty() {
+        let _env = EnvSandbox::clean(&["XDG_CONFIG_HOME", "HOME"]);
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/agent-shell-mime-xdg");
+        std::env::set_var("HOME", "/home/tester");
+        assert_eq!(
+            config_home_from_env(),
+            PathBuf::from("/tmp/agent-shell-mime-xdg")
+        );
+
+        // 空串按未设置处理。
+        std::env::set_var("XDG_CONFIG_HOME", "");
+        assert_eq!(
+            config_home_from_env(),
+            PathBuf::from("/home/tester/.config")
+        );
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(
+            config_home_from_env(),
+            PathBuf::from("/home/tester/.config")
+        );
+
+        std::env::remove_var("HOME");
+        assert_eq!(config_home_from_env(), PathBuf::new());
+    }
+
+    #[tokio::test]
+    async fn new_uses_path_binaries_and_env_config_home() {
+        let _env = EnvSandbox::clean(&["XDG_CONFIG_HOME", "HOME"]);
+        std::env::set_var("XDG_CONFIG_HOME", "/tmp/agent-shell-mime-new");
+        let svc = XdgMimeService::new().await;
+        assert_eq!(svc.xdg_mime, PathBuf::from("xdg-mime"));
+        assert_eq!(svc.xdg_settings, PathBuf::from("xdg-settings"));
+        assert_eq!(svc.config_home, PathBuf::from("/tmp/agent-shell-mime-new"));
+    }
+
+    #[tokio::test]
+    async fn mimeapps_fallback_without_matching_key_is_unconfigured() {
+        let sb = Sandbox::new().await;
+        sb.write_mimeapps(
+            sb.path(),
+            "[Default Applications]\ntext/plain=editor.desktop;\n",
+        );
+        let res = sb
+            .service_without_binaries(sb.path())
+            .default_app("text/html")
+            .await
+            .unwrap();
+        // 文件存在但未配置该 MIME：查得到、值为 None，而不是错误。
+        assert_eq!(res.desktop_id, None);
+        assert_eq!(res.source, "mimeapps.list");
+        assert_eq!(res.target, "text/html");
+    }
+
+    #[tokio::test]
+    async fn mimeapps_fallback_unreadable_path_is_other() {
+        let sb = Sandbox::new().await;
+        // 配置目录指向普通文件：拼接出的 mimeapps.list 读取失败（ENOTDIR）。
+        let config_file = sb.path().join("config-is-a-file");
+        std::fs::write(&config_file, "not a directory").unwrap();
+        // 二进制路径不存在（NotFound → 走回退），配置目录指向普通文件：
+        // 拼接出的 mimeapps.list 读取失败（ENOTDIR）→ Other 而非静默未配置。
+        let svc = XdgMimeService::for_test(
+            sb.path().join("no-xdg-mime"),
+            sb.path().join("no-xdg-settings"),
+            &config_file,
+        );
+        let err = svc.default_app("text/html").await.unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+        assert!(err.to_string().contains("read"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn query_spawn_failure_is_other_and_skips_fallback() {
+        let sb = Sandbox::new().await;
+        sb.write_mimeapps(
+            sb.path(),
+            "[Default Applications]\ntext/html=fallback.desktop;\n",
+        );
+        let bin = sb.path().join("xdg-mime-not-executable");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let svc = XdgMimeService::for_test(&bin, sb.path().join("missing"), sb.path());
+
+        let err = svc.default_app("text/html").await.unwrap_err();
+        assert!(matches!(err, AgentShellError::Other(_)), "got {err:?}");
+        assert!(err.to_string().contains("spawn"), "got {err}");
+    }
 }

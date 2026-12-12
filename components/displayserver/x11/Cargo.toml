@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 description = "agent-shell X11 display server protocol layer (EWMH + ICCCM + XTest)"
 
+[features]
+# 测试专用：私有 Xvfb 显示夹具。只有测试构建（dev-dependencies）启用，
+# 交付构建不编译该模块。
+test-fixture = []
+
 [dependencies]
 agent-shell-core.workspace = true
 x11rb = { version = "0.14", features = ["render", "xtest", "randr", "shm"] }

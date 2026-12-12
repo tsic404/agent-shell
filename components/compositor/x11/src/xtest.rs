@@ -74,6 +74,7 @@ pub fn char_keycode(_c: char) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_shell_displayserver_x11::test_fixture::PrivateDisplay;
 
     #[test]
     fn button_codes_match_x11_convention() {
@@ -83,5 +84,50 @@ mod tests {
         assert_eq!(button_code(MouseButton::Right), 3);
         assert_eq!(button_code(MouseButton::Back), 8);
         assert_eq!(button_code(MouseButton::Forward), 9);
+    }
+
+    #[test]
+    fn placeholder_key_mappings_defer_to_input_dispatcher() {
+        // 键码翻译归 InputComponent dispatcher；本层占位必须显式返回 None。
+        assert_eq!(named_keysym(KeyName::Return), None);
+        assert_eq!(named_keysym(KeyName::F12), None);
+        assert_eq!(char_keycode('a'), None);
+        assert_eq!(char_keycode('1'), None);
+    }
+
+    #[test]
+    fn live_xtest_wrappers_route_to_display_server() {
+        use agent_shell_core::types::{Key, ModifierMask};
+
+        let Some(fixture) = PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let ds = fixture.connect();
+        let available = is_available(&ds);
+        assert_eq!(available, ds.is_xtest_available());
+        // 注入结果与探测一致：可用 → Ok；不可用 → Input 错误（XWayland 面）。
+        for result in [
+            fake_key_event(&ds, 38, true),
+            fake_key_event(&ds, 38, false),
+            fake_button_event(&ds, 1, true),
+            fake_button_event(&ds, 1, false),
+            fake_motion_event(&ds, 10, 10),
+            click(&ds, MouseButton::Left),
+        ] {
+            assert_eq!(
+                result.is_ok(),
+                available,
+                "XTest available={available}: {result:?}"
+            );
+        }
+
+        // 键码翻译归 InputComponent dispatcher：本层显式拒绝而不是静默成功。
+        let combo = KeyCombo {
+            keys: vec![Key::Char('a')],
+            modifiers: ModifierMask::default(),
+        };
+        let err = send_keycombo(&ds, &combo).expect_err("键码翻译归 dispatcher");
+        assert!(matches!(err, AgentShellError::Input(_)), "{err}");
     }
 }
