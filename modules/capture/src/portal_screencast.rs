@@ -145,6 +145,13 @@ impl ScreenCastCapture {
         opts: &ScreenCastOptions,
         deadline: tokio::time::Instant,
     ) -> Result<ScreenCastSession> {
+        // 截止已过：不得再触碰 portal。请求一旦发出就必须有对应的取消/关闭，
+        // 而过期预算不留给清理；本函数契约以 Timeout 结束过期截止。
+        if deadline <= tokio::time::Instant::now() {
+            return Err(AgentShellError::Timeout(
+                "portal ScreenCast deadline expired before session establishment".into(),
+            ));
+        }
         let proxy = match tokio::time::timeout(
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             portal_proxy(&conn, "org.freedesktop.portal.ScreenCast"),
@@ -1186,6 +1193,39 @@ mod tests {
             }
             other => panic!("expected Timeout, got {other:?}"),
         }
+    }
+
+    /// 截止在发起任何 portal 请求前已过期：直接返回 Timeout，不建立会话。
+    #[tokio::test]
+    async fn screencast_expired_deadline_times_out() {
+        let mock = ScreenCastMock::new();
+        let bus = PrivateBus::start();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let conn = bus.connect().await;
+        let expired = tokio::time::Instant::now() - Duration::from_secs(1);
+
+        let err = ScreenCastCapture::start_with_deadline(
+            conn,
+            CaptureTarget::Monitor,
+            &ScreenCastOptions::default(),
+            expired,
+        )
+        .await
+        .err()
+        .expect("expired deadline must fail");
+
+        match err {
+            AgentShellError::Timeout(msg) => assert!(
+                msg.contains("deadline expired before session establishment"),
+                "{msg}"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+        // 请求未发出：portal 零调用，也就没有需要取消的 Request 或关闭的 Session。
+        assert_eq!(mock.calls(), 0, "no portal method may run");
+        assert_eq!(mock.sessions_created(), 0);
+        assert_eq!(mock.request_closes(), 0);
+        assert_eq!(mock.session_closes(), 0);
     }
 
     /// 完整五步成功：持久化选项透传、Start 返回新 restore_token、显式 Close 幂等。
