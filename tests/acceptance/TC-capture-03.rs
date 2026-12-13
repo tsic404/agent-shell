@@ -133,9 +133,9 @@ async fn area_capture_crops_exact_region_and_rejects_invalid_area() {
     assert_eq!(error.code, RpcErrorCode::InvalidParams as i32);
     assert_eq!(mock.calls(), calls_before);
 
-    // 静默 Screenshot 卡住超过探针预算、交互 Screenshot 随后成功：区域路径
-    // 必须消费交互 PNG 的像素并清理门户产物，而不是报「未解码为像素」。
-    mock.set_behaviour(PortalBehaviour::Hang);
+    // 静默 Screenshot 快速失败、交互 Screenshot 随后成功：区域路径必须消费
+    // 交互 PNG 的像素并清理门户产物，而不是报「未解码为像素」。
+    mock.set_behaviour(PortalBehaviour::Cancel);
     mock.set_interactive_behaviour(PortalBehaviour::Success);
     assert_eq!(
         file_count(portal_dir.path()),

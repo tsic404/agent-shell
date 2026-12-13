@@ -96,10 +96,13 @@ async fn fullscreen_capture_writes_nonempty_file_and_rejects_bad_path() {
         "missing params must not call portal"
     );
 
-    // 授权弹窗场景：第一级静默请求卡住（KDE 首次截图会弹授权窗），短超时后
-    // 必须仍有预算发起交互截图并落盘，而不是让整段 portal 预算被第一级吃满。
-    mock.set_behaviour(PortalBehaviour::Hang);
-    mock.set_interactive_behaviour(PortalBehaviour::Success);
+    // 授权确认场景：静默请求进入确认等待（KDE 的权限/截图确认窗），用户在
+    // 确认预算内确认后，**同一条请求**完成并落盘。portal 对同一调用方的
+    // Screenshot 串行化：再发一条交互请求只会排在同一个确认界面之后，永远
+    // 等不到 Response（KDE 6.8 实测），因此不得叠第二条请求。
+    mock.set_behaviour(PortalBehaviour::ConfirmAfter(
+        std::time::Duration::from_millis(300),
+    ));
     let calls_before = mock.calls();
     let interactive_before = mock.interactive_calls();
     let authorized = out_dir.path().join("authorized.png");
@@ -119,13 +122,38 @@ async fn fullscreen_capture_writes_nonempty_file_and_rejects_bad_path() {
     assert_eq!(written, png, "authorized capture must write the portal PNG");
     assert_eq!(
         mock.calls(),
+        calls_before + 1,
+        "confirmation must complete on the request already awaiting it"
+    );
+    assert_eq!(
+        mock.interactive_calls(),
+        interactive_before,
+        "no second Screenshot request may be issued while one awaits confirmation"
+    );
+
+    // 静默级快速失败（拒绝/错误）才降级到交互级：交互 Screenshot 仍可落盘。
+    mock.set_behaviour(PortalBehaviour::Cancel);
+    mock.set_interactive_behaviour(PortalBehaviour::Success);
+    let calls_before = mock.calls();
+    let interactive_before = mock.interactive_calls();
+    let fallback = out_dir.path().join("fallback.png");
+    fixture
+        .call_ok(method::SCREENSHOT_CAPTURE, Some(capture_params(&fallback)))
+        .await;
+    assert_eq!(
+        mock.calls(),
         calls_before + 2,
-        "a silent timeout must be followed by an interactive portal attempt"
+        "a fast silent failure must be followed by an interactive attempt"
     );
     assert_eq!(
         mock.interactive_calls(),
         interactive_before + 1,
         "the fallback attempt must be the interactive Screenshot path"
+    );
+    assert_eq!(
+        std::fs::read(&fallback).expect("fallback capture output exists"),
+        png,
+        "the interactive fallback must write the portal PNG"
     );
 
     // portal 拒绝：非 Wayland 且无 X11 兜底 → 明确的后端不可用，不产出文件。

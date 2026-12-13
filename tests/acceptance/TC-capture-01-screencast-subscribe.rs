@@ -56,7 +56,8 @@ async fn delayed_subscribe_registration_still_degrades_within_screencast_budget(
     let bus = PrivateBus::start();
     let png = sample_png();
     let screenshot = ScreenshotMock::new(portal_dir.path().to_path_buf(), png.clone());
-    screenshot.set_behaviour(PortalBehaviour::Hang);
+    // 静默级快速失败才会进入 ScreenCast 级：确认等待只等同一条请求。
+    screenshot.set_behaviour(PortalBehaviour::Cancel);
     screenshot.set_interactive_behaviour(PortalBehaviour::Success);
     let screencast = ScreenCastMock::new();
     let _portal = serve_portal(&bus, screenshot.clone(), screencast.clone()).await;
@@ -114,7 +115,8 @@ async fn mismatched_request_path_with_delayed_subscription_still_degrades() {
     let bus = PrivateBus::start();
     let png = sample_png();
     let screenshot = ScreenshotMock::new(portal_dir.path().to_path_buf(), png.clone());
-    screenshot.set_behaviour(PortalBehaviour::Hang);
+    // 静默级快速失败才会进入 ScreenCast 级：确认等待只等同一条请求。
+    screenshot.set_behaviour(PortalBehaviour::Cancel);
     screenshot.set_interactive_behaviour(PortalBehaviour::Success);
     let screencast = ScreenCastMock::new();
     screencast.set_request_path_mismatch(ScreenCastStep::Start);
