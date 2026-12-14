@@ -1,6 +1,6 @@
 //! TC-capture-01（AC-40，P0）确认预算与同一条请求的确认等待。
 //!
-//! - 场景：`wait_ms` 是确认界面的等待预算；静默 Screenshot 立即受理请求，
+//! - 场景：`wait_ms` 是确认界面的等待预算；交互 Screenshot 立即受理请求，
 //!   用户点击确认后才发 Response
 //! - 判据：确认预算内完成时由**同一条请求**落盘正确 PNG；确认未完成时返回
 //!   可区分的授权未确认、无产物；两种情形都不得再发第二条 Screenshot
@@ -41,7 +41,7 @@ struct PortalFixture {
     fixture: Fixture,
 }
 
-/// 静默请求受理后 `delay` 才发成功 Response（确认界面在等用户）。
+/// 交互请求受理后 `delay` 才发成功 Response（确认界面在等用户）。
 async fn confirming_fixture(delay: Duration) -> PortalFixture {
     let portal_dir = tempfile::tempdir().expect("portal temp");
     let bus = PrivateBus::start();
@@ -86,8 +86,8 @@ async fn confirmation_budget_governs_the_request_that_awaits_it() {
     );
     assert_eq!(
         confirmed.mock.interactive_calls(),
-        0,
-        "no second Screenshot request may be issued while one awaits confirmation"
+        1,
+        "the single request must be the interactive one"
     );
     assert_eq!(
         std::fs::read(&output).expect("confirmed capture output"),
@@ -129,8 +129,8 @@ async fn confirmation_budget_governs_the_request_that_awaits_it() {
     );
     assert_eq!(
         unconfirmed.mock.interactive_calls(),
-        0,
-        "an unconfirmed budget must not issue an interactive request"
+        1,
+        "the single request must be the interactive one"
     );
     assert!(
         !output.exists(),

@@ -96,10 +96,10 @@ async fn fullscreen_capture_writes_nonempty_file_and_rejects_bad_path() {
         "missing params must not call portal"
     );
 
-    // 授权确认场景：静默请求进入确认等待（KDE 的权限/截图确认窗），用户在
-    // 确认预算内确认后，**同一条请求**完成并落盘。portal 对同一调用方的
-    // Screenshot 串行化：再发一条交互请求只会排在同一个确认界面之后，永远
-    // 等不到 Response（KDE 6.8 实测），因此不得叠第二条请求。
+    // 授权确认场景：用户入口的捕获直接发交互 Screenshot（KDE 6.8 的静默请求
+    // 不显示任何授权界面），门户展示确认界面；用户在确认预算内确认后，**同
+    // 一条请求**完成并落盘。portal 对同一调用方的 Screenshot 串行化：再发一条
+    // 请求只会排在同一个确认界面之后，永远等不到 Response，因此不得叠第二条。
     mock.set_behaviour(PortalBehaviour::ConfirmAfter(
         std::time::Duration::from_millis(300),
     ));
@@ -127,38 +127,15 @@ async fn fullscreen_capture_writes_nonempty_file_and_rejects_bad_path() {
     );
     assert_eq!(
         mock.interactive_calls(),
-        interactive_before,
-        "no second Screenshot request may be issued while one awaits confirmation"
-    );
-
-    // 静默级快速失败（拒绝/错误）才降级到交互级：交互 Screenshot 仍可落盘。
-    mock.set_behaviour(PortalBehaviour::Cancel);
-    mock.set_interactive_behaviour(PortalBehaviour::Success);
-    let calls_before = mock.calls();
-    let interactive_before = mock.interactive_calls();
-    let fallback = out_dir.path().join("fallback.png");
-    fixture
-        .call_ok(method::SCREENSHOT_CAPTURE, Some(capture_params(&fallback)))
-        .await;
-    assert_eq!(
-        mock.calls(),
-        calls_before + 2,
-        "a fast silent failure must be followed by an interactive attempt"
-    );
-    assert_eq!(
-        mock.interactive_calls(),
         interactive_before + 1,
-        "the fallback attempt must be the interactive Screenshot path"
-    );
-    assert_eq!(
-        std::fs::read(&fallback).expect("fallback capture output exists"),
-        png,
-        "the interactive fallback must write the portal PNG"
+        "the capture must ask the portal for the interactive authorization UI first"
     );
 
-    // portal 拒绝：非 Wayland 且无 X11 兜底 → 明确的后端不可用，不产出文件。
+    // portal 拒绝交互请求：不发第二条请求，非 Wayland 且无 X11 兜底 →
+    // 明确的后端不可用，不产出文件。
     mock.set_behaviour(PortalBehaviour::Cancel);
     mock.set_interactive_behaviour(PortalBehaviour::Cancel);
+    let calls_before = mock.calls();
     let denied_output = out_dir.path().join("denied.png");
     let error = fixture
         .call_err(
@@ -175,5 +152,10 @@ async fn fullscreen_capture_writes_nonempty_file_and_rejects_bad_path() {
     assert!(
         !denied_output.exists(),
         "denied capture must not produce an output file"
+    );
+    assert_eq!(
+        mock.calls(),
+        calls_before + 1,
+        "a refused interactive request must not be retried as a second request"
     );
 }

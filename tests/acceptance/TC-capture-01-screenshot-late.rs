@@ -1,7 +1,7 @@
 //! TC-capture-01（AC-40，P0）回归：确认预算结束后 portal 仍写出 PNG 的竞态。
 //!
-//! - 场景：静默 Screenshot 立即返回 Request 路径，但在确认预算之后才写出
-//!   PNG 并发出成功 Response
+//! - 场景：交互 Screenshot 立即返回 Request 路径（确认界面已弹出），但在确认
+//!   预算之后才写出 PNG 并发出成功 Response
 //! - 判据：预算内没有确认时本次捕获以授权未确认失败、不产出文件，也不重发
 //!   第二条请求；晚到的门户源文件被清理，目录不残留未跟踪文件；被放弃的
 //!   Request 收到有界 Close
@@ -84,8 +84,8 @@ async fn abandoned_confirmation_cleans_late_portal_file() {
     );
     assert_eq!(
         mock.interactive_calls(),
-        0,
-        "no interactive request may be issued while one awaits confirmation"
+        1,
+        "the capture's single request must be the interactive one"
     );
 
     // 先确认晚到图确实写过（否则清理断言没有区分力），再等清理完成。

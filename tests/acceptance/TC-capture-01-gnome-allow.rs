@@ -40,12 +40,11 @@ struct PortalFixture {
     fixture: Fixture,
 }
 
-/// 起一套 portal 夹具；静默级一律被拒（快速落到交互级），交互级取 `behaviour`。
+/// 起一套 portal 夹具；交互级取 `behaviour`（交互捕获不再先发静默探测）。
 async fn portal_fixture(behaviour: PortalBehaviour) -> PortalFixture {
     let portal_dir = tempfile::tempdir().expect("portal temp");
     let bus = PrivateBus::start();
     let mock = ScreenshotMock::new(portal_dir.path().to_path_buf(), sample_png());
-    mock.set_behaviour(PortalBehaviour::Cancel);
     mock.set_interactive_behaviour(behaviour);
     let portal = serve_screenshot_portal(&bus, mock.clone()).await;
     let fixture = Fixture::start_with_env(&[
@@ -90,7 +89,7 @@ async fn assert_unconfirmed(f: &mut PortalFixture, wait_ms: u64, min: Duration, 
     assert_eq!(f.mock.interactive_calls(), 1);
     assert_eq!(
         f.mock.calls(),
-        2,
+        1,
         "a bounded wait must not issue a second authorization request"
     );
     assert!(
@@ -179,8 +178,8 @@ async fn confirmation_budget_governs_the_wait_past_the_fixed_method_call_cap() {
     );
     assert_eq!(
         delayed.mock.calls(),
-        2,
-        "one abandoned silent probe followed by one interactive attempt"
+        1,
+        "the capture must issue one interactive request and no silent probe"
     );
     assert_eq!(
         delayed.mock.late_responses(),
