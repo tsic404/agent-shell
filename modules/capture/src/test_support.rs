@@ -222,6 +222,9 @@ pub enum ShotBehavior {
     /// 方法挂住；Request.Close 时才发 code 0（带一个真实落盘文件），供
     /// 守卫 Drop 的晚响应清理路径断言文件被删除。
     HangWithLateFile,
+    /// 方法返回 Request 路径后挂住（确认界面在等用户），指定延时后以成功
+    /// Response 完成——供「确认预算内确认同一请求」的正向断言。
+    ConfirmAfter(Duration),
 }
 
 struct ShotState {
@@ -365,6 +368,30 @@ impl ScreenshotMock {
                     finish_shot_request(&conn, &emitted_path).await;
                 });
                 return parsed_path(&returned);
+            }
+            ShotBehavior::ConfirmAfter(delay) => {
+                // 复刻确认界面：方法立即返回 Request 路径，用户在确认预算内
+                // 点击后才发成功 Response。
+                register_shot_request(conn, &path, &self.state, None).await?;
+                let mock = self.clone();
+                let conn = conn.clone();
+                let emitted_path = path.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let png = mock.png_path(index);
+                    let uri = format!("file://{}", png.display());
+                    let _ = conn
+                        .emit_signal(
+                            None::<&str>,
+                            emitted_path.as_str(),
+                            "org.freedesktop.portal.Request",
+                            "Response",
+                            &(0u32, results_with("uri", owned_string(&uri))),
+                        )
+                        .await;
+                    finish_shot_request(&conn, &emitted_path).await;
+                });
+                return parsed_path(&path);
             }
             ShotBehavior::Hang => {
                 register_shot_request(conn, &path, &self.state, None).await?;

@@ -466,14 +466,14 @@ impl ScreenshotPortal {
                             call_budget.as_millis()
                         ));
                         tracing::warn!(attempt, "{e}");
-                        // 交互级：GNOME 的确认框在用户点击前一直阻塞方法调用，
-                        // 请求本身已经建立。固定上限只决定何时放弃这一次方法
-                        // 调用；不能连确认等待一起判死——否则 `--wait` 永远
-                        // 兑现不了。保留预订阅流，继续在同一条 Request 上等
-                        // Response（C-154：放宽的是返回后的等待）。
-                        if !interactive {
-                            return ScreenshotAttempt::Unavailable(e);
-                        }
+                        // 确认框在用户点击前会一直阻塞方法调用（GNOME 的
+                        // `interactive=false` 与 KDE 的权限确认都如此），请求本身
+                        // 已经建立。固定上限只决定何时放弃这一次方法调用；不能
+                        // 连确认等待一起判死——否则 `--wait` 永远兑现不了。保留
+                        // 预订阅流，继续在同一条 Request 上等 Response（C-154：
+                        // 放宽的是返回后的等待）。放弃后另发一条请求也不行：
+                        // portal 对同一调用方串行化，第二条会排在同一个确认界面
+                        // 之后，永远等不到 Response。
                         // 整级预算已在这段方法等待里耗尽（默认 3s 预算与 3s
                         // 方法上限相等时必然如此）：请求已发出、门户仍在等
                         // 确认，收场是「未确认」而不是「后端不可用」。守卫
@@ -768,9 +768,10 @@ mod tests {
         }
     }
 
-    /// 方法调用在该级预算内不返回：交互级报「等待确认」，非交互级报不可用。
+    /// 方法调用在该级预算内不返回：两级都报「等待确认」，不把已建立的请求
+    /// 当作后端不可用放弃（KDE 的 `interactive=false` 同样弹权限确认）。
     #[tokio::test]
-    async fn method_hang_distinguishes_confirmation_from_unavailable() {
+    async fn method_hang_is_a_confirmation_wait_for_both_levels() {
         let bus = PrivateBus::start();
         let dir = tempfile::tempdir().unwrap();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
@@ -778,30 +779,24 @@ mod tests {
         let _server = serve_screenshot_portal(&bus, mock.clone()).await;
         let portal = ScreenshotPortal::with_connection(bus.connect().await);
 
-        let interactive = portal
-            .capture_with_budget(
-                true,
-                test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
-            )
-            .await;
-        match interactive {
-            ScreenshotAttempt::AwaitingConfirmation(AgentShellError::Timeout(msg)) => {
-                assert!(msg.contains("did not return"), "{msg}")
+        for interactive in [true, false] {
+            let attempt = portal
+                .capture_with_budget(
+                    interactive,
+                    test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
+                )
+                .await;
+            match attempt {
+                ScreenshotAttempt::AwaitingConfirmation(AgentShellError::Timeout(msg)) => {
+                    assert!(
+                        msg.contains("did not return"),
+                        "interactive={interactive}: {msg}"
+                    )
+                }
+                other => panic!(
+                    "interactive={interactive}: expected AwaitingConfirmation, got {other:?}"
+                ),
             }
-            other => panic!("expected AwaitingConfirmation, got {other:?}"),
-        }
-
-        let non_interactive = portal
-            .capture_with_budget(
-                false,
-                test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
-            )
-            .await;
-        match non_interactive {
-            ScreenshotAttempt::Unavailable(AgentShellError::Timeout(msg)) => {
-                assert!(msg.contains("did not return"), "{msg}")
-            }
-            other => panic!("expected Unavailable(Timeout), got {other:?}"),
         }
 
         // 两次尝试的 Request 都在守卫 Drop 里被有界取消。
@@ -832,7 +827,8 @@ mod tests {
         }
     }
 
-    /// 被放弃的 Request 晚到成功 Response 时，守卫删掉门户落盘的 PNG。
+    /// 预算内没有等到确认的 Request 在 Drop 里被有界关闭；关闭后才落盘的
+    /// 门户 PNG 由守卫删除，不留残留产物。
     #[tokio::test]
     async fn abandoned_request_cleanup_removes_late_png() {
         let bus = PrivateBus::start();
@@ -848,7 +844,10 @@ mod tests {
                 test_budget(Duration::from_millis(300), Duration::from_millis(300), 1),
             )
             .await;
-        assert!(matches!(attempt, ScreenshotAttempt::Unavailable(_)));
+        assert!(matches!(
+            attempt,
+            ScreenshotAttempt::AwaitingConfirmation(_)
+        ));
 
         tokio::time::sleep(Duration::from_millis(250)).await;
         let late = mock.late_files();

@@ -95,16 +95,16 @@ async fn confirmation_wait_keeps_method_call_and_level_deadlines_fixed() {
     );
     assert!(!output.exists());
 
-    // 场景二：静默级的订阅注册慢于该级 1 秒预算。静默级必须在 1 秒内结束
-    // （连方法调用都发不出去），把确认预算留给交互级。
+    // 场景二：静默级的订阅注册慢于探测上限（1s），但仍在确认预算内。整级
+    // 截止覆盖「订阅建立 + Response」：确认在同一条请求上完成，不得为了
+    // 订阅慢而另发一条交互请求。
     test_hooks::set_subscribe_delay("agent_shell_screenshot_", Duration::from_millis(1200));
     let portal_dir = tempfile::tempdir().expect("portal temp");
     let out_dir = tempfile::tempdir().expect("output temp");
     let bus = PrivateBus::start();
     let png = sample_png();
     let slow = ScreenshotMock::new(portal_dir.path().to_path_buf(), png.clone());
-    slow.set_behaviour(PortalBehaviour::Hang);
-    slow.set_interactive_behaviour(PortalBehaviour::Success);
+    slow.set_behaviour(PortalBehaviour::ConfirmAfter(Duration::from_millis(200)));
     let _portal = serve_screenshot_portal(&bus, slow.clone()).await;
     let mut fixture = Fixture::start_with_env(&[
         ("DBUS_SESSION_BUS_ADDRESS", bus.address().to_string()),
@@ -125,23 +125,23 @@ async fn confirmation_wait_keeps_method_call_and_level_deadlines_fixed() {
     assert_eq!(result.get("width"), Some(&json!(4)));
     assert_eq!(result.get("height"), Some(&json!(3)));
     assert_eq!(
-        std::fs::read(&output).expect("interactive capture output"),
+        std::fs::read(&output).expect("confirmed capture output"),
         png,
-        "the interactive level must still produce the portal PNG"
+        "the confirmed request must produce the portal PNG"
     );
     assert_eq!(
         slow.calls(),
         1,
-        "the silent level must end inside its 1s budget, before sending its method call"
+        "the confirmation must complete on the request already accepted"
     );
     assert_eq!(
         slow.interactive_calls(),
-        1,
-        "the slow silent probe must not consume the interactive confirmation budget"
+        0,
+        "a slow subscription must not trigger a second Screenshot request"
     );
     assert!(
         elapsed < Duration::from_secs(3),
-        "the slow subscription must not stack onto the confirmation wait: {elapsed:?}"
+        "the slow subscription must stay inside the confirmation budget: {elapsed:?}"
     );
 
     // 场景三：已有能出图的 ScreenCast 会话，而 Screenshot 仍要求确认。

@@ -1,9 +1,11 @@
-//! TC-capture-01（AC-40，P0）最小确认等待下的交互回退。
+//! TC-capture-01（AC-40，P0）确认预算与同一条请求的确认等待。
 //!
-//! - 场景：`wait_ms=500` 是 CLI `--wait 0` 钳制出的最小合法确认预算；静默
-//!   Screenshot 立即受理请求，却要到 1s 之后才落盘（慢静默）
-//! - 判据：交互级仍须发出自己的请求——交互立即成功时写出正确 PNG；确认未完成
-//!   时返回可区分的授权未确认、无产物，且只有一次交互请求（不叠第二个授权界面）
+//! - 场景：`wait_ms` 是确认界面的等待预算；静默 Screenshot 立即受理请求，
+//!   用户点击确认后才发 Response
+//! - 判据：确认预算内完成时由**同一条请求**落盘正确 PNG；确认未完成时返回
+//!   可区分的授权未确认、无产物；两种情形都不得再发第二条 Screenshot
+//!   （portal 对同一调用方串行化，第二条会排在确认界面之后，永远等不到
+//!   Response——KDE 6.8 实测）
 //! - 执行：`cargo test -p agent-shell-acceptance --test TC-capture-01-gnome-min-wait`
 //!
 //! 判定面是真实捕获链：daemon → capture 模块 → portal Screenshot 客户端，
@@ -39,14 +41,13 @@ struct PortalFixture {
     fixture: Fixture,
 }
 
-/// 静默级一律慢到超过自己的探测预算；交互级取 `behaviour`。
-async fn slow_silent_fixture(behaviour: PortalBehaviour) -> PortalFixture {
+/// 静默请求受理后 `delay` 才发成功 Response（确认界面在等用户）。
+async fn confirming_fixture(delay: Duration) -> PortalFixture {
     let portal_dir = tempfile::tempdir().expect("portal temp");
     let bus = PrivateBus::start();
     let mock = ScreenshotMock::new(portal_dir.path().to_path_buf(), sample_png());
-    mock.set_behaviour(PortalBehaviour::LateSuccess(Duration::from_millis(1_500)));
+    mock.set_behaviour(PortalBehaviour::LateSuccess(delay));
     mock.set_late_png(late_png());
-    mock.set_interactive_behaviour(behaviour);
     let portal = serve_screenshot_portal(&bus, mock.clone()).await;
     let fixture = Fixture::start_with_env(&[
         ("DBUS_SESSION_BUS_ADDRESS", bus.address().to_string()),
@@ -63,43 +64,46 @@ async fn slow_silent_fixture(behaviour: PortalBehaviour) -> PortalFixture {
 }
 
 #[tokio::test]
-async fn minimum_wait_reaches_the_interactive_level_after_a_slow_silent_probe() {
-    // 腿一：交互级立即成功。最小等待值下这张图必须产出，内容来自交互级，
-    // 而不是被放弃的静默请求（两者 PNG 不同）。
-    let mut success = slow_silent_fixture(PortalBehaviour::Success).await;
+async fn confirmation_budget_governs_the_request_that_awaits_it() {
+    // 腿一：确认在预算内完成。产物来自同一条请求（late_png 与 sample_png
+    // 不同），而不是另行发起的交互级。
+    let mut confirmed = confirming_fixture(Duration::from_millis(200)).await;
     let out_dir = tempfile::tempdir().expect("output temp");
-    let output = out_dir.path().join("minimum-wait.png");
+    let output = out_dir.path().join("confirmed.png");
     let started = Instant::now();
-    let result = success
+    confirmed
         .fixture
         .call_ok(
             method::SCREENSHOT_CAPTURE,
-            Some(capture_params(&output, 500)),
+            Some(capture_params(&output, 800)),
         )
         .await;
     let elapsed = started.elapsed();
     assert_eq!(
-        success.mock.interactive_calls(),
+        confirmed.mock.calls(),
         1,
-        "the minimum wait must still issue one interactive request after a slow silent probe"
+        "the confirmation must complete on the request already awaiting it"
     );
-    assert_eq!(result.get("width"), Some(&json!(4)));
-    assert_eq!(result.get("height"), Some(&json!(3)));
     assert_eq!(
-        std::fs::read(&output).expect("minimum-wait capture output"),
-        sample_png(),
-        "the artifact must come from the interactive level, not the abandoned silent probe"
+        confirmed.mock.interactive_calls(),
+        0,
+        "no second Screenshot request may be issued while one awaits confirmation"
+    );
+    assert_eq!(
+        std::fs::read(&output).expect("confirmed capture output"),
+        late_png(),
+        "the artifact must come from the request that asked for confirmation"
     );
     assert!(
         elapsed < Duration::from_secs(2),
-        "the interactive request must be issued as soon as the silent probe ends: {elapsed:?}"
+        "the confirmation budget governs the wait: {elapsed:?}"
     );
 
-    // 腿二：同样的慢静默，交互级也没人确认。收场是可区分的授权未确认，
-    // 无产物，且只有一次交互请求（不重试、不叠第二个授权界面）。
-    let mut unconfirmed = slow_silent_fixture(PortalBehaviour::Hang).await;
+    // 腿二：同样受理请求，但预算内没有确认。收场是可区分的授权未确认，
+    // 无产物，且只有一条请求（不重试、不叠第二个授权界面）。
+    let mut unconfirmed = confirming_fixture(Duration::from_secs(30)).await;
     let out_dir = tempfile::tempdir().expect("output temp");
-    let output = out_dir.path().join("minimum-wait-unconfirmed.png");
+    let output = out_dir.path().join("unconfirmed.png");
     let error = unconfirmed
         .fixture
         .call_err(
@@ -110,7 +114,7 @@ async fn minimum_wait_reaches_the_interactive_level_after_a_slow_silent_probe() 
     assert_eq!(error.code, RpcErrorCode::Denied as i32, "{}", error.message);
     assert!(
         error.message.contains("authorization was not confirmed"),
-        "the minimum wait must fail as an unconfirmed authorization: {}",
+        "the budget expiry must be reported as an unconfirmed authorization: {}",
         error.message
     );
     assert!(
@@ -119,9 +123,14 @@ async fn minimum_wait_reaches_the_interactive_level_after_a_slow_silent_probe() 
         error.message
     );
     assert_eq!(
-        unconfirmed.mock.interactive_calls(),
+        unconfirmed.mock.calls(),
         1,
-        "an unconfirmed minimum wait must issue exactly one interactive request"
+        "an unconfirmed budget must not trigger a second request"
+    );
+    assert_eq!(
+        unconfirmed.mock.interactive_calls(),
+        0,
+        "an unconfirmed budget must not issue an interactive request"
     );
     assert!(
         !output.exists(),

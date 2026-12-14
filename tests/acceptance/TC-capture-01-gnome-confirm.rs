@@ -2,9 +2,10 @@
 //!
 //! - 场景：GNOME 的 portal Screenshot（含 `interactive=false`）先弹确认框，
 //!   用户点击后才发 Response；方法本身立即返回
-//! - 判据：静默探测保持固定的短预算并在确认未完成时退到交互级；交互级的
-//!   确认在两秒后完成时，默认等待预算内必须落盘成功；确认在预算内没有完成时，
-//!   失败点名「授权未确认」而不是笼统的捕获预算耗尽，且不留产物
+//! - 判据：静默请求进入确认等待时，确认预算内由**同一条请求**完成并落盘；
+//!   确认在预算内没有完成时，失败点名「授权未确认」而不是笼统的捕获预算
+//!   耗尽，且不留产物；期间不得再发第二条 Screenshot（portal 对同一调用方
+//!   串行化，第二条会排在确认界面之后）
 //! - 执行：`cargo test -p agent-shell-acceptance --test TC-capture-01-gnome-confirm`
 //!
 //! 判定面是真实捕获链：daemon → capture 模块 → portal Screenshot 客户端，
@@ -66,13 +67,13 @@ async fn gnome_portal_confirmation_is_waited_for_and_reported_distinctly() {
     );
     assert_eq!(
         mock.calls(),
-        2,
-        "the fixed silent probe must be abandoned, then one interactive attempt waits"
+        1,
+        "the confirmation must complete on the request already awaiting it"
     );
     assert_eq!(
         mock.interactive_calls(),
-        1,
-        "the confirmation wait belongs to the interactive fallback level"
+        0,
+        "no second Screenshot request may be issued while one awaits confirmation"
     );
 
     // 第二阶段：确认没有在预算内完成时，失败必须点名授权未确认，而不是

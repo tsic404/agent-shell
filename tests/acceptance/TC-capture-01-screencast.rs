@@ -39,7 +39,9 @@ async fn screencast_timeout_releases_session_and_still_reaches_interactive_scree
     let bus = PrivateBus::start();
     let png = sample_png();
     let screenshot = ScreenshotMock::new(portal_dir.path().to_path_buf(), png.clone());
-    screenshot.set_behaviour(PortalBehaviour::Hang);
+    // 静默级必须快速失败才会进入 ScreenCast 级：进入确认等待时只能继续等
+    // 同一条请求（portal 对同一调用方串行化），不会再叠 ScreenCast 授权。
+    screenshot.set_behaviour(PortalBehaviour::Cancel);
     screenshot.set_interactive_behaviour(PortalBehaviour::Success);
     let screencast = ScreenCastMock::new();
     let _portal = serve_portal(&bus, screenshot.clone(), screencast.clone()).await;

@@ -707,6 +707,10 @@ impl InputDispatcher {
         // 本次操作里因授权待确认而让位的首选候选：后续候选完成注入时，它才是
         // 「待恢复」的那一个。
         let mut pending_from: Option<usize> = None;
+        // 授权待确认（`Pending`）的建立错误单独留存：它是用户可行动的结果
+        // （C-161 瞬态形态「返回需授权结果」），后续候选的通用建立失败不得
+        // 覆盖它——否则「确认授权弹窗」会被报成 `BackendError`。
+        let mut pending_err: Option<AgentShellError> = None;
         // 通道建立期才确认的能力缺口（后端名, 原因）：不摘除候选，仅供最终
         // 能力缺口错误归因——「哪个候选为什么做不了这个操作」。
         let mut gaps: Vec<(&'static str, String)> = Vec::new();
@@ -747,7 +751,7 @@ impl InputDispatcher {
                         "input: backend setup pending; keeping candidate"
                     );
                     pending_from.get_or_insert(i);
-                    last_err = Some(e);
+                    pending_err.get_or_insert(e);
                     idx = self.next_index(i);
                     continue;
                 }
@@ -779,12 +783,29 @@ impl InputDispatcher {
             // 实际注入后端成为对外选中后端（回执/doctor/持久化一致）。
             if result.is_ok() {
                 self.note_injection(i, pending_from);
+                return result;
             }
-            return result;
+            // 注入期失败不降级重放（C-055）；但命令以失败收尾且首选候选仍在等
+            // 授权时，结果必须是「需授权」（C-161/AC-122）——低位候选的注入失败
+            // 不得把它掩盖成通用后端错误（真实链：libei 待确认 → ydotool 无
+            // ydotoold socket，曾把 1004 报成 1005）。
+            return match pending_err {
+                Some(e) => {
+                    tracing::warn!(
+                        backend = self.backends[i].name(),
+                        error = %result.as_ref().unwrap_err(),
+                        "input: injection failed on a fallback candidate; reporting the \
+                         authorization still pending at budget end"
+                    );
+                    Err(e)
+                }
+                None => result,
+            };
         }
-        // 建立失败（通道级）优先透出原错误类型（Permission 等语义不丢）；
-        // 只有「无候选可服务该操作」才是能力缺口错误。
-        match last_err {
+        // 授权待确认优先于后续候选的通用建立失败（C-161/AC-122：瞬态形态下
+        // 预算结束时授权未完成，返回需授权结果）；其余建立失败透出原错误类型
+        // （Permission 等语义不丢）；只有「无候选可服务该操作」才是能力缺口错误。
+        match pending_err.or(last_err) {
             Some(e) => Err(e),
             None => Err(self.no_candidate_error(op, unsupported, &gaps)),
         }
@@ -1670,6 +1691,75 @@ mod tests {
             "got: {err:?}"
         );
         assert_eq!(d.active_backend_name(), Some("pending"));
+    }
+
+    /// 通道建立返回通用后端错误（复刻 ydotool 无 ydotoold socket 的 `Input`）。
+    struct SetupBackendErrorBackend;
+
+    #[async_trait]
+    impl InputService for SetupBackendErrorBackend {
+        fn name(&self) -> &'static str {
+            "ydotool"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> Result<(), SetupFailure> {
+            Err(SetupFailure::Unavailable(AgentShellError::Input(
+                "ydotool key failed after 3 attempts: failed to connect socket".into(),
+            )))
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            unreachable!("setup never succeeds")
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            unreachable!("setup never succeeds")
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            unreachable!("setup never succeeds")
+        }
+        async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+            unreachable!("setup never succeeds")
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            unreachable!("setup never succeeds")
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_authorization_survives_later_setup_failures() {
+        // C-161 / AC-122：瞬态形态下授权未在预算内确认时必须返回需授权结果。
+        // 真实链 libei(Pending) → ydotool（无 ydotoold socket）曾把 Permission
+        // 覆盖成 ydotool 的通用错误（RPC 1005 而非 1004）。
+        let pending = PendingSetupBackend {
+            attempts: Arc::new(AtomicUsize::new(0)),
+        };
+        let d = dispatch_with(
+            vec![Box::new(pending), Box::new(SetupBackendErrorBackend)],
+            Some(0),
+        );
+        let err = d.send_key(&combo(true)).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Permission(m) if m.contains("授权未确认")),
+            "a lower candidate's setup failure must not mask pending authorization: {err:?}"
+        );
+        assert_eq!(d.active_backend_name(), Some("pending"));
+    }
+
+    #[tokio::test]
+    async fn pending_authorization_survives_fallback_injection_failure() {
+        // 真实链 libei(Pending) → ydotool 注入失败（无 ydotoold socket）。
+        // C-055 要求注入期失败不重放，但结果仍是「需授权」而非 ydotool 的
+        // 通用后端错误（C-161/AC-122）。
+        let pending = PendingSetupBackend {
+            attempts: Arc::new(AtomicUsize::new(0)),
+        };
+        let d = dispatch_with(vec![Box::new(pending), Box::new(FailingBackend)], Some(0));
+        let err = d.send_key(&combo(true)).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Permission(m) if m.contains("授权未确认")),
+            "a fallback candidate's injection failure must not mask pending authorization: {err:?}"
+        );
     }
 
     #[test]
