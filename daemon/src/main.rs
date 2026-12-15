@@ -138,27 +138,12 @@ async fn run(args: Args) {
         }
     };
 
-    // 端点先绑定再装配：路径冲突（活跃端点、不可写目录）在建立桌面连接之前失败。
-    let endpoint = match args.socket.as_deref() {
-        Some(path) => match serve::bind_socket(path) {
-            Ok(endpoint) => Some(endpoint),
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                std::process::exit(1);
-            }
-        },
-        None => None,
-    };
-
     // 版本自报：`<crate-version> (<git-commit>)`（§20.7 QA 二进制版本约定）。
     tracing::info!(
         "agent-shell-daemon {} ({}) starting",
         env!("CARGO_PKG_VERSION"),
         env!("AGENT_SHELL_GIT_COMMIT")
     );
-    if let Some(path) = args.socket.as_deref() {
-        tracing::info!(socket = %path.display(), "serving on explicit unix socket endpoint");
-    }
     // 连接来源说明（§22.2 激活策略）：CLI/MCP fork/exec 本二进制经 stdio 管道
     // 承载 JSON-RPC；LISTEN_FDs (systemd socket activation) — Phase 3 待接线：
     // 当前仅记录检测到 LISTEN_FDs 的存在，但不使用 fd 接受连接。这是有意限制：
@@ -171,13 +156,60 @@ async fn run(args: Args) {
         tracing::info!("LISTEN_FDs present but unused (socket activation wiring pending)");
     }
 
-    let daemon = Daemon::connect(args.idle_timeout).await;
-    // 空闲超时以 daemon 装配值为准（§22.2：无请求达超时即退，systemd
-    // `Restart=on-failure` 语义下正常退出不重启）。
-    let idle_timeout = daemon.idle_timeout;
-    match endpoint {
-        Some(endpoint) => serve::serve_socket(endpoint, daemon, idle_timeout).await,
-        None => serve::serve_stdio(daemon, idle_timeout).await,
+    if let Some(path) = args.socket.as_deref() {
+        // 停服信号先于端点绑定安装（`systemctl --user stop` 与 Ctrl-C 都可能落在
+        // 装配期）：处理器只把信号写进自管道，独立 OS 线程既通知异步软收尾，也在
+        // 预算耗尽后做硬收尾——同步探测占住执行器时收尾照样发生。安装失败按启动
+        // 错误处理：无法保证停服回收就不得占用端点。
+        let signals = match serve::watch_stop_signals() {
+            Ok(signals) => signals,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        };
+        // 端点先绑定再装配：路径冲突（活跃端点、不可写目录）在建立桌面连接之前失败。
+        let endpoint = match serve::bind_socket(path) {
+            Ok(endpoint) => endpoint,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(1);
+            }
+        };
+        tracing::info!(socket = %path.display(), "serving on explicit unix socket endpoint");
+        // 看门狗起不来就没有任何停服收尾：先回收刚绑定的端点再按启动错误退出，
+        // 不留一个无人消费停服信号的常驻实例。
+        let mut stop = match signals.start(endpoint.identity()) {
+            Ok(stop) => stop,
+            Err(e) => {
+                drop(endpoint);
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        };
+        // 装配不响应信号（KDE Wayland 的 registry 往返没有超时），不能等它完成再收
+        // 信号：systemd 停服窗口一过就强杀，端点文件会残留。停服先到即放弃装配，
+        // 端点由守卫析构按 dev/ino 回收；执行器被同步阻塞时由停服看门狗兜底。
+        let assembled = serve::assemble_serving(
+            endpoint,
+            Daemon::connect(args.idle_timeout),
+            stop.requested(),
+        )
+        .await;
+        let Some((endpoint, daemon)) = assembled else {
+            tracing::info!("stop requested during assembly; exiting");
+            stop.finish();
+            return;
+        };
+        // 空闲超时以 daemon 装配值为准（§22.2：无请求达超时即退，systemd
+        // `Restart=on-failure` 语义下正常退出不重启）。
+        let idle_timeout = daemon.idle_timeout;
+        serve::serve_socket(endpoint, daemon, idle_timeout, stop.requested()).await;
+        stop.finish();
+    } else {
+        let daemon = Daemon::connect(args.idle_timeout).await;
+        let idle_timeout = daemon.idle_timeout;
+        serve::serve_stdio(daemon, idle_timeout).await;
     }
 
     // 释放单实例锁

@@ -46,12 +46,22 @@ Arch 与 Debian 包在安装/升级时以 `systemctl --global enable` 启用该�
   `AGENT_SHELL_SOCKET` 指向它接入常驻实例
 - 单实例锁：`$XDG_RUNTIME_DIR/agent-shell-daemon.lock`——独立命名空间，不占用
   会话级锁，未指定端点的 CLI 仍可派生瞬态 daemon
-- 空闲 30 分钟无连接即退出（契约行为），`systemctl --user restart
-  agent-shell-daemon` 重新拉起时回收上次残留的端点文件
+- 停服/启服：`systemctl --user stop|start agent-shell-daemon`。停服（SIGTERM/SIGINT）
+  走与空闲退出同一收尾——先按 dev/ino 复核回收端点，再在预算内释放组件，以 0 退出：
+  `Restart=on-failure` 不会把一次停服当成崩溃重启。装配期（等待后端探测）与执行中
+  的请求都不拖延停服：组件释放最多等 5 秒，超时同样以 0 退出、锁随进程退出释放。
+  收尾优先走异步软收尾；由独立看门狗线程兜底——即使同步阻塞（如 KDE Wayland 的
+  registry 往返、同步文件读取）占住执行器，信号仍能在期限内触发端点回收与退出，
+  `start` 重新绑定同一端点。看门狗线程起不来按启动错误退出，不占用端点
+- 空闲 30 分钟无连接即退出（契约行为）；未被接管的致命信号（SIGKILL）与默认处置
+  的致命信号（SIGQUIT/SIGABRT 等）跳过析构，留下的端点文件由下次启动的连通性
+  探测回收
 - 日志进 journal：`journalctl --user -u agent-shell-daemon`
 
 ```sh
 export AGENT_SHELL_SOCKET="${XDG_RUNTIME_DIR}/agent-shell.sock"
 agent-shell daemon status
 systemctl --user status agent-shell-daemon
+systemctl --user stop agent-shell-daemon
+systemctl --user start agent-shell-daemon
 ```
