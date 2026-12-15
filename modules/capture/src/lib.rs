@@ -371,23 +371,22 @@ impl CaptureDispatcher {
         }
     }
 
-    /// [`Self::capture`] 的 portal 段主体：静默 Screenshot → ScreenCast → 交互 Screenshot。
+    /// [`Self::capture`] 的 portal 段主体：（静默 Screenshot）→ ScreenCast → 交互 Screenshot。
     ///
-    /// 顺序即授权成本：先试**无弹窗**的静默 portal Screenshot，再按成本递增
-    /// 降级（ScreenCast → 交互 Screenshot）。ScreenCast 的 `Start` 必须由用户
-    /// 点授权弹窗，若先试它，portal 子预算（[`PORTAL_PROBE_BUDGET`]）会在弹窗
-    /// 上耗尽，静默可用路径永远轮不到——实测 KDE 6.7 Wayland：`screenshot -f`
-    /// 恒报「portal authorization unavailable」，而静默 Screenshot 同一会话下
-    /// 1s 内即可落盘有效 PNG。
+    /// 交互调用者直接走**可显示、可确认**的交互 Screenshot（KDE 6.8 的
+    /// `interactive=false` 不显示授权界面）；只有在存在可静默恢复的 ScreenCast
+    /// （暖会话或恢复令牌）时才先做静默短探测，那条路径不需要用户确认。
+    /// ScreenCast 的 `Start` 必须由用户点授权弹窗，排在交互 Screenshot 之前
+    /// 会把它挡在同一个授权请求之后。
     ///
-    /// `require_pixels`（区域裁剪）不再是能力缺口：静默 Screenshot 的 PNG 在
+    /// 非交互调用者（探测/健康体检）只走静默 Screenshot，不弹授权窗。
+    ///
+    /// `require_pixels`（区域裁剪）不再是能力缺口：Screenshot 的 PNG 在
     /// 本地解码为原始像素帧（[`decode_png_frame`]）后同样可裁剪。
     ///
-    /// `wait` 是交互截图级的确认等待预算：GNOME 的 portal Screenshot（含
-    /// `interactive=false`）在方法返回后才等用户点击确认框。静默探测保持固定
-    /// 的短预算，确认等待只属于回退到交互级的这一层；两者不叠加到同一次调用。
-    /// 确认等待耗尽时返回可区分的权限错误，不再发起下一级界面（只会再叠一个
-    /// 无人应答的框）。
+    /// `wait` 是交互截图级的确认等待预算：门户的确认界面在方法返回后等用户
+    /// 点击。确认等待耗尽时返回可区分的权限错误，不再发起下一级界面（只会再
+    /// 叠一个无人应答的框）。
     ///
     /// 全部失败返回 `BackendUnavailable`，由调用方降级 x11 或快速失败。
     async fn capture_portal(
@@ -429,39 +428,47 @@ impl CaptureDispatcher {
 
         // L1: 静默 portal Screenshot（`interactive=false`）。
         //
-        // portal 对同一调用方的 Screenshot 串行化：第一条请求的确认界面未关闭
-        // 前，第二条请求不会交给后端（KDE 6.8 实测：`interactive=false` 同样会
-        // 弹权限确认，第二条请求被挡在第一条的界面之后）。因此这一级一旦进入
-        // 确认等待，必须继续等这条请求，不能再发一条交互请求——否则两条请求
-        // 互相等待，用户在预算内看不到任何可确认的界面。
+        // KDE 6.8 的 `interactive=false` 不显示任何授权界面：门户后端直接同步
+        // 调用 ScreenShot2（`takeScreenshotNonInteractive`），未授权会话里请求
+        // 既不会被确认，也一直占住门户后端；授权窗只在 `interactive=true` 时
+        // 出现。因此交互调用者只有在存在可静默恢复的 ScreenCast 时才先做本级
+        // 短探测（那条路径不需要用户确认，先让出预算给它）；没有它时静默截图
+        // 既不能显示授权也不能确认，直接进入交互级，让请求可显示、可确认
+        // （C-060/C-065、AC-40/TC-capture-01）。非交互调用者（doctor/探测）
+        // 仍只走本级。
         //
-        // 只有「存在可静默恢复的 ScreenCast」时才保留短探测：那条路径不需要
-        // 用户确认，先让出预算给它；没有它时静默 Screenshot 就是唯一的 portal
-        // 路径，直接用完整确认预算。
-        let silent_deadline = if self.silent_screencast_available().await {
-            (tokio::time::Instant::now() + PORTAL_SILENT_PROBE_BUDGET).min(pre_interactive_deadline)
-        } else {
-            confirmation_deadline
-        };
-        let silent_budget = ScreenshotBudget {
-            call: PORTAL_SILENT_PROBE_BUDGET,
-            deadline: silent_deadline,
-            attempts: 1,
-        };
+        // portal 对同一调用方的 Screenshot 串行化：第一条请求的确认界面未关闭
+        // 前，第二条请求不会交给后端。因此本级一旦进入确认等待，必须继续等这
+        // 条请求，不能再发一条交互请求——否则两条请求互相等待，用户在预算内
+        // 看不到任何可确认的界面。
+        let silent_screencast = self.silent_screencast_available().await;
         let mut confirmation_cause: Option<AgentShellError> = None;
-        match self.screenshot_silent(require_pixels, silent_budget).await {
-            PortalAttempt::Captured(frame) => {
-                self.set_active(Some(ActiveBackend::ScreenshotPortal));
-                return Ok(frame);
+        if !interactive || silent_screencast {
+            let silent_deadline = if silent_screencast {
+                (tokio::time::Instant::now() + PORTAL_SILENT_PROBE_BUDGET)
+                    .min(pre_interactive_deadline)
+            } else {
+                confirmation_deadline
+            };
+            let silent_budget = ScreenshotBudget {
+                call: PORTAL_SILENT_PROBE_BUDGET,
+                deadline: silent_deadline,
+                attempts: 1,
+            };
+            match self.screenshot_silent(require_pixels, silent_budget).await {
+                PortalAttempt::Captured(frame) => {
+                    self.set_active(Some(ActiveBackend::ScreenshotPortal));
+                    return Ok(frame);
+                }
+                PortalAttempt::AwaitingConfirmation(cause) => {
+                    // 门户已受理请求并在等确认，确认预算内没有等到结果：不能
+                    // 再发一条交互请求（会排在同一个确认界面之后），由本级给
+                    // 出可区分的授权未确认结论。
+                    tracing::debug!("silent portal Screenshot awaiting confirmation: {cause}");
+                    confirmation_cause = Some(cause);
+                }
+                PortalAttempt::Unavailable => {}
             }
-            PortalAttempt::AwaitingConfirmation(cause) => {
-                // 门户已受理请求并在等确认，确认预算内没有等到结果：不能再发
-                // 一条交互请求（会排在同一个确认界面之后），由本级给出可区分
-                // 的授权未确认结论。
-                tracing::debug!("silent portal Screenshot awaiting confirmation: {cause}");
-                confirmation_cause = Some(cause);
-            }
-            PortalAttempt::Unavailable => {}
         }
 
         // L2: portal ScreenCast（流式，daemon 复用会话）。feature 关闭时编译期排除。
@@ -530,7 +537,7 @@ impl CaptureDispatcher {
                     "portal confirmation not completed ({cause})"
                 )));
             }
-            tracing::debug!("silent portal Screenshot unavailable; trying interactive Screenshot");
+            tracing::debug!("requesting interactive portal Screenshot (confirmation UI)");
             // 确认等待用本级自己的可配置预算，且不因前序各级而缩短：前序
             // 探测的截止已扣掉 [`CAPTURE_RETURN_MARGIN`] 与本级窗口，到这里
             // 至少还剩 `min(wait, CAPTURE_INTERACTIVE_MIN_WINDOW)`。结论仍
@@ -2307,36 +2314,41 @@ mod tests {
         assert_eq!(d.selected_backend(), None);
     }
 
-    /// 交互回退：静默级取消后，交互级成功落盘并记录后端。
+    /// 交互捕获直接发交互 Screenshot（KDE 6.8 的静默请求不显示授权界面）：
+    /// 第一条请求就是 `interactive=true`，静默剧本不参与。
     #[tokio::test]
-    async fn interactive_capture_falls_back_to_interactive_portal() {
+    async fn interactive_capture_requests_portal_authorization_on_first_call() {
         let bus = PrivateBus::start();
         let dir = tempfile::tempdir().unwrap();
         let png = sample_png();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
-        mock.set_behavior(ShotBehavior::Cancel);
+        mock.set_behavior(ShotBehavior::Hang);
         mock.set_interactive_behavior(ShotBehavior::Success);
         let _server = serve_screenshot_portal(&bus, mock.clone()).await;
-        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+        let d = test_dispatcher(bus.connect().await, false, true, false, true, None);
 
         let captured = d
             .capture(CaptureTarget::Monitor, true)
             .await
-            .expect("interactive fallback succeeds");
+            .expect("interactive capture succeeds on the confirmation request");
         match captured {
             CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
             other => panic!("expected Png, got {other:?}"),
         }
-        assert_eq!(mock.calls(), 2);
+        assert_eq!(
+            mock.calls(),
+            1,
+            "interactive capture must not send a silent request first"
+        );
         assert_eq!(mock.interactive_calls(), 1);
         assert_eq!(d.selected_backend(), Some(ActiveBackend::ScreenshotPortal));
     }
 
-    /// 静默级的确认界面在预算内确认后，用同一条请求完成捕获：不再发第二条
-    /// 交互 Screenshot（portal 对同一调用方串行化，第二条会排在确认界面之后，
+    /// 交互级的确认界面在预算内确认后，用同一条请求完成捕获：不再发第二条
+    /// Screenshot（portal 对同一调用方串行化，第二条会排在确认界面之后，
     /// 永远等不到 Response——KDE 6.8 实测）。
     #[tokio::test]
-    async fn silent_confirmation_within_budget_captures_the_same_request() {
+    async fn interactive_confirmation_within_budget_captures_the_same_request() {
         let bus = PrivateBus::start();
         let dir = tempfile::tempdir().unwrap();
         let png = sample_png();
@@ -2358,13 +2370,17 @@ mod tests {
             1,
             "no second Screenshot request may be issued"
         );
-        assert_eq!(mock.interactive_calls(), 0);
+        assert_eq!(
+            mock.interactive_calls(),
+            1,
+            "the single request must be the interactive one"
+        );
         assert_eq!(d.selected_backend(), Some(ActiveBackend::ScreenshotPortal));
     }
 
-    /// 静默级的确认预算耗尽：报授权未确认，不再发第二条交互请求。
+    /// 交互级的确认预算耗尽：报授权未确认，不再发第二条请求。
     #[tokio::test]
-    async fn silent_confirmation_exhausted_reports_permission_without_second_request() {
+    async fn interactive_confirmation_exhausted_reports_permission_without_second_request() {
         let bus = PrivateBus::start();
         let dir = tempfile::tempdir().unwrap();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
@@ -2385,10 +2401,14 @@ mod tests {
             1,
             "no second Screenshot request may be issued"
         );
-        assert_eq!(mock.interactive_calls(), 0);
+        assert_eq!(
+            mock.interactive_calls(),
+            1,
+            "the single request must be the interactive one"
+        );
     }
 
-    /// 零确认预算：静默级取消后交互级无剩余窗口，直接报无可用后端且不弹窗。
+    /// 零确认预算：交互级无剩余窗口，直接报无可用后端且不弹窗。
     #[tokio::test]
     async fn zero_wait_interactive_capture_skips_portal_prompt() {
         let bus = PrivateBus::start();

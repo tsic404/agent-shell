@@ -1,8 +1,8 @@
 //! TC-capture-01（AC-40，P0）GNOME 确认框：门户在方法返回后才等用户点击。
 //!
-//! - 场景：GNOME 的 portal Screenshot（含 `interactive=false`）先弹确认框，
-//!   用户点击后才发 Response；方法本身立即返回
-//! - 判据：静默请求进入确认等待时，确认预算内由**同一条请求**完成并落盘；
+//! - 场景：GNOME 的 portal Screenshot 弹确认框（交互请求），用户点击后才发
+//!   Response；方法本身立即返回
+//! - 判据：交互请求进入确认等待时，确认预算内由**同一条请求**完成并落盘；
 //!   确认在预算内没有完成时，失败点名「授权未确认」而不是笼统的捕获预算
 //!   耗尽，且不留产物；期间不得再发第二条 Screenshot（portal 对同一调用方
 //!   串行化，第二条会排在确认界面之后）
@@ -72,8 +72,8 @@ async fn gnome_portal_confirmation_is_waited_for_and_reported_distinctly() {
     );
     assert_eq!(
         mock.interactive_calls(),
-        0,
-        "no second Screenshot request may be issued while one awaits confirmation"
+        1,
+        "the single request must be the interactive one"
     );
 
     // 第二阶段：确认没有在预算内完成时，失败必须点名授权未确认，而不是

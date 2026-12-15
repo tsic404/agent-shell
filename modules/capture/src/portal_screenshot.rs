@@ -88,6 +88,10 @@ impl ScreenshotBudget {
     }
 }
 
+/// 一次 portal Response 的读取结果：`(response_code, results)` 或读取/拒绝错误。
+type PortalResponse =
+    Result<(u32, std::collections::HashMap<String, zvariant::OwnedValue>), AgentShellError>;
+
 /// 单次 portal Screenshot 的去向。
 #[derive(Debug)]
 pub enum ScreenshotAttempt {
@@ -428,9 +432,12 @@ impl ScreenshotPortal {
             options.insert("interactive", zvariant::Value::from(interactive));
             let body = ("", options);
 
-            // 方法调用：AccessDenied 归一到 Permission（用户拒绝/无活跃会话），
-            // 与 Timeout 同为语义明确错误，不重试；其余瞬态错误（GetSession
-            // 就绪竞态）短退避后进入下一尝试。
+            // 方法调用与同一条 Request 的 Response 竞速：GNOME 的确认框会让方法
+            // 调用阻塞到用户点击，而 Response 在点击时即到达；不竞速就会白等
+            // 方法上限（与默认 `--wait` 相等时还会把已确认的结果错判成未确认）。
+            // 方法调用失败仍按原口径分类：AccessDenied 归一到 Permission（用户
+            // 拒绝/无活跃会话），与 Timeout 同为语义明确错误，不重试；其余瞬态
+            // 错误（GetSession 就绪竞态）短退避后进入下一尝试。
             let call_budget = timeout.min(remaining());
             if call_budget.is_zero() {
                 return ScreenshotAttempt::Unavailable(AgentShellError::Timeout(format!(
@@ -438,9 +445,40 @@ impl ScreenshotPortal {
                     attempt + 1
                 )));
             }
-            let returned: Option<zvariant::OwnedObjectPath> =
-                match tokio::time::timeout(call_budget, proxy.call("Screenshot", &body)).await {
-                    Ok(Ok(p)) => Some(p),
+            let mut returned: Option<zvariant::OwnedObjectPath> = None;
+            let mut method_timeout: Option<AgentShellError> = None;
+            let mut early_response: Option<PortalResponse> = None;
+            // 竞速的 future 持有预订阅流的可变借用，作用域到本块结束即释放。
+            // 方法分支优先：两者同时就绪（方法上限到点而 Response 已缓冲）时
+            // 先走方法分支，Response 仍由随后的流读取取用，不会丢。
+            let level_remaining = remaining();
+            let method_result = {
+                let method = tokio::time::timeout(
+                    call_budget,
+                    proxy.call::<_, _, zvariant::OwnedObjectPath>("Screenshot", &body),
+                );
+                tokio::pin!(method);
+                let wait_response = async {
+                    match request.stream_mut() {
+                        Some(stream) => {
+                            drain_response_with_timeout(stream, level_remaining, "Screenshot").await
+                        }
+                        None => std::future::pending::<Result<_, AgentShellError>>().await,
+                    }
+                };
+                tokio::pin!(wait_response);
+                tokio::select! {
+                    biased;
+                    res = &mut method => Some(res),
+                    res = &mut wait_response => {
+                        early_response = Some(res);
+                        None
+                    }
+                }
+            };
+            if let Some(res) = method_result {
+                match res {
+                    Ok(Ok(p)) => returned = Some(p),
                     Ok(Err(e)) => {
                         let e = dbus_error(format!("Screenshot call: {e}"));
                         if matches!(
@@ -462,52 +500,52 @@ impl ScreenshotPortal {
                     Err(_) => {
                         let e = AgentShellError::Timeout(format!(
                             "portal Screenshot method did not return within {}ms \
-                         (authorization dialog may be waiting for input)",
+                             (authorization dialog may be waiting for input)",
                             call_budget.as_millis()
                         ));
                         tracing::warn!(attempt, "{e}");
-                        // 确认框在用户点击前会一直阻塞方法调用（GNOME 的
-                        // `interactive=false` 与 KDE 的权限确认都如此），请求本身
-                        // 已经建立。固定上限只决定何时放弃这一次方法调用；不能
-                        // 连确认等待一起判死——否则 `--wait` 永远兑现不了。保留
-                        // 预订阅流，继续在同一条 Request 上等 Response（C-154：
-                        // 放宽的是返回后的等待）。放弃后另发一条请求也不行：
-                        // portal 对同一调用方串行化，第二条会排在同一个确认界面
-                        // 之后，永远等不到 Response。
-                        // 整级预算已在这段方法等待里耗尽（默认 3s 预算与 3s
-                        // 方法上限相等时必然如此）：请求已发出、门户仍在等
-                        // 确认，收场是「未确认」而不是「后端不可用」。守卫
-                        // 保持武装，由 Drop 做有界收尾。
-                        if remaining().is_zero() {
-                            return ScreenshotAttempt::AwaitingConfirmation(e);
-                        }
-                        None
+                        method_timeout = Some(e);
                     }
-                };
+                }
+            }
 
             // 方法调用已返回，或交互级已放弃方法而请求仍在：剩余预算属于
-            // 门户确认界面。GNOME 的 `interactive=false` 也弹确认框，且只在
-            // 用户点击后才发 Response。
+            // 门户确认界面。Response 在方法返回前到达时直接取用；方法上限
+            // 到期而 Response 未到则继续在同一条 Request 上等到整级截止
+            // （确认界面没人点击才算未确认）。放弃后另发一条请求也不行：
+            // portal 对同一调用方串行化，第二条会排在同一个确认界面之后，
+            // 永远等不到 Response。
             let response_budget = remaining();
-
-            // portal 若未按 handle_token 规范返回预算路径（非常规实现），回退
-            // 到调用后订阅的旧路径——该路径有竞态，但仅非常规后端才会触发。
-            let result = match returned.as_ref() {
-                Some(returned) if returned.as_str() != request_path.as_str() => {
-                    tracing::warn!(
-                        "Screenshot path mismatch: expected {}, got {}",
-                        request_path,
-                        returned
-                    );
-                    request.retarget(returned.as_str());
-                    wait_for_response(&self.conn, returned, response_budget).await
-                }
-                _ => match request.stream_mut() {
-                    Some(stream) => {
-                        drain_response_with_timeout(stream, response_budget, "Screenshot").await
+            let result = match early_response {
+                Some(Ok(r)) => Ok(r),
+                Some(Err(e)) if !matches!(e, AgentShellError::Timeout(_)) => Err(e),
+                Some(Err(e)) if response_budget.is_zero() => Err(e),
+                _ => match returned.as_ref() {
+                    Some(returned) if returned.as_str() != request_path.as_str() => {
+                        tracing::warn!(
+                            "Screenshot path mismatch: expected {}, got {}",
+                            request_path,
+                            returned
+                        );
+                        request.retarget(returned.as_str());
+                        wait_for_response(&self.conn, returned, response_budget).await
                     }
-                    None => wait_for_response(&self.conn, &request_path, response_budget).await,
+                    _ => match request.stream_mut() {
+                        Some(stream) => {
+                            drain_response_with_timeout(stream, response_budget, "Screenshot").await
+                        }
+                        None => wait_for_response(&self.conn, &request_path, response_budget).await,
+                    },
                 },
+            };
+            // 方法调用挂住且确认预算内没有 Response：原因是确认界面无人应答，
+            // 保留方法未返回的诊断文案（而不是「等 Response 超时」的次生描述）。
+            let result = match result {
+                Err(AgentShellError::Timeout(_)) => match method_timeout {
+                    Some(e) => Err(e),
+                    None => result,
+                },
+                other => other,
             };
 
             match result {

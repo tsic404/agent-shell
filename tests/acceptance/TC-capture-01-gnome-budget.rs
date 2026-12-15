@@ -1,9 +1,9 @@
 //! TC-capture-01（AC-40，P0）确认等待的三条预算边界。
 //!
 //! - 场景一：`--wait` 很长而交互 Screenshot 方法本身挂住
-//! - 场景二：静默级的 Response 订阅注册慢于该级 1 秒预算
+//! - 场景二：交互级的 Response 订阅注册慢于静默探测的 1 秒上限
 //! - 场景三：已有可出图的 ScreenCast 会话，而 Screenshot 仍要求确认
-//! - 判据：方法调用仍受固定上限约束；静默级整级截止覆盖订阅建立到 Response；
+//! - 判据：方法调用仍受固定上限约束；交互级整级截止覆盖订阅建立到 Response；
 //!   待确认时只禁止新发授权，已有会话照常出图且不新增授权请求
 //! - 执行：`cargo test -p agent-shell-acceptance --features portal-test-hooks \
 //!   --test TC-capture-01-gnome-budget`
@@ -95,9 +95,9 @@ async fn confirmation_wait_keeps_method_call_and_level_deadlines_fixed() {
     );
     assert!(!output.exists());
 
-    // 场景二：静默级的订阅注册慢于探测上限（1s），但仍在确认预算内。整级
-    // 截止覆盖「订阅建立 + Response」：确认在同一条请求上完成，不得为了
-    // 订阅慢而另发一条交互请求。
+    // 场景二：交互级的订阅注册慢于静默探测的 1s 上限，但仍在确认预算内。
+    // 整级截止覆盖「订阅建立 + Response」：确认在同一条请求上完成，不得为
+    // 了订阅慢而另发一条请求。
     test_hooks::set_subscribe_delay("agent_shell_screenshot_", Duration::from_millis(1200));
     let portal_dir = tempfile::tempdir().expect("portal temp");
     let out_dir = tempfile::tempdir().expect("output temp");
@@ -136,8 +136,8 @@ async fn confirmation_wait_keeps_method_call_and_level_deadlines_fixed() {
     );
     assert_eq!(
         slow.interactive_calls(),
-        0,
-        "a slow subscription must not trigger a second Screenshot request"
+        1,
+        "the single request must be the interactive one"
     );
     assert!(
         elapsed < Duration::from_secs(3),
