@@ -25,3 +25,8 @@ tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rmcp = { version = "3", features = ["server", "transport-io"] }
 schemars = "0.8"
+
+[dev-dependencies]
+agent-shell-capture.workspace = true
+# `start_paused`：让「应答晚于旧 10s 上限」的用例按虚拟时间跑完，不真等 12 秒。
+tokio = { workspace = true, features = ["test-util"] }

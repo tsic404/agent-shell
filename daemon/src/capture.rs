@@ -267,16 +267,29 @@ fn copy_png(src: &std::path::Path, path: &str) -> Result<CaptureResult, (RpcErro
 
 fn write_file(path: &str, data: &[u8]) -> Result<(), (RpcErrorCode, String)> {
     use std::io::Write;
-    if let Some(parent) = std::path::Path::new(path).parent() {
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
         }
     }
-    let mut f = std::fs::File::create(path)
+    // 基线语义原地写：跟随路径上的符号链接写到它解析出的目标，不改目标 inode，
+    // 因此目标的 mode 与扩展 ACL 原样保留、不可写目标仍按 `File::create` 报错。
+    //
+    // 并发请求可指向同一 `-f`（两个截图请求并排跑）：进程内串行让每次落盘成为
+    // 一段完整写，两次截断写不会交错，最终文件必是某一次的完整产物；锁不跨调用
+    // 持有，也不需要按路径分表。
+    let _serialized = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut file = std::fs::File::create(target)
         .map_err(|e| (RpcErrorCode::BackendError, format!("create {path}: {e}")))?;
-    f.write_all(data)
+    file.write_all(data)
         .map_err(|e| (RpcErrorCode::BackendError, format!("write {path}: {e}")))
 }
+
+/// 截图落盘的进程内串行化：一次截图一次写完。
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 从 PNG 字节解析宽高（IHDR 固定偏移，无外部依赖）。
 fn png_dimensions(data: &[u8]) -> Result<(u32, u32), String> {
@@ -567,6 +580,45 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"payload");
     }
 
+    /// 同一 `-f` 的并发写：落盘序列化后两次截断写不交错——最终文件必是某一次的
+    /// 完整产物（叠加或截断的产物会同时含两种字节值），目录里也不留临时文件。
+    ///
+    /// 不在这里断言「读者任何时刻都看到完整产物」：原地写本来就有截断窗口（基线
+    /// 语义），要消除它只能换 inode 改名，那会改变符号链接与 ACL 语义。
+    #[test]
+    fn concurrent_writes_finish_as_one_complete_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shot.ppm");
+        let small = vec![0xAAu8; 1 << 20];
+        let large = vec![0xBBu8; 3 << 20];
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for data in [small.clone(), large.clone()] {
+            let path = path.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            writers.push(std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    write_file(&path.to_string_lossy(), &data).expect("concurrent write");
+                }
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+
+        let last = std::fs::read(&path).unwrap();
+        assert!(
+            last == small || last == large,
+            "the final file must be exactly one complete capture (mixed or truncated \
+             content means the two writes interleaved): {} bytes, ends {:?}",
+            last.len(),
+            [last.first(), last.last()]
+        );
+        assert_no_temp_leftovers(dir.path());
+    }
+
     #[test]
     fn write_frame_rejects_area_entirely_outside_bounds() {
         let frame = sample_frame(PixelFormat::Rgba);
@@ -596,5 +648,151 @@ mod tests {
         let body = std::fs::read(&path).unwrap();
         // sample_frame 的 Clut8 写入 c[0]：像素 0 = 1、像素 1 = 4。
         assert_eq!(&body[11..], &[1, 1, 1, 4, 4, 4]);
+    }
+
+    /// 原地写保持目标 inode：umask 022 下重写 0600 截图仍是 0600（不改、也不放大
+    /// 目标权限），新文件按 umask 取 0644。PNG 复制与 PPM 写入同一发布路径。
+    #[test]
+    fn rewrite_keeps_the_existing_file_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+
+        // 基线：新文件受 umask 约束。
+        let fresh = dir.path().join("fresh.ppm");
+        write_file(&fresh.to_string_lossy(), b"new").expect("write fresh");
+        let fresh_mode = std::fs::metadata(&fresh).unwrap().mode() & 0o777;
+        assert_eq!(
+            fresh_mode & 0o022,
+            0,
+            "a fresh capture follows umask: {fresh_mode:o}"
+        );
+
+        // PPM 路径：已有 0600 重写后仍是 0600。
+        let ppm = dir.path().join("shot.ppm");
+        std::fs::write(&ppm, b"old").unwrap();
+        std::fs::set_permissions(&ppm, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_frame_to_ppm(
+            &sample_frame(PixelFormat::Rgba),
+            None,
+            &ppm.to_string_lossy(),
+        )
+        .expect("ppm rewrite");
+        assert_eq!(
+            std::fs::metadata(&ppm).unwrap().mode() & 0o777,
+            0o600,
+            "rewriting an existing 0600 capture must keep it 0600"
+        );
+
+        // PNG 路径（portal 复制）：同样保持原模式。
+        let src = dir.path().join("portal.png");
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&[0u8; 8]);
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        std::fs::write(&src, &png).unwrap();
+        let png_target = dir.path().join("shot.png");
+        std::fs::write(&png_target, b"old").unwrap();
+        std::fs::set_permissions(&png_target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        copy_png(&src, &png_target.to_string_lossy()).expect("copy png");
+        assert_eq!(
+            std::fs::metadata(&png_target).unwrap().mode() & 0o777,
+            0o600,
+            "rewriting an existing 0600 portal capture must keep it 0600"
+        );
+        assert_no_temp_leftovers(dir.path());
+    }
+
+    /// 不可写目标：原地写按 `File::create` 的 EACCES 报错，原文件内容与模式不动。
+    #[test]
+    fn rewrite_refuses_a_read_only_target_without_touching_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shot.ppm");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let (code, msg) = write_file(&target.to_string_lossy(), b"replacement").unwrap_err();
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("shot.ppm"), "{msg}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"original",
+            "a refused write must leave the original capture untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().mode() & 0o777,
+            0o400,
+            "a refused write must keep the original mode"
+        );
+        assert_no_temp_leftovers(dir.path());
+    }
+
+    /// 不可写目录：创建目标文件即失败，目标保持原状、目录里不产生临时文件。
+    #[test]
+    fn write_into_a_read_only_directory_fails_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let target = locked.join("shot.ppm");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // 目录不可写时新建输出文件即失败（原地写语义：已有可写文件仍可重写，
+        // 那是基线行为，不在这里断言）。
+        let (code, msg) = write_file(&target.to_string_lossy(), b"replacement").unwrap_err();
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("create"), "{msg}");
+        assert!(
+            !target.exists(),
+            "a failed create must not leave a destination file"
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_no_temp_leftovers(&locked);
+    }
+
+    /// `-f` 指向符号链接：写穿到链接解析出的目标，链接本身保留（不替换 inode）。
+    #[test]
+    fn symlink_target_is_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.ppm");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.path().join("link.ppm");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_file(&link.to_string_lossy(), b"payload").expect("write through symlink");
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the symlink itself must survive the write"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"payload",
+            "bytes must land in the link's resolved target"
+        );
+        assert_no_temp_leftovers(dir.path());
+    }
+
+    /// 目录里不得残留 `.tmp-` 临时文件。
+    fn assert_no_temp_leftovers(dir: &std::path::Path) {
+        let leftovers: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files must not be left behind: {leftovers:?}"
+        );
     }
 }

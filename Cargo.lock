@@ -1556,6 +1556,7 @@ dependencies = [
 name = "mcp"
 version = "0.1.0"
 dependencies = [
+ "agent-shell-capture",
  "agent-shell-rpc",
  "rmcp",
  "schemars 0.8.22",
