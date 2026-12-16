@@ -574,20 +574,21 @@ async fn serve_stream<R, W>(
     let mut buf: Vec<u8> = Vec::new();
     // 本连接创建的订阅 id：连接结束即注销（见函数末尾）。
     let mut subscription_ids: Vec<Uuid> = Vec::new();
-    // 在途长请求（截图确认等待）：既不占读循环，也不许在响应写出前丢掉。
-    // 连接结束前必须等它们写完，否则调用方还在等这一行，进程却已退出。
+    // 在途长请求（截图确认等待）：不占读循环，但连接结束时不等待它们——截图没
+    // 完成也要先关闭连接、注销订阅（C-162 第 6 条）。
     let mut long_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    // 截图应答写失败要按连接级收尾（C-089）：任务写不动时通知读循环退出，让它
-    // 走与本循环写失败相同的那段注销代码。
-    let write_failed = Arc::new(tokio::sync::Notify::new());
+    // 连接级收尾信号：任何写失败（本循环响应、截图应答、事件转发）都置位并唤醒
+    // 读循环，让它走同一段收尾；置位后读到的新请求不再分派、不再登记订阅。
+    let closed = Arc::new(AtomicBool::new(false));
+    let close_signal = Arc::new(tokio::sync::Notify::new());
     loop {
         // 空闲超时退出（§22.2 激活策略）：连接上无请求达 idle_timeout 即退，
         // systemd `Restart=on-failure` 语义下正常退出不重启。
         let read = match idle_timeout {
             Some(timeout) => tokio::select! {
                 biased;
-                _ = write_failed.notified() => {
-                    tracing::debug!("screenshot response write failed; closing connection");
+                _ = close_signal.notified() => {
+                    tracing::debug!("connection write failed; closing connection");
                     break;
                 }
                 result = tokio::time::timeout(timeout, lines.read_until(b'\n', &mut buf)) => {
@@ -608,8 +609,8 @@ async fn serve_stream<R, W>(
             },
             None => tokio::select! {
                 biased;
-                _ = write_failed.notified() => {
-                    tracing::debug!("screenshot response write failed; closing connection");
+                _ = close_signal.notified() => {
+                    tracing::debug!("connection write failed; closing connection");
                     break;
                 }
                 result = lines.read_until(b'\n', &mut buf) => result,
@@ -624,6 +625,11 @@ async fn serve_stream<R, W>(
         };
         if n == 0 {
             exit_info(transient, "connection closed");
+            break;
+        }
+        // 写失败已置位、但同一轮读先拿到一行：丢弃该行，不再分派、不再登记订阅
+        // （C-162 第 6 条：写失败后送来的请求不能登记订阅）。
+        if closed.load(Ordering::SeqCst) {
             break;
         }
         if let Some(clock) = activity.as_ref() {
@@ -680,15 +686,17 @@ async fn serve_stream<R, W>(
         if req.method == agent_shell_rpc::method::SCREENSHOT_CAPTURE {
             let daemon = Arc::clone(daemon);
             let out = Arc::clone(&out);
-            let write_failed = Arc::clone(&write_failed);
+            let closed = Arc::clone(&closed);
+            let close_signal = Arc::clone(&close_signal);
             long_tasks.retain(|task| !task.is_finished());
             long_tasks.push(tokio::spawn(async move {
                 let resp = dispatch::dispatch_screenshot(&daemon, &req).await;
                 if let Err(e) = write_line(&out, &resp.to_line()).await {
-                    // C-089：应答写失败按连接级收尾——读循环据此结束连接，并在收尾
-                    // 里注销本连接创建的全部订阅，之后读到的请求不再登记。
+                    // C-089 / C-162 第 6 条：应答写失败按连接级收尾——读循环据此
+                    // 结束整条连接，收尾里注销全部订阅并关闭读写两侧。
                     tracing::debug!("screenshot response write failed ({e}); closing connection");
-                    write_failed.notify_one();
+                    closed.store(true, Ordering::SeqCst);
+                    close_signal.notify_one();
                 }
             }));
             continue;
@@ -706,6 +714,11 @@ async fn serve_stream<R, W>(
         for sub in &subs {
             subscription_ids.push(sub.id());
         }
+        // dispatch 期间连接可能已被别处的写失败关闭：不再写出响应、不再 spawn
+        // 转发任务；已登记的 id 由收尾统一注销。
+        if closed.load(Ordering::SeqCst) {
+            break;
+        }
         if let Err(e) = write_line(&out, &resp.to_line()).await {
             tracing::debug!("response write failed ({e}); closing connection");
             break;
@@ -717,6 +730,8 @@ async fn serve_stream<R, W>(
             let out = Arc::clone(&out);
             let clock = activity.clone();
             let daemon = Arc::clone(daemon);
+            let closed = Arc::clone(&closed);
+            let close_signal = Arc::clone(&close_signal);
             tokio::spawn(async move {
                 let id = sub.id();
                 while let Some(evt) = sub.recv().await {
@@ -728,9 +743,13 @@ async fn serve_stream<R, W>(
                         }
                     };
                     if let Err(e) = write_line(&out, &Notification::event(params).to_line()).await {
-                        // 对端写不动了：立即注销自己的 hub 表项再退出，不等连接读循环
-                        // 结束（对端只关读方向时表项会一直留着）。
-                        tracing::debug!("event write failed ({e}); dropping subscription");
+                        // 对端写不动了：这是连接级收尾，不是单条订阅的局部失败——
+                        // 置位关闭信号唤醒读循环，由收尾注销全部订阅并关闭两侧。
+                        // 自己的 hub 表项先摘掉，不必等读循环排到（对端只关读方向
+                        // 时读循环本来还在等下一行）。
+                        tracing::debug!("event write failed ({e}); closing connection");
+                        closed.store(true, Ordering::SeqCst);
+                        close_signal.notify_one();
                         daemon.lock().await.hub.unsubscribe(id);
                         break;
                     }
@@ -743,24 +762,34 @@ async fn serve_stream<R, W>(
         }
     }
 
-    // 连接结束（EOF / 读错误 / 空闲 / 写失败）：先注销本连接创建的订阅，再等在途
-    // 长请求写完响应。C-089 要求连接终止即注销——把注销排在截图等待之后，hub 表项
-    // 会占到门户确认结束，另一条连接读到的 subscribers 跟着虚高。常驻端点下订阅
-    // 长于「一条命令」的生命周期，不注销会永久累积 hub 表项、转发任务与写半 fd；
-    // 订阅客户端被 Ctrl-C 或 SIGKILL 时同样走这里。注销即 drop sender，转发任务
+    // 连接结束（EOF / 读错误 / 空闲 / 任何写失败）：统一收尾，且不等待在途截图
+    // （C-162 第 6 条）。
+    //
+    // 顺序是固定的：先置位关闭标志（此后读到的行不再分派），再立即注销本连接创建
+    // 的全部订阅，然后 abort 在途长请求并关闭写侧——注销与关闭都不得等截图完成。
+    // 把注销排在截图等待之后，hub 表项会占到门户确认结束，另一条连接读到的
+    // subscribers 跟着虚高；写侧迟迟不关，只收不发的客户端也观察不到服务结束。
+    // 订阅客户端被 Ctrl-C 或 SIGKILL 时同样走这里：注销即 drop sender，转发任务
     // 随之收到 None 退出。
+    closed.store(true, Ordering::SeqCst);
+    // 读半随 `lines` drop 关闭：对端之后的写入不会再被本连接读取或登记。
+    drop(lines);
     if !subscription_ids.is_empty() {
         let daemon = daemon.lock().await;
-        for id in subscription_ids {
+        for id in subscription_ids.drain(..) {
             daemon.hub.unsubscribe(id);
         }
     }
-
-    // 再等在途长请求写完响应：调用方还在等这一行，瞬态形态下进程退出即丢。
-    // 等待有界（`--wait` 上限），且这些任务不持状态锁，注销订阅不需要等它们。
-    for task in long_tasks {
-        if let Err(e) = task.await {
-            tracing::debug!("long request task failed: {e}");
+    // 在途长请求：abort 后其 future 被丢弃、释放持有的 `out` 克隆。不 await——
+    // 等它们就把关闭写侧拖到截图结束之后，正是 C-162 第 6 条禁止的。
+    for task in long_tasks.drain(..) {
+        task.abort();
+    }
+    // 关闭写方向：对端读侧立即观察到 EOF（连接的读半已在上方 drop）。
+    {
+        let mut out = out.lock().await;
+        if let Err(e) = out.shutdown().await {
+            tracing::debug!("closing connection write side failed: {e}");
         }
     }
 }
@@ -2566,10 +2595,13 @@ mod tests {
             .expect("probe serve task");
     }
 
-    /// C-089：连接读到 EOF 后订阅注销必须立刻执行，即便同连接的截图还挂在确认
-    /// 等待上。另一条连接在释放截图之前就要看到 subscribers 归零。
+    /// C-162 第 6 条：读到 EOF 时服务立即停止分派、注销本连接全部订阅并关闭读写
+    /// 两侧——同连接的截图还挂在门户确认等待上也一样，收尾不得等它完成。
+    ///
+    /// 请求与应答走两条独立管道：客户端只丢发送方向仍能读；服务端若把关闭写侧排
+    /// 在截图之后，这里的 `read_line` 就看不到 EOF（旧实现卡在 2s 预算上）。
     #[tokio::test]
-    async fn subscription_is_unregistered_at_eof_while_a_screenshot_waits() {
+    async fn eof_closes_both_sides_without_waiting_for_a_screenshot() {
         let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
         let gate = Gate::new(&daemon.security, &daemon.caller_id);
         let daemon = Arc::new(Mutex::new(daemon));
@@ -2578,16 +2610,15 @@ mod tests {
         let (mut entered, release, _guard) =
             crate::test_support::screenshot_hold::install(held_path);
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let (server_read, server_write) = tokio::io::split(server);
+        let (mut write, server_read) = tokio::io::duplex(64 * 1024);
+        let (server_write, responses) = tokio::io::duplex(64 * 1024);
         let out = Arc::new(Mutex::new(server_write));
         let serving = tokio::spawn({
             let daemon = Arc::clone(&daemon);
             let gate = gate.clone();
             async move { serve_stream(&daemon, &gate, server_read, out, None, None, false).await }
         });
-        let (read, mut write) = tokio::io::split(client);
-        let mut lines = BufReader::new(read);
+        let mut lines = BufReader::new(responses);
 
         write
             .write_all(
@@ -2628,71 +2659,33 @@ mod tests {
             .expect("screenshot handler must reach the pending state")
             .expect("hold point reported");
 
-        // 请求端关闭：读循环收到 EOF，截图仍挂在确认等待上。两半都要 drop——
-        // `io::split` 把底层流放在共享状态里，只丢写半不会关闭连接。
+        // 只关发送方向：读循环收到 EOF，截图仍挂在确认等待上、从未放行。
         drop(write);
-        drop(lines);
 
-        // 另一条连接在释放截图之前就能看到订阅已移除。
-        let (server2, client2) = tokio::io::duplex(64 * 1024);
-        let (reader2, writer2) = tokio::io::split(server2);
-        let out2 = Arc::new(Mutex::new(writer2));
-        let serving2 = tokio::spawn({
-            let daemon = Arc::clone(&daemon);
-            let gate = gate.clone();
-            async move { serve_stream(&daemon, &gate, reader2, out2, None, None, false).await }
-        });
-        let (read2, mut write2) = tokio::io::split(client2);
-        let mut probe = BufReader::new(read2);
-        // EOF 先要到达读循环，再用另一条连接观察：轮询到注销为止（有界）。
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut subscribers = json!(1);
-        let mut id = 3u64;
-        while std::time::Instant::now() < deadline {
-            write2
-                .write_all(
-                    Request::new(id, agent_shell_rpc::method::DAEMON_STATUS, json!({}))
-                        .to_line()
-                        .as_bytes(),
-                )
-                .await
-                .expect("write status");
-            id += 1;
-            let mut status_line = String::new();
-            tokio::time::timeout(
-                Duration::from_millis(500),
-                probe.read_line(&mut status_line),
-            )
-            .await
-            .expect("status must answer while the screenshot is still held")
-            .expect("read status response");
-            subscribers = Response::from_line(&status_line)
-                .expect("status response")
-                .result
-                .expect("status result")["subscribers"]
-                .clone();
-            if subscribers == json!(0) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            subscribers,
-            json!(0),
-            "EOF must unregister the subscription before the screenshot is released"
-        );
-
-        release.add_permits(1);
+        // 有界返回：旧实现要等截图写完应答（此处永远等不到）才释放连接。
         tokio::time::timeout(Duration::from_secs(2), serving)
             .await
-            .expect("serve_stream must drain the held screenshot then return")
+            .expect("EOF must end the connection while the screenshot is still held")
             .expect("serve task");
-        drop(write2);
-        drop(probe);
-        tokio::time::timeout(Duration::from_secs(2), serving2)
+
+        // 服务端关闭写侧：客户端读侧立即读到 EOF，而不是一条迟到的截图应答。
+        let mut tail = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), lines.read_line(&mut tail))
             .await
-            .expect("probe connection must end")
-            .expect("probe serve task");
+            .expect("server must close its write side promptly")
+            .expect("read eof");
+        assert_eq!(
+            read, 0,
+            "connection write side must be closed; tail: {tail:?}"
+        );
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            0,
+            "EOF must unregister the connection's subscriptions before the screenshot is released"
+        );
+
+        // 截图从未放行：收尾确实没有等它。这里放行只为释放夹具里的等待许可。
+        release.add_permits(1);
     }
 
     /// 分段写入的请求跨过一次空闲计时：前缀不得被丢弃，应答仍以原 id 返回。
@@ -2942,10 +2935,14 @@ mod tests {
         }
     }
 
-    /// C-089：截图应答写失败同样触发连接级订阅注销。对端只关接收方向时读循环
-    /// 仍在等下一行，订阅不能因此留在 hub。
+    /// C-162 第 6 条：**截图应答**写失败是连接级收尾，不是单条请求的局部失败。
+    /// 这里一条截图已挂在门户确认等待上（从未放行），另一条截图的应答写失败
+    /// （writer 第一次 flush 之后一律 BrokenPipe）必须让整条连接立即结束：注销
+    /// 全部订阅、关闭读写两侧，且不得等挂起的那条截图。
+    ///
+    /// 旧实现 `await` 全部在途截图任务，本用例在 2s 预算上超时。
     #[tokio::test]
-    async fn screenshot_write_failure_unregisters_the_connection_subscriptions() {
+    async fn screenshot_write_failure_closes_connection_without_waiting_for_pending_screenshot() {
         let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
         let gate = Gate::new(&daemon.security, &daemon.caller_id);
         let daemon = Arc::new(Mutex::new(daemon));
@@ -2954,8 +2951,9 @@ mod tests {
         let (mut entered, release, _guard) =
             crate::test_support::screenshot_hold::install(held_path);
 
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let (server_read, server_write) = tokio::io::split(server);
+        // 请求与应答走两条独立管道：客户端能保持发送方向开启、同时观察读侧 EOF。
+        let (mut write, server_read) = tokio::io::duplex(64 * 1024);
+        let (server_write, responses) = tokio::io::duplex(64 * 1024);
         let out = Arc::new(Mutex::new(WriteFailsAfterFirstResponse {
             inner: server_write,
             flushed: false,
@@ -2965,9 +2963,9 @@ mod tests {
             let gate = gate.clone();
             async move { serve_stream(&daemon, &gate, server_read, out, None, None, false).await }
         });
-        let (read, mut write) = tokio::io::split(client);
-        let mut lines = BufReader::new(read);
+        let mut lines = BufReader::new(responses);
 
+        // 订阅应答是第一次写出（正常 flush），此后 writer 一律写失败。
         write
             .write_all(
                 Request::new(1, agent_shell_rpc::method::EVENTS_SUBSCRIBE, json!({}))
@@ -2990,6 +2988,7 @@ mod tests {
         );
         assert_eq!(daemon.lock().await.hub.subscriber_count(), 1);
 
+        // 第一条截图：挂在门户确认等待上，始终不放行。
         write
             .write_all(
                 Request::new(
@@ -3004,35 +3003,238 @@ mod tests {
                 .as_bytes(),
             )
             .await
-            .expect("write screenshot");
+            .expect("write pending screenshot");
         tokio::time::timeout(Duration::from_secs(2), entered.recv())
             .await
             .expect("screenshot handler must reach the pending state")
             .expect("hold point reported");
 
-        // 只关接收方向：输入端保持开启，读循环本身看不到 EOF；截图应答写不出去。
-        drop(lines);
-        release.add_permits(1);
+        // 第二条截图不挂起：它很快进入应答写出，而 writer 已进入失败态。
+        write
+            .write_all(
+                Request::new(
+                    3,
+                    agent_shell_rpc::method::SCREENSHOT_CAPTURE,
+                    json!({
+                        "output_path": "/tmp/tsi-5282-writefail-plain.png",
+                        "wait_ms": agent_shell_rpc::MIN_CAPTURE_WAIT_MS,
+                    }),
+                )
+                .to_line()
+                .as_bytes(),
+            )
+            .await
+            .expect("write failing screenshot");
 
-        // 与读循环写失败同一条收尾：连接结束、本连接创建的全部订阅注销。
+        // 有界返回：旧实现会等挂起的截图任务，永远等不到。
         tokio::time::timeout(Duration::from_secs(2), serving)
             .await
-            .expect("a failed screenshot response write must end the connection")
+            .expect("a failed screenshot response write must close the connection without waiting")
             .expect("serve task");
+
+        // 服务端关闭写侧：客户端读侧立即读到 EOF。
+        let mut tail = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), lines.read_line(&mut tail))
+            .await
+            .expect("server must close its write side promptly")
+            .expect("read eof");
+        assert_eq!(
+            read, 0,
+            "connection write side must be closed; tail: {tail:?}"
+        );
         assert_eq!(
             daemon.lock().await.hub.subscriber_count(),
             0,
             "a failed screenshot response write must unregister this connection's subscriptions"
         );
-        // 之后再写什么都不再登记：连接已经结束。
+
+        // 发送方向仍开着（本用例从未关它）：写失败后送来的请求不能再登记订阅。
         let _ = write
             .write_all(
-                Request::new(3, agent_shell_rpc::method::EVENTS_SUBSCRIBE, json!({}))
+                Request::new(4, agent_shell_rpc::method::EVENTS_SUBSCRIBE, json!({}))
                     .to_line()
                     .as_bytes(),
             )
             .await;
-        assert_eq!(daemon.lock().await.hub.subscriber_count(), 0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            0,
+            "requests sent after the write failure must not register subscriptions"
+        );
         drop(write);
+
+        // 挂起的截图从未放行：收尾确实没有等它。放行只为消费夹具里的等待许可。
+        release.add_permits(1);
+    }
+
+    /// C-162 第 6 条：事件转发的写失败同样是连接级收尾——整条连接结束、全部订阅
+    /// 注销；客户端发送方向保持开启（读循环本在等下一行），必须被写失败唤醒。
+    /// 另一条健康连接不受影响：仍能登记订阅、保持表项并收到后续事件。
+    ///
+    /// 旧实现只摘掉转发任务自己的订阅，读循环与 `serve_stream` 都不结束，本用例
+    /// 在 2s 预算上超时；且旧实现没有关闭写侧。
+    #[tokio::test]
+    async fn event_write_failure_closes_the_connection_and_spares_other_connections() {
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+
+        // 连接 A：订阅应答正常写出，之后 writer 一律失败——事件转发写出即失败。
+        let (mut write_a, read_a_server) = tokio::io::duplex(64 * 1024);
+        let (write_a_server, responses_a) = tokio::io::duplex(64 * 1024);
+        let out_a = Arc::new(Mutex::new(WriteFailsAfterFirstResponse {
+            inner: write_a_server,
+            flushed: false,
+        }));
+        let serving_a = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, read_a_server, out_a, None, None, false).await }
+        });
+        let mut lines_a = BufReader::new(responses_a);
+
+        write_a
+            .write_all(
+                Request::new(1, agent_shell_rpc::method::EVENTS_SUBSCRIBE, json!({}))
+                    .to_line()
+                    .as_bytes(),
+            )
+            .await
+            .expect("write subscribe on A");
+        let mut line = String::new();
+        lines_a
+            .read_line(&mut line)
+            .await
+            .expect("read subscribe response on A");
+        assert!(
+            Response::from_line(&line)
+                .expect("subscribe response")
+                .result
+                .is_some(),
+            "subscribe on A must be accepted"
+        );
+        assert_eq!(daemon.lock().await.hub.subscriber_count(), 1);
+
+        // A 的发送方向保持开启（`write_a` 不 drop）：读循环看不到 EOF，只能由
+        // 事件转发的写失败按连接级收尾唤醒。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        daemon
+            .lock()
+            .await
+            .hub
+            .publish(event::DesktopEvent::WindowClosed {
+                id: agent_shell_core::types::WindowId {
+                    native_id: "w-evict".into(),
+                    de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+                },
+                source: event::EventSource::KWinWayland,
+                occurred_at: Instant::now(),
+            })
+            .await;
+
+        // 整条连接结束：旧实现读循环仍卡在等下一行，`serving_a` 不返回。
+        tokio::time::timeout(Duration::from_secs(2), serving_a)
+            .await
+            .expect("an event write failure must end the whole connection")
+            .expect("serve task A");
+
+        // 写侧关闭：客户端读侧立即 EOF。
+        let mut tail = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), lines_a.read_line(&mut tail))
+            .await
+            .expect("server must close A's write side promptly")
+            .expect("read eof on A");
+        assert_eq!(read, 0, "A's write side must be closed; tail: {tail:?}");
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            0,
+            "an event write failure must unregister every subscription of that connection"
+        );
+
+        // 连接 B（健康）：仍可登记并保持订阅，且能收到后续事件。
+        let (mut write_b, read_b_server) = tokio::io::duplex(64 * 1024);
+        let (write_b_server, responses_b) = tokio::io::duplex(64 * 1024);
+        let out_b = Arc::new(Mutex::new(write_b_server));
+        let serving_b = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, read_b_server, out_b, None, None, false).await }
+        });
+        let mut lines_b = BufReader::new(responses_b);
+
+        write_b
+            .write_all(
+                Request::new(1, agent_shell_rpc::method::EVENTS_SUBSCRIBE, json!({}))
+                    .to_line()
+                    .as_bytes(),
+            )
+            .await
+            .expect("write subscribe on B");
+        line.clear();
+        lines_b
+            .read_line(&mut line)
+            .await
+            .expect("read subscribe response on B");
+        assert!(
+            Response::from_line(&line)
+                .expect("subscribe response")
+                .result
+                .is_some(),
+            "subscribe on the healthy connection must still be accepted"
+        );
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            1,
+            "the healthy connection's subscription must be registered"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        daemon
+            .lock()
+            .await
+            .hub
+            .publish(event::DesktopEvent::WindowClosed {
+                id: agent_shell_core::types::WindowId {
+                    native_id: "w-healthy".into(),
+                    de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+                },
+                source: event::EventSource::KWinWayland,
+                occurred_at: Instant::now(),
+            })
+            .await;
+        line.clear();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            BufReader::new(&mut lines_b).read_line(&mut line),
+        )
+        .await
+        .expect("the healthy connection must receive events within budget")
+        .expect("read notification on B");
+        let notification: agent_shell_rpc::Notification =
+            serde_json::from_str(&line).expect("notification json on B");
+        assert_eq!(
+            notification.method,
+            agent_shell_rpc::method::EVENTS_NOTIFY,
+            "the event must arrive on the healthy connection"
+        );
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            1,
+            "the healthy connection must keep its subscription"
+        );
+
+        drop(write_b);
+        drop(lines_b);
+        drop(write_a);
+        tokio::time::timeout(Duration::from_secs(2), serving_b)
+            .await
+            .expect("healthy connection must end on EOF")
+            .expect("serve task B");
+        assert_eq!(
+            daemon.lock().await.hub.subscriber_count(),
+            0,
+            "ending the healthy connection reclaims its subscription"
+        );
     }
 }

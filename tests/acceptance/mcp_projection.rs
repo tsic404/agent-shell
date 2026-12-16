@@ -1,10 +1,10 @@
-//! TC-mcp-01（AC-106，P1）：MCP 握手与工具列举、入参完整性、语义等价、错误
-//! 投影、占位透传、结果投影。
+//! 对应设计用例 TC-mcp-01（AC-106，P1）：MCP 握手与工具列举、入参完整性、语义
+//! 等价、错误投影、占位透传、结果投影。
 //!
 //! - 场景：MCP 协议面（NDJSON over stdio）的投影不变量
 //! - 判据：握手声明工具能力；列举单页；入参逐一可观察生效；错误不降级；
 //!   占位回执原样透传；结果逐字段原样
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-mcp-01`
+//! - 执行：`cargo test -p agent-shell-acceptance --test mcp-projection`
 //!
 //! 判定面是真实 `agent-shell-mcp` 进程与它按生产路径派生的 daemon：隔离
 //! HOME/XDG/会话变量后走 initialize → tools/list → tools/call。

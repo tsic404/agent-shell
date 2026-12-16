@@ -12,13 +12,17 @@ TC-tech-03、TC-tech-04 据此取证。
 
 | 类型 | 用例 | 执行入口 |
 |---|---|---|
-| 可隔离自动化测试 | 本目录全部 `TC-*.rs` 与 `a11y-click-fallback` | CI 的 `cargo test --all-targets`；四个 `required-features` 目标由 `pr-check.yml` 按特性逐目标执行 |
+| 可隔离自动化测试 | 本目录全部 `TC-*.rs`、`a11y-click-fallback`、`mcp-projection`、`mcp-session-multiplex` | CI 的 `cargo test --all-targets`；四个 `required-features` 目标由 `pr-check.yml` 按特性逐目标执行 |
 | 真实桌面运行验收 | 设计仓 `TC-uat-01` ~ `TC-uat-08` | 部署后从真实 UI／CLI／API 入口逐项取证；不要求实现仓载体 |
 
 `a11y-click-fallback` 不是任何设计用例的执行形式：它承载 AC-54／AC-55 的点按
 降级契约分支（C-074／C-103），属于可隔离集成测试，不得被当作 `TC-uat-04` 的
 证据。`TC-uat-*` 依赖真实桌面会话、输入、截图与读屏，只由运行验收承载，不用
 夹具或假环境替代。
+
+MCP 会话的两个目标按职责命名：`mcp-projection`（设计用例 TC-mcp-01）与
+`mcp-session-multiplex`（设计用例 TC-mcp-02）。编号只保留在文件头的追溯注释与
+`docs/dev/feature-map.md` 的引用里，目标名与运行命令不再承载编号。
 
 测试函数命名：新增或修改的测试用不带编号的逻辑名，前段写场景、后段写可观察的
 预期结果，断言必须证明命名承诺的结果。分段用单下划线连接——Rust 的
