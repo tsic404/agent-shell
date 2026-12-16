@@ -7,6 +7,7 @@
 //! 按 id 表完全隔离。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use zbus::{Connection, Proxy};
 use crate::error::{KWinError, Result};
 use crate::scripts::ScriptTemplate;
 use crate::scripts::RESPONSE_IFACE;
+use crate::scripts::RESPONSE_NAME_TOKEN;
 use crate::scripts::RESPONSE_PATH;
 use crate::scripts::RESPONSE_SERVICE;
 
@@ -37,8 +39,19 @@ pub const SCRIPTING_SERVICE: &str = "org.kde.KWin";
 /// Scripting 对象路径（`loadScript`/`unloadScript` 等接口所在）。
 pub const SCRIPTING_PATH: &str = "/Scripting";
 
-/// 响应服务总线名。
-pub const RESPONSE_BUS_NAME: &str = RESPONSE_SERVICE;
+/// 每个桥接实例的响应服务总线名序号：与 pid 组合，跨进程与进程内均唯一。
+static RESPONSE_NAME_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// 本实例唯一的响应服务总线名。
+///
+/// 固定名（`com.agent_shell.Response`）被同机另一个 daemon 排队/占用后，
+/// KWin 脚本的 callDBus 会落到别人的响应服务；本实例的每次脚本查询都只能
+/// 等到 SCRIPT_TIMEOUT。瞬态 daemon 或重叠重启会让这种情况自然发生，
+/// 所以名字必须每实例唯一。
+fn instance_response_bus_name() -> String {
+    let seq = RESPONSE_NAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{RESPONSE_SERVICE}.p{}.i{seq}", std::process::id())
+}
 
 /// 探测 Scripting 桥接可用性：对 `/Scripting` 做一次 introspect 并检查
 /// `org.kde.kwin.Scripting` 接口是否出现。
@@ -343,6 +356,8 @@ pub(crate) enum RegistrationOutcome {
 pub struct KWinBridge {
     /// session bus 连接（Scripting 调用与响应服务共用，保活句柄）。
     conn: Connection,
+    /// 本实例申请的唯一响应服务总线名（见 [`instance_response_bus_name`]）。
+    response_bus_name: String,
     /// 按请求 id 的回传路由表。
     router: SharedRouter,
     /// 事件推送接收端（subscribe 时取走；Some=未订阅）。
@@ -359,10 +374,10 @@ pub struct KWinBridge {
 }
 
 impl KWinBridge {
-    /// 建桥：连接 session bus 并注册 `com.agent_shell.Response` 响应服务，
+    /// 建桥：连接 session bus 并注册本实例唯一的响应服务总线名，
     /// 同时创建**独立**的事件去重句柄。
     ///
-    /// 总线不可达或服务名被占即失败——补充通道整体不可用时上层应报
+    /// 总线不可达即失败——补充通道整体不可用时上层应报
     /// BackendUnavailable（Wayland 协议通道不受影响）。
     ///
     /// 每次调用都新建去重句柄，不保证跨重建去重；组件级装配（`KWinCompositor`）
@@ -397,6 +412,7 @@ impl KWinBridge {
     /// 基于既有连接建桥，注入组件级共享去重句柄（组件级装配路径；与
     /// [`connect_with_dedup`] 同语义，仅连接来源不同）。
     pub(crate) async fn with_dedup(conn: Connection, dedup: EventDeduperHandle) -> Result<Self> {
+        let response_bus_name = instance_response_bus_name();
         let router = Arc::new(Mutex::new(ResponseRouter::default()));
         // 事件推送队列：event_monitor.js 的每次 sendResult 进这里，
         // 不进按 id 路由表（事件没有请求 id，见 🔴1）。接收端由桥接持有，
@@ -421,16 +437,17 @@ impl KWinBridge {
             .await
             .map_err(|e| KWinError::Scripting(format!("serve_at: {e}")))?;
         use zbus::names::WellKnownName;
-        let bus_name = WellKnownName::try_from(RESPONSE_BUS_NAME.to_string())
+        let bus_name = WellKnownName::try_from(response_bus_name.clone())
             .map_err(|e| KWinError::Scripting(format!("invalid bus name: {e}")))?;
         if let Err(e) = conn.request_name(bus_name).await {
             return Err(KWinError::Scripting(format!(
-                "claim {RESPONSE_BUS_NAME}: {e}"
+                "claim {response_bus_name}: {e}"
             )));
         }
 
         Ok(Self {
             conn,
+            response_bus_name,
             router,
             event_rx: Mutex::new(Some(event_rx)),
             registration,
@@ -447,6 +464,12 @@ impl KWinBridge {
     /// 底层连接（版本探测等复用）。
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// 本实例的响应服务总线名（测试与诊断用）。
+    #[cfg(test)]
+    pub(crate) fn response_bus_name(&self) -> &str {
+        &self.response_bus_name
     }
 
     /// 执行一段**完整**的 KWin JS 脚本文本，等待其 callDBus 回传并返回 JSON。
@@ -468,8 +491,19 @@ impl KWinBridge {
         args: &[(&str, Value)],
     ) -> Result<Value> {
         let name = tpl.file_name();
-        let js = tpl.render(v6, args)?;
+        let js = self.render_script(tpl, v6, args)?;
         self.run_script(name, v6, &js).await
+    }
+
+    /// 渲染模板并注入本实例的唯一响应服务总线名。
+    pub(crate) fn render_script(
+        &self,
+        tpl: ScriptTemplate,
+        v6: bool,
+        args: &[(&str, Value)],
+    ) -> Result<String> {
+        let js = tpl.render(v6, args)?;
+        Ok(js.replace(RESPONSE_NAME_TOKEN, &self.response_bus_name))
     }
 
     /// 执行脚本并返回原始 JSON 字符串（不做解析）。
@@ -483,7 +517,9 @@ impl KWinBridge {
         // 回传，响应服务按 id 路由——并发查询互不消费对方回传（🔴1）。
         let req_id = Uuid::new_v4().to_string();
         let rx = self.router.lock().await.register(req_id.clone());
-        let wrapped = js.replace(crate::scripts::REQ_ID_TOKEN, &req_id);
+        let wrapped = js
+            .replace(crate::scripts::REQ_ID_TOKEN, &req_id)
+            .replace(RESPONSE_NAME_TOKEN, &self.response_bus_name);
 
         // KWin 只从磁盘读脚本：落盘临时文件，run 结束后删除。
         // pluginName 用本次请求 UUID——KWin 对已加载的同名插件返回 -1 哨兵，
@@ -1254,9 +1290,17 @@ pub(crate) mod tests {
             let js = std::fs::read_to_string(&path)
                 .map_err(|e| zbus::fdo::Error::Failed(format!("read staged script: {e}")))?;
             let req = extract_req_id(&js);
-            let proxy = Proxy::new(&self.conn, RESPONSE_SERVICE, RESPONSE_PATH, RESPONSE_IFACE)
-                .await
-                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            let response_name = extract_response_name(&js).ok_or_else(|| {
+                zbus::fdo::Error::Failed("staged script has no callDBus response name".into())
+            })?;
+            let proxy = Proxy::new(
+                &self.conn,
+                response_name.as_str(),
+                RESPONSE_PATH,
+                RESPONSE_IFACE,
+            )
+            .await
+            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
             for push in pushes {
                 proxy
                     .call_method("sendResult", &(push,))
@@ -1297,6 +1341,14 @@ pub(crate) mod tests {
 
     fn extract_req_id(js: &str) -> Option<String> {
         let marker = "req: \"";
+        let start = js.find(marker)? + marker.len();
+        let rest = &js[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    fn extract_response_name(js: &str) -> Option<String> {
+        let marker = "callDBus(\"";
         let start = js.find(marker)? + marker.len();
         let rest = &js[start..];
         let end = rest.find('"')?;
@@ -1939,6 +1991,31 @@ pub(crate) mod tests {
         assert!(plugin.starts_with("agent_shell-"), "got {plugin}");
     }
 
+    /// 同一 session bus 上两个桥接实例必须各自拿到唯一的响应服务名并各自
+    /// 收到自己的脚本回传：固定名会让第二个实例排队、脚本回传到第一个实例
+    /// 后无人认领，查询只能等到超时（AC-121 观察到的 5s 窗口）。
+    #[tokio::test]
+    async fn concurrent_bridges_roundtrip_their_own_script_results() {
+        let bus = TestBus::start().await;
+        let fake = spawn_fake_scripting(&bus.connect().await).await;
+        let first = bridge_on(&bus).await;
+        let second = bridge_on(&bus).await;
+        assert_ne!(first.response_bus_name(), second.response_bus_name());
+
+        fake.push_result(serde_json::json!([{ "id": "w1" }]));
+        fake.push_result(serde_json::json!([{ "id": "w2" }]));
+        let a = first
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect("first bridge roundtrip");
+        let b = second
+            .run_template(ScriptTemplate::ListWindows, true, &[])
+            .await
+            .expect("second bridge roundtrip");
+        assert_eq!(a, serde_json::json!([{ "id": "w1" }]));
+        assert_eq!(b, serde_json::json!([{ "id": "w2" }]));
+    }
+
     #[tokio::test]
     async fn run_script_returns_raw_result_value() {
         let bus = TestBus::start().await;
@@ -1947,8 +2024,12 @@ pub(crate) mod tests {
         fake.push_result(serde_json::json!({ "ok": true }));
 
         let js = format!(
-            "var payload = {{ req: \"{}\" }};",
-            crate::scripts::REQ_ID_TOKEN
+            "callDBus(\"{}\", \"{}\", \"{}\", \"{}\", JSON.stringify({{ req: \"{}\" }}));",
+            RESPONSE_NAME_TOKEN,
+            RESPONSE_PATH,
+            RESPONSE_IFACE,
+            crate::scripts::RESPONSE_METHOD,
+            crate::scripts::REQ_ID_TOKEN,
         );
         let got = bridge
             .run_script("inline.js", true, &js)
