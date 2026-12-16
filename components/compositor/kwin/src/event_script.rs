@@ -65,7 +65,7 @@ impl EventScriptHandle {
 ///
 /// 幂等：已有运行中的实例先停止再启动（handle 换新）。
 pub async fn ensure_event_script(bridge: &KWinBridge, v6: bool) -> Result<EventScriptHandle> {
-    let js = ScriptTemplate::EventMonitor.render(v6, &[])?;
+    let js = bridge.render_script(ScriptTemplate::EventMonitor, v6, &[])?;
     start_event_script(bridge.connection(), &js, v6).await
 }
 

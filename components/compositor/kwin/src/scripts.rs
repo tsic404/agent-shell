@@ -14,7 +14,11 @@ use crate::error::KWinError;
 use crate::error::Result;
 use serde_json::Value;
 
-/// callDBus 回传目标常量（agent-shell 注册的临时响应服务，§7.3 策略 B）。
+/// callDBus 回传目标的总线名基名。
+///
+/// 每个 daemon 实例实际申请的是带唯一后缀的名字（见 `KWinBridge`），脚本模板
+/// 只持有基名与占位符——固定名会被同机另一个 daemon（瞬态实例或重启重叠）
+/// 排队/占用，脚本回传落到别人的响应服务，本实例所有脚本查询都会等到超时。
 pub const RESPONSE_SERVICE: &str = "com.agent_shell.Response";
 /// 响应服务对象路径。
 pub const RESPONSE_PATH: &str = "/com/agent_shell/response";
@@ -28,18 +32,20 @@ pub const RESPONSE_METHOD: &str = "sendResult";
 /// 回传 payload 统一为 `{"req": "<id>", "result": <expr>}`——响应服务按
 /// req 路由到对应等待者，并发查询互不串扰（🔴1）。
 pub const REQ_ID_TOKEN: &str = "__AGENT_SHELL_REQ_ID__";
+/// 响应服务总线名占位符：渲染后由 `KWinBridge` 替换为本实例的唯一名。
+pub const RESPONSE_NAME_TOKEN: &str = "__AGENT_SHELL_RESPONSE_NAME__";
 
 /// 脚本尾部：把结果序列化后带请求 id 经 callDBus 回传。
 ///
 /// 统一 `JSON.stringify`——KWin 5 的 callDBus 不支持直接传 JS 对象。
-/// payload 形如 `{"req": <token→UUID>, "result": <expr>}`；REQ_ID_TOKEN
-/// 由 `KWinBridge::run_script_raw` 替换为真实 UUID，响应服务据此路由
-/// 到对应等待者（并发查询互不串扰）。
+/// payload 形如 `{"req": <token→UUID>, "result": <expr>}`；REQ_ID_TOKEN 与
+/// RESPONSE_NAME_TOKEN 由 `KWinBridge::run_script_raw` 替换为真实值，响应服务
+/// 据此路由到对应等待者（并发查询互不串扰）。
 fn send_result(expr: &str) -> String {
     format!(
         "callDBus(\"{service}\", \"{path}\", \"{iface}\", \"{method}\", \
          JSON.stringify({{ req: \"{token}\", result: {expr} }}));",
-        service = RESPONSE_SERVICE,
+        service = RESPONSE_NAME_TOKEN,
         path = RESPONSE_PATH,
         iface = RESPONSE_IFACE,
         method = RESPONSE_METHOD,
@@ -50,13 +56,14 @@ fn send_result(expr: &str) -> String {
 /// 长驻事件脚本专用推送尾部：回传**不带 `req` 字段**的裸 JSON。
 ///
 /// 「有 req 即一次性查询、无 req 即事件推送」的分界由此单一来源保证：
-/// EventMonitor 模板只经此函数推送，不触碰 REQ_ID_TOKEN，因此不需要
-/// token 替换即可被 ResponseService 正确分流到事件队列。
+/// EventMonitor 模板只经此函数推送，不触碰 REQ_ID_TOKEN，因此不需要请求 id
+/// 替换即可被 ResponseService 正确分流到事件队列；总线名仍由
+/// [`RESPONSE_NAME_TOKEN`] 注入本实例的唯一名。
 pub fn push_event(expr: &str) -> String {
     format!(
         "callDBus(\"{service}\", \"{path}\", \"{iface}\", \"{method}\", \
          JSON.stringify({expr}));",
-        service = RESPONSE_SERVICE,
+        service = RESPONSE_NAME_TOKEN,
         path = RESPONSE_PATH,
         iface = RESPONSE_IFACE,
         method = RESPONSE_METHOD,
@@ -1028,13 +1035,14 @@ mod tests {
     #[test]
     fn result_pushes_carry_contract_and_events_omit_req() {
         let result = send_result("x");
-        assert!(result.contains(RESPONSE_SERVICE));
+        assert!(result.contains(RESPONSE_NAME_TOKEN));
         assert!(result.contains(RESPONSE_PATH));
         assert!(result.contains(RESPONSE_IFACE));
         assert!(result.contains(RESPONSE_METHOD));
         assert!(result.contains(&format!("req: \"{REQ_ID_TOKEN}\"")));
 
         let event = push_event("{ event: \"x\" }");
+        assert!(event.contains(RESPONSE_NAME_TOKEN));
         assert!(event.contains(RESPONSE_METHOD));
         assert!(!event.contains("req:"));
     }
