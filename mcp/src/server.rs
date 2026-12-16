@@ -6,38 +6,41 @@
 //! MCP 进程同时只保持一条连接，复用于每次工具调用。
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agent_shell_rpc::{method, RpcErrorCode};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ClientRequest, ContentBlock,
+    JsonRpcMessage, ListToolsResult, PaginatedRequestParams, RequestId, ServerCapabilities,
+    ServerInfo, Tool,
 };
-use rmcp::service::{serve_server, RequestContext, RoleServer};
-use rmcp::transport::stdio;
+use rmcp::service::{serve_server, RequestContext, RoleServer, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::transport::{stdio, IntoTransport, Transport};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, watch, Mutex};
+use tokio::time::Instant;
 use tracing::{error, info};
 
-/// 单次请求的上限：端点连接（含对端不响应）与首个应答行各用同一上限。
-///
-/// 连接也受同一上限约束——调用方持着连接锁，端点卡住时不得让后续调用整体无响应。
+/// 单次请求的上限：MCP 状态调用与其它工具的每条服务请求共用同一上限（C-154）。
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `screenshot` 调用对 daemon 的 RPC 余量：与 CLI `SCREENSHOT_RPC_MARGIN` 同口径，
-/// 覆盖静默探测与进程往返。确认等待本身由工具的 `wait` 入参决定——门户授权界面
-/// 需要用户点按，缺省 3s 不足以完成确认（KDE 6.8 的 Allow 按钮）。
+/// `screenshot` 调用对 daemon 的 RPC 余量：确认等待本身由工具的 `wait` 入参
+/// 决定，这 2 秒是整个调用的传输与处理余量（C-162 第 1 条）。门户授权界面
+/// 需要用户点按，缺省 3s 只够静默路径。
 const SCREENSHOT_RPC_MARGIN: Duration = Duration::from_secs(2);
 
 /// 默认入口探测随包常驻端点的连接上限：不可达/无监听即回退瞬态，不把端点
-/// 故障拖成一次工具调用的 10 秒超时。
+/// 故障拖成一次工具调用的整条预算。
 const RESIDENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 连上之后的应答判定上限：一次 `daemon.ping` 往返。监听方可能接受连接
@@ -48,18 +51,105 @@ const RESIDENT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// 就是根因（如单实例锁竞争的 `daemon already running`），不得丢弃。
 const STDERR_TAIL_CAP: usize = 64 * 1024;
 
+/// 连接收尾期拒绝新调用时的说明前缀（C-162 第 3 条末段）。
+const CLOSING_PREFIX: &str = "连接收尾中";
+
+/// MCP 入口的收包台账：传输层在 `receive()` 交出工具请求的那一刻记账，`call_tool`
+/// 按 MCP 请求标识取用。预算必须从真正收包起算——rmcp 从取包到 handler 首次
+/// 被调度的延迟属于调用已用掉的时间（C-162 第 1 条）。
+///
+/// 条目只由消费它的 `call_tool` 移除，传输结束时整表清空：按时间清理会在
+/// handler 尚未被调度时丢掉时间戳，让旧调用改用新预算（C-162 第 1 条）。
+/// 只记 `tools/call`：其余请求没有工具预算，不会留下永不消费的条目。
+type Receipts = Arc<StdMutex<HashMap<RequestId, Instant>>>;
+
+/// 记录收包时刻的传输层包装：rmcp 只把消息交给服务循环，不暴露收包时间，
+/// 因此在 `Transport::receive` 返回处记账（C-162 第 1 条）。
+struct ReceiptTransport<T> {
+    inner: T,
+    receipts: Receipts,
+}
+
+impl<T> Transport<RoleServer> for ReceiptTransport<T>
+where
+    T: Transport<RoleServer>,
+{
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleServer>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.inner.send(item)
+    }
+
+    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleServer>>> + Send {
+        let inner = &mut self.inner;
+        let receipts = Arc::clone(&self.receipts);
+        async move {
+            let message: Option<RxJsonRpcMessage<RoleServer>> = inner.receive().await;
+            match message.as_ref() {
+                Some(message) => {
+                    if let Some(id) = tools_call_id(message) {
+                        record_receipt(&receipts, id, Instant::now());
+                    }
+                }
+                // 会话结束：不再有 handler 会消费台账，整表清空，不留给下一会话。
+                None => receipts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear(),
+            }
+            message
+        }
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        self.inner.close()
+    }
+}
+
+#[cfg(test)]
+/// 一条入站消息若是请求，返回它的 MCP 请求标识（应答与通知不参与预算）。
+fn request_id_of(message: &RxJsonRpcMessage<RoleServer>) -> Option<RequestId> {
+    match message {
+        JsonRpcMessage::Request(request) => Some(request.id.clone()),
+        _ => None,
+    }
+}
+
+/// 一条入站消息若是 `tools/call` 请求，返回它的 MCP 请求标识；只有工具调用
+/// 有工具预算，其余请求不记账。
+fn tools_call_id(message: &RxJsonRpcMessage<RoleServer>) -> Option<RequestId> {
+    match message {
+        JsonRpcMessage::Request(request)
+            if matches!(request.request, ClientRequest::CallToolRequest(_)) =>
+        {
+            Some(request.id.clone())
+        }
+        _ => None,
+    }
+}
+
+fn record_receipt(receipts: &Receipts, id: RequestId, received: Instant) {
+    receipts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, received);
+}
+
 /// 工具调用的失败来源，决定错误码归属。
 ///
-/// 远程方法错误保留 daemon 给出的错误码（C-013 投影不变量）；连接层失败没有
-/// 远程码，按项目段取值——daemon 未运行/派生失败取 1001，已连接却无响应的
-/// 后端失败取 1005。两者都不得退化成裸 `timeout`。
-#[derive(Debug)]
+/// 远程方法错误保留 daemon 给出的错误码（C-013 投影不变量）；已建连接的失败
+/// 没有远程码，按项目段取值——服务不可用 1001、后端失败 1005。本地失败（入参
+/// 校验、目标解析）在 MCP 入口即终止，取 `-32602`（C-162 第 1 条末段）。
+#[derive(Clone, Debug)]
 enum CallError {
     /// daemon 返回的 JSON-RPC 错误（项目码或规范码）。
     Rpc { code: i32, message: String },
     /// 传输不可用（派生/连接失败、进程提前退出、无响应）。
     Transport { code: i32, message: String },
-    /// 未经远程方法的本地失败（未知工具、入参适配）。
+    /// 未经远程方法的本地失败（未知工具、入参适配、目标解析）。
     Local(String),
 }
 
@@ -75,301 +165,1222 @@ impl CallError {
         Self::Local(message.into())
     }
 
+    #[cfg(test)]
     fn is_transport(&self) -> bool {
         matches!(self, Self::Transport { .. })
     }
 
-    /// MCP 错误内容行：带码的失败保持 `RPC error <code>: <message>` 形状。
+    /// MCP 错误内容行：`RPC error <code>: <message>`（C-162 第 1 条末段）。
     fn render(&self) -> String {
         match self {
             Self::Rpc { code, message } | Self::Transport { code, message } => {
                 format!("RPC error {code}: {message}")
             }
-            Self::Local(message) => message.clone(),
+            Self::Local(message) => {
+                format!(
+                    "RPC error {}: {message}",
+                    RpcErrorCode::InvalidParams as i32
+                )
+            }
         }
     }
 }
 
-/// daemon 传输：显式端点上的常驻实例，或派生的瞬态子进程。
-struct DaemonConnection {
-    /// 派生形态的子进程；显式端点形态为 None（daemon 不由本进程拉起）。
-    child: Option<Child>,
-    stdin: Box<dyn AsyncWrite + Unpin + Send>,
-    reader: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
-    /// 派生形态的 stderr 尾部；显式端点形态无 stderr 管道。
-    stderr_tail: Option<Arc<Mutex<VecDeque<u8>>>>,
+/// 一次调用的预算：自 MCP 入口收到完整请求起算，覆盖排队、建连、等待写入
+/// 资格、写入与收取应答；阶段切换不重置死线（C-162 第 1 条）。
+#[derive(Clone, Copy, Debug)]
+struct Budget {
+    deadline: Instant,
+    total: Duration,
+}
+
+impl Budget {
+    fn starting_now(total: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + total,
+            total,
+        }
+    }
+
+    fn from_receipt(received: Instant, total: Duration) -> Self {
+        Self {
+            deadline: received + total,
+            total,
+        }
+    }
+
+    /// 收窄到一个子阶段的独立上限：首次接入的探测不借用整条调用预算。
+    fn capped(self, limit: Duration) -> Self {
+        Self {
+            deadline: (Instant::now() + limit).min(self.deadline),
+            ..self
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    fn seconds(&self) -> f32 {
+        self.total.as_secs_f32()
+    }
+}
+
+/// 按死线推进一个阶段：死线先于阶段结果裁决——即使被等待的操作已经就绪，
+/// 过期调用也不得再写入、建连或结清（C-162 第 1、2 条）。
+async fn before_deadline<F: Future>(deadline: Instant, future: F) -> Option<F::Output> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let mut future = std::pin::pin!(future);
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(deadline) => None,
+        output = &mut future => Some(output),
+    }
+}
+
+/// 连接级终止原因：决定在途调用与后续调用各自的错误码与文案（C-162 第 3、4 条）。
+#[derive(Debug)]
+enum RetireReason {
+    /// 对端结束连接：EOF 或派生进程退出（1001）。
+    Closed(String),
+    /// 已建连接的读写故障（1001）。
+    Io(String),
+    /// 应答违反 JSON-RPC 2.0 或应答归属（1005）。
+    Protocol(String),
+    /// 写半帧后耗尽预算，流上的帧已失步（1005）。
+    FrameDesync(String),
+}
+
+impl RetireReason {
+    /// 在途调用得到的结论。
+    fn in_flight(&self) -> CallError {
+        match self {
+            Self::Closed(detail) | Self::Io(detail) => {
+                CallError::transport(RpcErrorCode::DaemonUnavailable, detail.clone())
+            }
+            Self::Protocol(detail) | Self::FrameDesync(detail) => {
+                CallError::transport(RpcErrorCode::BackendError, detail.clone())
+            }
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Closed(detail)
+            | Self::Io(detail)
+            | Self::Protocol(detail)
+            | Self::FrameDesync(detail) => detail,
+        }
+    }
+}
+
+/// 一条在途调用：终态判定需要死线、是否已完整发送和截止后的说明。
+struct Pending {
+    tx: oneshot::Sender<Result<Value, CallError>>,
+    /// 本调用的截止时刻：应答按**收包时刻**与它比较（第 2、3 条）。
+    deadline: Instant,
+    /// 整帧已完整写入：只有这种标识才能被应答结清（第 2、4 条）。
+    sent: bool,
+    /// 截止后的说明：迟到应答与自身超时给出同一条错误。
+    timeout: CallError,
+}
+
+/// 单条连接的调用账本：在途调用与已放弃标识互斥，共用一把锁保证终态判定原子
+/// （C-162 第 2 条）。
+#[derive(Default)]
+struct Calls {
     next_id: u64,
+    pending: HashMap<u64, Pending>,
+    abandoned: HashSet<u64>,
+}
+
+/// 一条到服务的连接：写入串行、应答按服务侧 `id` 乱序归属（C-162 第 2–4 条）。
+struct Connection {
     /// 诊断用的端点描述：错误信息必须指认本连接连到哪。
     endpoint: String,
+    /// 派生形态为 true：错误文案带上单实例锁提示。
+    spawned: bool,
+    /// 派生形态的子进程；退役时终止并等待退出（瞬态替换的前置条件）。
+    child: Mutex<Option<Child>>,
+    /// 派生形态的 stderr 尾部；显式端点形态无 stderr 管道。
+    stderr_tail: Option<Arc<Mutex<VecDeque<u8>>>>,
+    /// 写半：同一时刻只有一条调用在写，写入资格即这把锁的排队。
+    writer: Mutex<Option<Box<dyn AsyncWrite + Unpin + Send>>>,
+    calls: StdMutex<Calls>,
+    /// 连接级终止（一次性）：Some 后禁止新写入、唤醒所有等待者。
+    closed: watch::Sender<Option<Arc<RetireReason>>>,
+    /// 读写两侧与派生子进程都结束后置 true：替代连接的前置条件（第 5 条）。
+    sides: watch::Sender<bool>,
+    read_closed: AtomicBool,
+    write_closed: AtomicBool,
+    child_gone: AtomicBool,
 }
 
-impl DaemonConnection {
-    /// 建立连接：显式端点优先，否则派生瞬态 daemon。
-    async fn connect() -> Result<Self, CallError> {
-        match socket_endpoint() {
-            Some(path) => Self::connect_socket(&path).await,
-            None => Self::connect_default().await,
-        }
-    }
-
-    /// 默认入口：随包常驻端点可应答时复用它，否则派生瞬态（ADR-017）。
-    /// 对端凭据不可接受必须报错，不回退——否则会把工具负载交给冒充端点的人。
-    ///
-    /// 「可应答」是一次短超时的 `daemon.ping` 往返：同 uid 的监听方可能接受
-    /// 连接却从不读写，只连上会把业务请求拖到整条调用预算耗尽。ping 在
-    /// daemon 侧不取状态锁，长命令占锁期间仍立即应答。
-    async fn connect_default() -> Result<Self, CallError> {
-        let resident = agent_shell_rpc::endpoint::resident_socket_path();
-        Self::connect_default_at(resident.as_deref()).await
-    }
-
-    /// [`Self::connect_default`] 的显式路径形态（测试可注入端点）。
-    async fn connect_default_at(resident: Option<&Path>) -> Result<Self, CallError> {
-        if let Some(path) = resident {
-            match Self::connect_socket_with_timeout(path, RESIDENT_CONNECT_TIMEOUT).await {
-                Ok(mut conn) => {
-                    if conn.probe(RESIDENT_PROBE_TIMEOUT).await {
-                        return Ok(conn);
-                    }
-                }
-                Err(error)
-                    if error
-                        .render()
-                        .contains(agent_shell_rpc::endpoint::PEER_REJECT_PREFIX) =>
-                {
-                    return Err(error);
-                }
-                Err(_) => {}
-            }
-        }
-        Self::connect_spawned().await
-    }
-
-    /// 常驻端点的可应答判定：一次短超时、无副作用的 `daemon.ping` 往返。
-    ///
-    /// 只要求「有匹配请求的应答」：旧版 daemon 对未知方法回的 MethodNotFound
-    /// 同样是应答，不得因此判为不可用。
-    async fn probe(&mut self, timeout: Duration) -> bool {
-        match tokio::time::timeout(timeout, self.call(method::DAEMON_PING, Value::Null)).await {
-            Ok(Ok(_)) | Ok(Err(CallError::Rpc { .. })) => true,
-            Ok(Err(_)) | Err(_) => false,
-        }
-    }
-
-    /// 直连显式端点。连不上不回退派生：端点由操作方指定，回退会把「常驻实例
-    /// 没起来」伪装成一次成功的临时实例调用。
-    async fn connect_socket(path: &Path) -> Result<Self, CallError> {
-        Self::connect_socket_with_timeout(path, RESPONSE_TIMEOUT).await
-    }
-
-    async fn connect_socket_with_timeout(
-        path: &Path,
-        timeout: Duration,
-    ) -> Result<Self, CallError> {
-        let unavailable =
-            |detail: String| CallError::transport(RpcErrorCode::DaemonUnavailable, detail);
-        // tokio 的 connect 是「非阻塞 connect + 等可写」：backlog 满或端点进程被
-        // SIGSTOP 时永不就绪。调用方持着连接锁，不设上限就会让此后每次 tools/call
-        // 整体无响应且没有错误行——上限与应答死线同值，超时按 1001 显式失败。
-        let stream = tokio::time::timeout(timeout, UnixStream::connect(path))
-            .await
-            .map_err(|_| {
-                unavailable(format!(
-                    "cannot connect to daemon socket {} within {}s (AGENT_SHELL_SOCKET names \
-                     the resident endpoint; drop it to auto-spawn a transient daemon)",
-                    path.display(),
-                    timeout.as_secs_f32()
-                ))
-            })?
-            .map_err(|e| {
-                unavailable(format!(
-                    "cannot connect to daemon socket {}: {e} (AGENT_SHELL_SOCKET names the \
-                     resident endpoint; drop it to auto-spawn a transient daemon)",
-                    path.display()
-                ))
-            })?;
-        let peer = stream.peer_cred().map_err(|e| {
-            unavailable(format!(
-                "{} {}: cannot read peer credentials: {e}",
-                agent_shell_rpc::endpoint::PEER_REJECT_PREFIX,
-                path.display()
-            ))
-        })?;
-        agent_shell_rpc::endpoint::verify_peer_uid(
-            path,
-            peer.uid(),
-            agent_shell_rpc::endpoint::current_uid(),
-        )
-        .map_err(|detail| CallError::transport(RpcErrorCode::DaemonUnavailable, detail))?;
-        let (read, write) = stream.into_split();
-        Ok(Self {
-            child: None,
-            stdin: Box::new(write),
-            reader: BufReader::new(Box::new(read)),
-            stderr_tail: None,
-            next_id: 1,
-            endpoint: format!("socket {}", path.display()),
-        })
-    }
-
-    /// 自动激活：派生瞬态 daemon（stdio 承载 JSON-RPC），stderr 收尾部供诊断。
-    async fn connect_spawned() -> Result<Self, CallError> {
-        let unavailable =
-            |detail: String| CallError::transport(RpcErrorCode::DaemonUnavailable, detail);
-        let bin = find_daemon_binary().map_err(unavailable)?;
-        let mut child = Command::new(&bin)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| unavailable(format!("spawn {bin}: {e}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| unavailable(format!("{bin} has no stdin")))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| unavailable(format!("{bin} has no stdout")))?;
-        let stderr_tail = child.stderr.take().map(spawn_stderr_drain);
-        Ok(Self {
-            child: Some(child),
-            stdin: Box::new(stdin),
-            reader: BufReader::new(Box::new(stdout)),
+impl Connection {
+    /// 由已建立的两侧启动：读任务按 id 归属应答，写侧共享给每次调用。
+    fn spawn(
+        endpoint: String,
+        spawned: bool,
+        child: Option<Child>,
+        stderr_tail: Option<Arc<Mutex<VecDeque<u8>>>>,
+        read: Box<dyn AsyncRead + Unpin + Send>,
+        write: Box<dyn AsyncWrite + Unpin + Send>,
+    ) -> Arc<Self> {
+        let child_gone = child.is_none();
+        let (closed, _) = watch::channel(None);
+        let (sides, _) = watch::channel(false);
+        let conn = Arc::new(Self {
+            endpoint,
+            spawned,
+            child: Mutex::new(child),
             stderr_tail,
-            next_id: 1,
-            endpoint: format!("spawned {bin}"),
-        })
+            writer: Mutex::new(Some(write)),
+            calls: StdMutex::new(Calls {
+                next_id: 1,
+                ..Calls::default()
+            }),
+            closed,
+            sides,
+            read_closed: AtomicBool::new(false),
+            write_closed: AtomicBool::new(false),
+            child_gone: AtomicBool::new(child_gone),
+        });
+        spawn_reader(Arc::clone(&conn), read);
+        conn
     }
 
-    /// 复用连接发送一条 JSON-RPC 请求并读取对应响应。
-    ///
-    /// 事件订阅生效后，daemon 会在同一 stdio 行流上推送 `events.notify`
-    /// 通知（无 `id`）。本方法循环读取并按 `id` 有无区分：通知直接跳过，
-    /// 直到拿到匹配本请求 id 的响应——避免后续任何工具调用把通知误解析
-    /// 为响应。
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
-        self.call_with_timeout(method, params, RESPONSE_TIMEOUT)
-            .await
+    fn lock_calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 带自定义应答死线的请求：截图的门户确认等待用方法自己的预算（见
-    /// [`SCREENSHOT_RPC_MARGIN`]），其它工具沿用 [`RESPONSE_TIMEOUT`]。
-    async fn call_with_timeout(
-        &mut self,
+    fn close_reason(&self) -> Option<Arc<RetireReason>> {
+        self.closed.borrow().clone()
+    }
+
+    fn is_retired(&self) -> bool {
+        self.closed.borrow().is_some()
+    }
+
+    /// 读写两侧与派生子进程都已结束：替代连接可以建立（第 5 条）。
+    fn sides_closed(&self) -> bool {
+        self.read_closed.load(Ordering::SeqCst)
+            && self.write_closed.load(Ordering::SeqCst)
+            && self.child_gone.load(Ordering::SeqCst)
+    }
+
+    /// 收尾期内的新调用：不排队、不写旧连接、不发起替代建连（第 5 条）。
+    fn closing_reject(&self) -> CallError {
+        let detail = self
+            .close_reason()
+            .map(|reason| reason.detail().to_string())
+            .unwrap_or_else(|| "the service connection is closing".to_string());
+        CallError::transport(
+            RpcErrorCode::DaemonUnavailable,
+            format!("{CLOSING_PREFIX}: {detail}"),
+        )
+    }
+
+    fn mark_write_closed(&self) {
+        self.write_closed.store(true, Ordering::SeqCst);
+        self.notify_sides();
+    }
+
+    fn notify_sides(&self) {
+        if self.sides_closed() {
+            let _ = self.sides.send(true);
+        }
+    }
+
+    async fn wait_closed(&self) {
+        if self.sides_closed() {
+            return;
+        }
+        let mut sides = self.sides.subscribe();
+        let _ = sides.wait_for(|closed| *closed).await;
+    }
+
+    /// 终止连接：first-wins；立即结束所有在途调用，并关闭写侧与派生子进程。
+    async fn retire(&self, reason: Arc<RetireReason>) {
+        let mut first = false;
+        self.closed.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(Arc::clone(&reason));
+            first = true;
+            true
+        });
+        if !first {
+            return;
+        }
+        // 立即用该错误结束本连接全部尚未结束的调用，包括写入中与排队者。
+        let pending = {
+            let mut calls = self.lock_calls();
+            calls.abandoned.clear();
+            std::mem::take(&mut calls.pending)
+        };
+        let error = reason.in_flight();
+        for (_id, entry) in pending {
+            let _ = entry.tx.send(Err(error.clone()));
+        }
+        // 关闭写半：正在写的调用在关闭广播上中止并归还写入资格。
+        let taken = {
+            let mut guard = self.writer.lock().await;
+            guard.take()
+        };
+        drop(taken);
+        self.mark_write_closed();
+        // 派生形态：旧子进程必须退出，替代连接才能派生新的瞬态服务。
+        let child = self.child.lock().await.take();
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            self.child_gone.store(true, Ordering::SeqCst);
+            self.notify_sides();
+        }
+    }
+
+    /// 已确定连接级错误时在途调用（写入中、排队者）得到的结论：与广播给
+    /// 等待者的错误相同；`连接收尾中` 只留给收尾期到达的新调用（第 3–5 条）。
+    fn closed_in_flight(&self) -> CallError {
+        self.close_reason()
+            .map(|reason| reason.in_flight())
+            .unwrap_or_else(|| self.closing_reject())
+    }
+
+    /// 发一条请求并等它自己的应答（C-162 第 2、3 条）。
+    async fn request(
+        &self,
         method: &str,
         params: Value,
-        timeout: Duration,
+        budget: Budget,
     ) -> Result<Value, CallError> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let req = agent_shell_rpc::Request::new(id, method, params);
-        let line = req.to_line();
-        let endpoint = self.endpoint.clone();
-        let spawned = self.child.is_some();
-
-        self.stdin.write_all(line.as_bytes()).await.map_err(|e| {
-            CallError::transport(
-                RpcErrorCode::DaemonUnavailable,
-                format!("write to {endpoint}: {e}"),
-            )
-        })?;
-        self.stdin.flush().await.map_err(|e| {
-            CallError::transport(
-                RpcErrorCode::DaemonUnavailable,
-                format!("flush to {endpoint}: {e}"),
-            )
-        })?;
-
-        // 仅首个读使用死线；订阅激活期间 `events.notify` 会持续流入，每次读到
-        // 通知后重入循环即重置死线，避免后续工具调用因活跃订阅误报超时。
-        let mut first = true;
-        loop {
-            let mut buf = String::new();
-            let read = if first {
-                first = false;
-                tokio::time::timeout(timeout, self.reader.read_line(&mut buf))
-                    .await
-                    .map_err(|_| no_response_error(&endpoint, spawned, method, timeout))?
-            } else {
-                self.reader.read_line(&mut buf).await
-            }
-            .map_err(|e| {
-                CallError::transport(
-                    RpcErrorCode::BackendError,
-                    format!("read from {endpoint}: {e}"),
-                )
-            })?;
-            if read == 0 {
-                // 派生形态下 stdout 随子进程退出而关闭，EOF 即「应答前退出」；
-                // 不再另起 select 观察进程退出，避免已入管道但未成行的应答被丢弃。
-                let status = match self.child.as_mut() {
-                    Some(child) => child.try_wait().ok().flatten(),
-                    None => None,
-                };
-                return Err(closed_error(&endpoint, &self.stderr_tail, status).await);
-            }
-            let msg: Value = serde_json::from_str(&buf).map_err(|e| {
-                CallError::transport(
-                    RpcErrorCode::BackendError,
-                    format!("malformed response line from {endpoint}: {e}"),
-                )
-            })?;
-            if msg.get("id").is_none() {
-                // events.notify 通知：不属于本请求，继续等待响应。
-                continue;
-            }
-            let resp = agent_shell_rpc::Response::from_line(&buf).map_err(|e| {
-                CallError::transport(
-                    RpcErrorCode::BackendError,
-                    format!("malformed response line from {endpoint}: {e}"),
-                )
-            })?;
-            if resp.id != id {
-                return Err(CallError::transport(
-                    RpcErrorCode::BackendError,
-                    format!(
-                        "response id mismatch from {endpoint}: got {} want {}",
-                        resp.id, id
-                    ),
-                ));
-            }
-            if let Some(err) = resp.error {
-                return Err(CallError::Rpc {
-                    code: err.code,
-                    message: err.message,
-                });
-            }
-            return resp.result.ok_or_else(|| {
-                CallError::transport(
-                    RpcErrorCode::BackendError,
-                    format!("empty result from {endpoint} for {method}"),
-                )
-            });
+        let mut closed = self.closed.subscribe();
+        if closed.borrow().is_some() {
+            return Err(self.closing_reject());
+        }
+        let (id, mut rx) = self.send_frame(method, params, budget, &mut closed).await?;
+        // 应答先于计时器检查：deliver 已按收包时刻裁决过迟到，送达的就是终态。
+        let outcome = tokio::select! {
+            biased;
+            outcome = &mut rx => Some(outcome),
+            _ = tokio::time::sleep_until(budget.deadline) => None,
+        };
+        match outcome {
+            Some(Ok(outcome)) => outcome,
+            Some(Err(_)) => Err(self.closed_in_flight()),
+            None => self.expire(id, &mut rx, method, budget),
         }
     }
 
-    /// 清理关闭 daemon 子进程。
-    fn shutdown(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            // 关闭 stdin 以提示 daemon 退出；如未自行退出则 kill。
-            let _ = child.start_kill();
-            let _ = child.try_wait();
+    /// 截止时刻已到：标识仍在账本上才进入放弃状态并报本调用超时；已被读任务
+    /// 结清时用它的结论——迟到应答不会因等待者晚调度而成为成功。
+    fn expire(
+        &self,
+        id: u64,
+        rx: &mut oneshot::Receiver<Result<Value, CallError>>,
+        method: &str,
+        budget: Budget,
+    ) -> Result<Value, CallError> {
+        {
+            let mut calls = self.lock_calls();
+            if calls.pending.remove(&id).is_some() {
+                calls.abandoned.insert(id);
+                return Err(no_response_error(
+                    &self.endpoint,
+                    self.spawned,
+                    method,
+                    budget.total,
+                ));
+            }
         }
+        match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(_) => Err(no_response_error(
+                &self.endpoint,
+                self.spawned,
+                method,
+                budget.total,
+            )),
+        }
+    }
+
+    /// 等待写入资格、登记服务侧标识并写出一整帧；排队、写入与 flush 都计入
+    /// 本调用预算。登记发生在写入之前（应答不会先于写出到达），标识只有整帧
+    /// 写完后才能结清（write_once）。
+    async fn send_frame(
+        &self,
+        method: &str,
+        params: Value,
+        budget: Budget,
+        closed: &mut watch::Receiver<Option<Arc<RetireReason>>>,
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, CallError>>), CallError> {
+        let slot = tokio::select! {
+            biased;
+            _ = closed.changed() => None,
+            acquired = before_deadline(budget.deadline, self.writer.lock()) => Some(acquired),
+        };
+        let guard = match slot {
+            // 收尾中的连接：排队者取已确定的连接级错误（第 3 条）。
+            None => return Err(self.closed_in_flight()),
+            // 排队耗尽预算：立即报调用超时，且没有写出任何字节（第 1 条）。
+            Some(None) => return Err(queued_timeout(&self.endpoint, method, budget)),
+            Some(Some(guard)) => guard,
+        };
+        let (tx, rx) = oneshot::channel();
+        let timeout = no_response_error(&self.endpoint, self.spawned, method, budget.total);
+        let id = {
+            let mut calls = self.lock_calls();
+            if self.is_retired() {
+                drop(calls);
+                drop(guard);
+                return Err(self.closing_reject());
+            }
+            let id = calls.next_id;
+            calls.next_id += 1;
+            calls.pending.insert(
+                id,
+                Pending {
+                    tx,
+                    deadline: budget.deadline,
+                    sent: false,
+                    timeout,
+                },
+            );
+            id
+        };
+        let line = agent_shell_rpc::Request::new(id, method, params).to_line();
+        match self
+            .write_locked(guard, &line, budget, method, id, closed)
+            .await
+        {
+            Ok(()) => Ok((id, rx)),
+            Err(error) => {
+                self.lock_calls().pending.remove(&id);
+                Err(error)
+            }
+        }
+    }
+
+    /// 写一次 `poll_write`，并在同一把账本锁内把整帧写完的标识标记为已发送：
+    /// 对端只可能在此之后应答（第 2、4 条）。
+    fn write_once<'a>(
+        &'a self,
+        writer: &'a mut (dyn AsyncWrite + Unpin + Send),
+        bytes: &'a [u8],
+        written_so_far: usize,
+        total: usize,
+        id: u64,
+    ) -> impl Future<Output = std::io::Result<usize>> + 'a {
+        std::future::poll_fn(move |cx| {
+            let mut calls = self.lock_calls();
+            let n = match Pin::new(&mut *writer).poll_write(cx, bytes) {
+                std::task::Poll::Ready(result) => result?,
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            };
+            if written_so_far + n == total {
+                if let Some(entry) = calls.pending.get_mut(&id) {
+                    entry.sent = true;
+                }
+            }
+            std::task::Poll::Ready(Ok(n))
+        })
+    }
+
+    async fn write_locked(
+        &self,
+        mut guard: tokio::sync::MutexGuard<'_, Option<Box<dyn AsyncWrite + Unpin + Send>>>,
+        line: &str,
+        budget: Budget,
+        method: &str,
+        id: u64,
+        closed: &mut watch::Receiver<Option<Arc<RetireReason>>>,
+    ) -> Result<(), CallError> {
+        if let Some(reason) = self.close_reason() {
+            drop(guard);
+            return Err(reason.in_flight());
+        }
+        let Some(mut writer) = guard.take() else {
+            drop(guard);
+            return Err(self.closing_reject());
+        };
+        let bytes = line.as_bytes();
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let step = tokio::select! {
+                biased;
+                _ = closed.changed() => None,
+                step = before_deadline(
+                    budget.deadline,
+                    self.write_once(&mut *writer, &bytes[written..], written, bytes.len(), id),
+                ) => Some(step),
+            };
+            let Some(step) = step else {
+                // 连接已退役：不再写旧连接，写入中的调用取已确定的原因（第 3 条）。
+                drop(writer);
+                self.mark_write_closed();
+                drop(guard);
+                return Err(self.closed_in_flight());
+            };
+            match step {
+                // 死线到：零字节保连接，半帧失步退役（第 3 条）。
+                None => {
+                    if written == 0 {
+                        // 已取得健康连接但未写出任何字节：仅本调用超时，连接继续可用。
+                        *guard = Some(writer);
+                        drop(guard);
+                        return Err(CallError::transport(
+                            RpcErrorCode::BackendError,
+                            format!(
+                                "no response from {} for {method}: the {}s budget expired before any byte was written",
+                                self.endpoint,
+                                budget.seconds()
+                            ),
+                        ));
+                    }
+                    // 半帧已进入流：以帧失步（1005）终止连接，防止与下一请求拼接。
+                    let reason = Arc::new(RetireReason::FrameDesync(format!(
+                        "write frame desync on {} for {method}: {written} of {} bytes written before the {}s budget expired",
+                        self.endpoint,
+                        bytes.len(),
+                        budget.seconds()
+                    )));
+                    drop(writer);
+                    self.mark_write_closed();
+                    drop(guard);
+                    self.retire(reason.clone()).await;
+                    return Err(reason.in_flight());
+                }
+                Some(Ok(0)) => {
+                    let reason = Arc::new(RetireReason::Io(format!(
+                        "write to {}: the peer closed the write side",
+                        self.endpoint
+                    )));
+                    drop(writer);
+                    self.mark_write_closed();
+                    drop(guard);
+                    self.retire(reason.clone()).await;
+                    return Err(reason.in_flight());
+                }
+                Some(Ok(n)) => written += n,
+                Some(Err(e)) => {
+                    let reason =
+                        Arc::new(RetireReason::Io(format!("write to {}: {e}", self.endpoint)));
+                    drop(writer);
+                    self.mark_write_closed();
+                    drop(guard);
+                    self.retire(reason.clone()).await;
+                    return Err(reason.in_flight());
+                }
+            }
+        }
+        let flushed = tokio::select! {
+            biased;
+            _ = closed.changed() => None,
+            flushed = before_deadline(budget.deadline, writer.flush()) => Some(flushed),
+        };
+        match flushed {
+            None => {
+                drop(writer);
+                self.mark_write_closed();
+                drop(guard);
+                Err(self.closed_in_flight())
+            }
+            Some(Some(Ok(()))) => {
+                *guard = Some(writer);
+                drop(guard);
+                Ok(())
+            }
+            Some(Some(Err(e))) => {
+                let reason = Arc::new(RetireReason::Io(format!("flush to {}: {e}", self.endpoint)));
+                drop(writer);
+                self.mark_write_closed();
+                drop(guard);
+                self.retire(reason.clone()).await;
+                Err(reason.in_flight())
+            }
+            Some(None) => {
+                let reason = Arc::new(RetireReason::FrameDesync(format!(
+                    "write frame desync on {} for {method}: the full frame was written but not flushed before the {}s budget expired",
+                    self.endpoint,
+                    budget.seconds()
+                )));
+                drop(writer);
+                self.mark_write_closed();
+                drop(guard);
+                self.retire(reason.clone()).await;
+                Err(reason.in_flight())
+            }
+        }
+    }
+
+    /// 按流顺序校验一条完整帧，再交付结果或处理放弃标识（C-162 第 4 条）。
+    /// `received_at` 是读完这一帧的时刻：应答是否赶在截止前以它为准。
+    fn deliver(&self, line: &str, received_at: Instant) -> Result<(), String> {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| format!("malformed response line: {e}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "response line is not a JSON object".to_string())?;
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err("response line is not JSON-RPC 2.0".to_string());
+        }
+        let Some(raw_id) = object.get("id") else {
+            return validate_notification(object);
+        };
+        let id = raw_id
+            .as_u64()
+            .filter(|id| *id >= 1)
+            .ok_or_else(|| format!("response id {raw_id} is not a positive integer"))?;
+        let outcome = validate_response(object)?;
+        let mut calls = self.lock_calls();
+        let Some(entry) = calls.pending.remove(&id) else {
+            if calls.abandoned.remove(&id) {
+                // 放弃标识上的首条有效迟到应答：丢弃并结清。
+                return Ok(());
+            }
+            return Err(format!(
+                "response id {id} was never sent or is already settled"
+            ));
+        };
+        let Pending {
+            tx,
+            deadline,
+            sent,
+            timeout,
+        } = entry;
+        if !sent {
+            // 未完整发送的标识不可能是该请求的应答：按第 4 条判错。
+            return Err(format!(
+                "response id {id} arrived before its request was fully sent"
+            ));
+        }
+        if received_at >= deadline {
+            // 截止后才收到的应答：本调用已经超时，这条按首条迟到应答丢弃结清。
+            let _ = tx.send(Err(timeout));
+            return Ok(());
+        }
+        let _ = tx.send(outcome);
+        Ok(())
     }
 }
 
-impl Drop for DaemonConnection {
-    fn drop(&mut self) {
-        self.shutdown();
+fn validate_notification(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    match object.get("method").and_then(Value::as_str) {
+        Some(method) if !method.is_empty() => {}
+        _ => return Err("frame carries neither an id nor a non-empty method".to_string()),
     }
+    if object.contains_key("result") || object.contains_key("error") {
+        return Err("notification carries result or error".to_string());
+    }
+    match object.get("params") {
+        None | Some(Value::Object(_)) | Some(Value::Array(_)) => Ok(()),
+        Some(_) => Err("notification params is neither an object nor an array".to_string()),
+    }
+}
+
+fn validate_response(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Result<Value, CallError>, String> {
+    match (object.get("result"), object.get("error")) {
+        (Some(result), None) => Ok(Ok(result.clone())),
+        (None, Some(error)) => {
+            let error = error
+                .as_object()
+                .ok_or_else(|| "response error is not an object".to_string())?;
+            let code = error
+                .get("code")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "response error has no integer code".to_string())?;
+            let code = i32::try_from(code)
+                .map_err(|_| "response error code is out of range".to_string())?;
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "response error has no string message".to_string())?;
+            Ok(Err(CallError::Rpc {
+                code,
+                message: message.to_string(),
+            }))
+        }
+        _ => Err("response carries neither or both of result and error".to_string()),
+    }
+}
+
+/// 读任务：按流顺序校验完整帧，把应答交给等待者；协议错误终止整条连接
+/// （错误行之后的合法行不得再交付）。
+fn spawn_reader(conn: Arc<Connection>, read: Box<dyn AsyncRead + Unpin + Send>) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(read);
+        let mut closed = conn.closed.subscribe();
+        let reason = loop {
+            if conn.is_retired() {
+                break None;
+            }
+            let mut buf = Vec::new();
+            let read = tokio::select! {
+                biased;
+                _ = closed.changed() => break None,
+                read = lines.read_until(b'\n', &mut buf) => read,
+            };
+            let n = match read {
+                Ok(n) => n,
+                Err(e) => {
+                    break Some(Arc::new(RetireReason::Io(format!(
+                        "read from {}: {e}",
+                        conn.endpoint
+                    ))))
+                }
+            };
+            let received_at = Instant::now();
+            if n == 0 {
+                break Some(Arc::new(RetireReason::Closed(conn.eof_detail().await)));
+            }
+            // 完整帧以换行终止：EOF 截断的未完成行不是应答，不得交付（第 4 条）。
+            if !buf.ends_with(b"\n") {
+                break Some(Arc::new(RetireReason::Protocol(format!(
+                    "response frame from {} ended before its newline terminator",
+                    conn.endpoint
+                ))));
+            }
+            let Ok(line) = std::str::from_utf8(&buf) else {
+                break Some(Arc::new(RetireReason::Protocol(format!(
+                    "response line from {} is not valid UTF-8",
+                    conn.endpoint
+                ))));
+            };
+            if let Err(detail) = conn.deliver(line, received_at) {
+                break Some(Arc::new(RetireReason::Protocol(format!(
+                    "protocol error from {}: {detail}",
+                    conn.endpoint
+                ))));
+            }
+        };
+        if let Some(reason) = reason {
+            conn.retire(reason).await;
+        }
+        // 先真实释放旧读半再置位：两侧都关闭才允许建替代连接（第 5 条）。
+        drop(lines);
+        conn.read_closed.store(true, Ordering::SeqCst);
+        conn.notify_sides();
+    });
+}
+
+impl Connection {
+    /// 读侧结束时的根因：派生进程退出状态与 stderr 尾部都写进错误行。
+    async fn eof_detail(&self) -> String {
+        let status = {
+            let mut child = self.child.lock().await;
+            match child.as_mut() {
+                Some(child) => child.try_wait().ok().flatten(),
+                None => None,
+            }
+        };
+        let detail = stderr_tail_text(&self.stderr_tail).await;
+        let base = match status {
+            Some(status) => format!(
+                "daemon ({}) exited before responding ({status})",
+                self.endpoint
+            ),
+            None => format!(
+                "daemon ({}) closed the connection before responding",
+                self.endpoint
+            ),
+        };
+        with_stderr(base, &detail)
+    }
+}
+
+/// 测试入口：一次默认预算的调用，与可应答判定的等价形态。
+#[cfg(test)]
+impl Connection {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        self.request(method, params, Budget::starting_now(RESPONSE_TIMEOUT))
+            .await
+    }
+
+    async fn probe(&self, timeout: Duration) -> bool {
+        matches!(
+            self.request(
+                method::DAEMON_PING,
+                Value::Null,
+                Budget::starting_now(timeout)
+            )
+            .await,
+            Ok(_) | Err(CallError::Rpc { .. })
+        )
+    }
+}
+
+fn queued_timeout(endpoint: &str, method: &str, budget: Budget) -> CallError {
+    CallError::transport(
+        RpcErrorCode::BackendError,
+        format!(
+            "no response from {endpoint} within {}s for {method}: the call budget expired while queued for write eligibility",
+            budget.seconds()
+        ),
+    )
+}
+
+/// 服务连接形态：首次成功接入时固定（C-162 第 5 条）。
+#[derive(Clone, Debug)]
+enum ServiceForm {
+    /// 常驻套接字：端点与接入的服务实例固定，换连接只接原端点与原实例。
+    Resident {
+        path: PathBuf,
+        instance: PeerIdentity,
+    },
+    /// 瞬态 stdio：按原启动条件派生（旧子进程退出后）。
+    Transient { bin: String },
+}
+
+/// 操作系统为连接对端提供的进程身份：PID + 进程启动标识。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PeerIdentity {
+    pid: u32,
+    start_id: u64,
+}
+
+/// 实例比对：两项都一致且原实例仍存活才允许发送请求（C-162 第 5 条）。
+///
+/// 技术验证可直接给出两组身份值和存活状态，不经过真实连接。
+fn instance_matches(first: &PeerIdentity, current: &PeerIdentity, alive: bool) -> bool {
+    alive && first.pid == current.pid && first.start_id == current.start_id
+}
+
+/// `/proc/<pid>/stat` 的 starttime 字段：区分同一 PID 的两次启动。
+fn process_start_id(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm 字段可能含空格与括号：从最后一个 ')' 之后数，starttime 是自 state
+    // 起的第 20 个字段（整体第 22 个）。
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+struct SessionState {
+    /// 当前连接：可能正在收尾；None 表示尚未接入或旧连接已完全关闭。
+    conn: Option<Arc<Connection>>,
+    form: Option<ServiceForm>,
+}
+
+/// MCP 会话的服务入口：固定形态的首次接入、单条连接的并发复用与替代建连
+/// （C-162 第 1、2、5 条）。
+struct Session {
+    /// 连接与形态：只在同步临界区内读写，收尾中的判断不排队。
+    state: StdMutex<SessionState>,
+    /// 首次接入与替代建连的串行化：并发调用共用同一条替代连接（第 5 条）。
+    attaching: Mutex<()>,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self::with_state(None, None)
+    }
+
+    fn with_state(conn: Option<Arc<Connection>>, form: Option<ServiceForm>) -> Self {
+        Self {
+            state: StdMutex::new(SessionState { conn, form }),
+            attaching: Mutex::new(()),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    fn current_connection(&self) -> Option<Arc<Connection>> {
+        self.lock_state().conn.clone()
+    }
+
+    async fn call(&self, method: &str, params: Value, budget: Budget) -> Result<Value, CallError> {
+        let conn = self.connection(budget).await?;
+        conn.request(method, params, budget).await
+    }
+
+    /// 当前连接的就绪结论：健康即用；收尾未完成立即 1001；已完全关闭返回
+    /// None，表示可以建替代连接（第 5 条）。
+    fn ready_connection(&self) -> Option<Result<Arc<Connection>, CallError>> {
+        let mut state = self.lock_state();
+        let conn = state.conn.clone()?;
+        if !conn.is_retired() {
+            return Some(Ok(conn));
+        }
+        if !conn.sides_closed() {
+            // 收尾中：不排队、不写旧连接，也不发起替代建连。
+            return Some(Err(conn.closing_reject()));
+        }
+        state.conn = None;
+        None
+    }
+
+    async fn connection(&self, budget: Budget) -> Result<Arc<Connection>, CallError> {
+        if let Some(outcome) = self.ready_connection() {
+            return outcome;
+        }
+        // 串行化建连：并发调用共用同一条替代连接（第 5 条）。
+        let Some(_attaching) = before_deadline(budget.deadline, self.attaching.lock()).await else {
+            return Err(CallError::transport(
+                RpcErrorCode::BackendError,
+                format!(
+                    "no response within {}s: the service connection stayed busy",
+                    budget.seconds()
+                ),
+            ));
+        };
+        if let Some(outcome) = self.ready_connection() {
+            return outcome;
+        }
+        let form = self.lock_state().form.clone();
+        let (conn, form) = match form {
+            None => {
+                let resident = agent_shell_rpc::endpoint::resident_socket_path();
+                let (conn, form) = attach_first(resident.as_deref(), budget).await?;
+                (conn, Some(form))
+            }
+            Some(ServiceForm::Resident { path, instance }) => {
+                (reattach_resident(&path, &instance, budget).await?, None)
+            }
+            Some(ServiceForm::Transient { bin }) => (spawn_transient(&bin).await?, None),
+        };
+        let mut state = self.lock_state();
+        if let Some(form) = form {
+            state.form = Some(form);
+        }
+        state.conn = Some(Arc::clone(&conn));
+        Ok(conn)
+    }
+}
+
+/// 常驻形态换连接：只接原端点、只认同一个实例；失败候选等到两侧真实关闭后
+/// 才允许下一次重试，不与下一次建连重叠（C-162 第 5 条）。
+async fn reattach_resident(
+    path: &Path,
+    instance: &PeerIdentity,
+    budget: Budget,
+) -> Result<Arc<Connection>, CallError> {
+    let (conn, current) = open_socket(path, budget).await?;
+    let alive = process_start_id(instance.pid) == Some(instance.start_id);
+    if instance_matches(instance, &current, alive) {
+        return Ok(conn);
+    }
+    let detail = format!(
+        "cannot reach the daemon instance attached to {}: recorded pid {} start {}; current pid {} start {}, original alive {alive}; open a new MCP session to select a service",
+        path.display(),
+        instance.pid,
+        instance.start_id,
+        current.pid,
+        current.start_id
+    );
+    conn.retire(Arc::new(RetireReason::Io(detail.clone())))
+        .await;
+    // 失败候选同样计入连接上限：等它真实关闭，下一次重试才不与它重叠。
+    conn.wait_closed().await;
+    Err(CallError::transport(
+        RpcErrorCode::DaemonUnavailable,
+        detail,
+    ))
+}
+
+/// 首次接入：选端点与形态并记录，之后同一会话不得重选（C-101、C-123、C-162 第 5 条）。
+async fn attach_first(
+    resident: Option<&Path>,
+    budget: Budget,
+) -> Result<(Arc<Connection>, ServiceForm), CallError> {
+    if let Some(path) = socket_endpoint() {
+        let (conn, instance) = open_socket(&path, budget).await?;
+        return Ok((conn, ServiceForm::Resident { path, instance }));
+    }
+    if let Some(path) = resident {
+        match open_socket(path, budget.capped(RESIDENT_CONNECT_TIMEOUT)).await {
+            Ok((conn, instance)) => {
+                // 可应答判定：短超时、无副作用的 `daemon.ping` 往返；旧 daemon 的
+                // MethodNotFound 同样是应答。
+                let probe = conn
+                    .request(
+                        method::DAEMON_PING,
+                        Value::Null,
+                        budget.capped(RESIDENT_PROBE_TIMEOUT),
+                    )
+                    .await;
+                if matches!(probe, Ok(_) | Err(CallError::Rpc { .. })) {
+                    return Ok((
+                        conn,
+                        ServiceForm::Resident {
+                            path: path.to_path_buf(),
+                            instance,
+                        },
+                    ));
+                }
+                let reason = Arc::new(RetireReason::Io(format!(
+                    "resident endpoint {} did not answer daemon.ping",
+                    path.display()
+                )));
+                conn.retire(reason).await;
+                conn.wait_closed().await;
+            }
+            Err(error)
+                if error
+                    .render()
+                    .contains(agent_shell_rpc::endpoint::PEER_REJECT_PREFIX) =>
+            {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+    }
+    let bin = find_daemon_binary()
+        .map_err(|detail| CallError::transport(RpcErrorCode::DaemonUnavailable, detail))?;
+    let conn = spawn_transient(&bin).await?;
+    Ok((conn, ServiceForm::Transient { bin }))
+}
+
+/// 接入固定端点：连接、C-100 对端用户校验、记录对端进程身份。
+async fn open_socket(
+    path: &Path,
+    budget: Budget,
+) -> Result<(Arc<Connection>, PeerIdentity), CallError> {
+    let unavailable =
+        |detail: String| CallError::transport(RpcErrorCode::DaemonUnavailable, detail);
+    let connect_budget = budget.remaining();
+    // tokio 的 connect 是「非阻塞 connect + 等可写」：backlog 满或端点进程被
+    // SIGSTOP 时永不就绪。死线先于就绪裁决，超时按 1001 显式失败。
+    let stream = match before_deadline(budget.deadline, UnixStream::connect(path)).await {
+        None => {
+            return Err(unavailable(format!(
+                "cannot connect to daemon socket {} within {}s (AGENT_SHELL_SOCKET names the \
+                 resident endpoint; drop it to auto-spawn a transient daemon)",
+                path.display(),
+                connect_budget.as_secs_f32()
+            )))
+        }
+        Some(Err(e)) => {
+            return Err(unavailable(format!(
+                "cannot connect to daemon socket {}: {e} (AGENT_SHELL_SOCKET names the \
+                 resident endpoint; drop it to auto-spawn a transient daemon)",
+                path.display()
+            )))
+        }
+        Some(Ok(stream)) => stream,
+    };
+    let peer = stream.peer_cred().map_err(|e| {
+        unavailable(format!(
+            "{} {}: cannot read peer credentials: {e}",
+            agent_shell_rpc::endpoint::PEER_REJECT_PREFIX,
+            path.display()
+        ))
+    })?;
+    agent_shell_rpc::endpoint::verify_peer_uid(
+        path,
+        peer.uid(),
+        agent_shell_rpc::endpoint::current_uid(),
+    )
+    .map_err(|detail| CallError::transport(RpcErrorCode::DaemonUnavailable, detail))?;
+    let instance = peer_identity(
+        &stream,
+        peer.pid().and_then(|pid| u32::try_from(pid).ok()),
+        path,
+    )?;
+    let (read, write) = stream.into_split();
+    Ok((
+        Connection::spawn(
+            format!("socket {}", path.display()),
+            false,
+            None,
+            None,
+            Box::new(read),
+            Box::new(write),
+        ),
+        instance,
+    ))
+}
+
+// 测试开关：强制走 `pidfd_open` 回退，模拟没有 `SO_PEERPIDFD` 的发行版内核。
+// 按线程而不是进程：用例并行运行时，其它用例的对端绑定校验不能被这里的
+// 「内核没有 SO_PEERPIDFD」模拟影响（`#[tokio::test]` 默认单线程执行）。
+#[cfg(test)]
+thread_local! {
+    static FORCE_PIDFD_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 内核绑定到进程对象的 pidfd。
+///
+/// 仅凭数字 PID 去查 `/proc/<pid>/stat` 不能证明启动标识属于该连接的对端：
+/// 原进程可在读 `/proc` 前退出并被复用。pidfd 把采样锚定在同一个进程对象上——
+/// 读启动标识前后它都存活，PID 因此没有被复用。
+///
+/// 首选 `SO_PEERPIDFD`（Linux 6.5+，内核在连接建立时记录对端进程）；该接口在
+/// 既有发行版内核（如 Debian bullseye 的 5.10）不可用，此时退回 `pidfd_open`
+/// 同一 PID 的进程对象（Linux 5.3+），仍与 `SO_PEERCRED` 的 PID 交叉核对。
+struct PeerPidFd(libc::c_int);
+
+impl PeerPidFd {
+    /// 取当前连接对端的 pidfd：内核记录的对端 pidfd 不可用再按 PID 打开。
+    fn for_peer(stream: &UnixStream, pid: u32) -> std::io::Result<Self> {
+        #[cfg(test)]
+        if FORCE_PIDFD_OPEN.with(std::cell::Cell::get) {
+            return Self::open(pid);
+        }
+        match Self::from_stream(stream) {
+            Ok(pidfd) => Ok(pidfd),
+            Err(_) => Self::open(pid),
+        }
+    }
+
+    /// `pidfd_open`：按 PID 打开进程对象；进程已退出时失败。
+    fn open(pid: u32) -> std::io::Result<Self> {
+        // SAFETY: pidfd_open takes (pid, flags) and returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(fd as libc::c_int))
+    }
+
+    /// `SO_PEERPIDFD`：内核在连接建立时记录的、指向该连接对端的 pidfd。
+    fn from_stream(stream: &UnixStream) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let mut pidfd: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: getsockopt writes one c_int into `pidfd` with the declared length.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                &mut pidfd as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if pidfd < 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        }
+        Ok(Self(pidfd))
+    }
+
+    /// pidfd 所指进程的 PID（`/proc/self/fdinfo/<pidfd>` 的 `Pid` 行）。
+    fn pid(&self) -> Option<u32> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.0)).ok()?;
+        info.lines()
+            .find_map(|line| line.strip_prefix("Pid:")?.trim().parse().ok())
+    }
+
+    /// 该进程仍存活：退出后 pidfd 变为可读（poll 报 POLLIN）。
+    fn owner_alive(&self) -> bool {
+        let mut fd = libc::pollfd {
+            fd: self.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll reads/writes the single pollfd it is given.
+        let rc = unsafe { libc::poll(&mut fd, 1, 0) };
+        rc >= 0 && fd.revents == 0
+    }
+}
+
+impl Drop for PeerPidFd {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor came from getsockopt and is closed exactly once.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+/// 对端身份必须由操作系统提供，且与当前连接的对端绑定：PID 来自 `SO_PEERCRED`，
+/// pidfd 来自 `SO_PEERPIDFD`，启动标识来自 `/proc/<pid>/stat`；pidfd 指向的
+/// 进程必须存活并在采样期间保持存活。缺失或无法绑定即校验失败（C-162 第 5 条）。
+fn peer_identity(
+    stream: &UnixStream,
+    pid: Option<u32>,
+    path: &Path,
+) -> Result<PeerIdentity, CallError> {
+    let unavailable =
+        |detail: String| CallError::transport(RpcErrorCode::DaemonUnavailable, detail);
+    let pid = pid.ok_or_else(|| {
+        unavailable(format!(
+            "cannot bind daemon socket {} to a peer process: the OS reported no PID",
+            path.display()
+        ))
+    })?;
+    let pidfd = PeerPidFd::for_peer(stream, pid).map_err(|e| {
+        unavailable(format!(
+            "cannot bind daemon socket {} to its peer process: {e}",
+            path.display()
+        ))
+    })?;
+    bind_identity(pidfd, pid, path)
+}
+
+/// 用 pidfd 与启动标识证明两项信号属于同一实例：pidfd 的 `Pid` 必须等于
+/// `SO_PEERCRED` 的 PID，采样前后进程都存活（存活期间 PID 不会被复用）。
+fn bind_identity(pidfd: PeerPidFd, pid: u32, path: &Path) -> Result<PeerIdentity, CallError> {
+    let unavailable =
+        |detail: String| CallError::transport(RpcErrorCode::DaemonUnavailable, detail);
+    if pidfd.pid() != Some(pid) {
+        return Err(unavailable(format!(
+            "cannot bind daemon socket {} to peer pid {pid}: the connection's peer descriptor names another process",
+            path.display()
+        )));
+    }
+    let start_id = process_start_id(pid).ok_or_else(|| {
+        unavailable(format!(
+            "cannot read the process start identifier of pid {pid} serving {}",
+            path.display()
+        ))
+    })?;
+    if !pidfd.owner_alive() {
+        return Err(unavailable(format!(
+            "the process serving {} (pid {pid}) exited while its instance identity was sampled",
+            path.display()
+        )));
+    }
+    Ok(PeerIdentity { pid, start_id })
+}
+
+/// 派生瞬态 daemon（stdio 承载 JSON-RPC），stderr 收尾部供诊断。
+async fn spawn_transient(bin: &str) -> Result<Arc<Connection>, CallError> {
+    let unavailable =
+        |detail: String| CallError::transport(RpcErrorCode::DaemonUnavailable, detail);
+    let mut child = Command::new(bin)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| unavailable(format!("spawn {bin}: {e}")))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| unavailable(format!("{bin} has no stdin")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| unavailable(format!("{bin} has no stdout")))?;
+    let stderr_tail = child.stderr.take().map(spawn_stderr_drain);
+    Ok(Connection::spawn(
+        format!("spawned {bin}"),
+        true,
+        Some(child),
+        stderr_tail,
+        Box::new(stdout),
+        Box::new(stdin),
+    ))
 }
 
 /// 连接在应答前结束（EOF）：daemon 退出或端点对端关闭。
 ///
 /// 派生形态 stdout 随子进程退出而关闭，`try_wait` 通常已能给出退出状态；未收割到
 /// 时只少一行状态，不改变「显式失败 + stderr 根因」的语义。
+#[cfg(test)]
 async fn closed_error(
     endpoint: &str,
     tail: &Option<Arc<Mutex<VecDeque<u8>>>>,
@@ -457,7 +1468,7 @@ fn no_response_error(endpoint: &str, spawned: bool, method: &str, timeout: Durat
         RpcErrorCode::BackendError,
         format!(
             "no response from {endpoint} within {}s for {method}{hint}",
-            timeout.as_secs()
+            timeout.as_secs_f32()
         ),
     )
 }
@@ -472,48 +1483,84 @@ fn socket_endpoint() -> Option<PathBuf> {
 
 /// MCP server——桥接 MCP 工具调用到 agent-shell daemon。
 pub struct AgentShellMcpServer {
-    /// 懒建立的 daemon 连接；传输层失败后丢弃，下次调用重新建立。
-    conn: Mutex<Option<DaemonConnection>>,
+    session: Session,
+    /// 传输层的收包台账：`call_tool` 按请求标识取本调用的起算时刻。
+    receipts: Receipts,
 }
 
 impl AgentShellMcpServer {
     /// 构造 MCP server。连接按需建立：daemon 不可达是工具调用的错误（1001），
     /// 不是进程启动失败——客户端拿到的必须是可读的项目错误码。
     pub fn new() -> Self {
+        Self::with_receipts(Arc::new(StdMutex::new(HashMap::new())))
+    }
+
+    /// 注入收包台账：`run_stdio` 的传输层包装与本次会话共用同一张表。
+    fn with_receipts(receipts: Receipts) -> Self {
         Self {
-            conn: Mutex::new(None),
+            session: Session::new(),
+            receipts,
         }
     }
 
-    /// 一次远程方法调用：连接按需建立并串行复用（每个进程同时一条连接）。
+    /// 测试注入：直接给出一段已建立的连接，不经过端点选择。
+    #[cfg(test)]
+    fn with_connection(conn: Arc<Connection>) -> Self {
+        // 固定形态指向不存在的二进制：任何意外的替代建连都会立即失败，而不会
+        // 探到宿主上的常驻端点。
+        Self::with_state(
+            Some(ServiceForm::Transient {
+                bin: "/nonexistent/agent-shell-daemon".into(),
+            }),
+            Some(conn),
+        )
+    }
+
+    /// 测试注入：给定固定形态与当前连接（替代建连用例）。
+    #[cfg(test)]
+    fn with_state(form: Option<ServiceForm>, conn: Option<Arc<Connection>>) -> Self {
+        Self {
+            session: Session::with_state(conn, form),
+            receipts: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// 测试注入：固定形态、当前连接与收包台账同时给定（预算起点用例）。
+    #[cfg(test)]
+    fn with_state_and_receipts(
+        form: Option<ServiceForm>,
+        conn: Option<Arc<Connection>>,
+        receipts: Receipts,
+    ) -> Self {
+        Self {
+            session: Session::with_state(conn, form),
+            receipts,
+        }
+    }
+
+    /// 本请求在传输层的收包时刻；台账缺失（直接调用 handler 的测试）退化为
+    /// 当前时刻，调用侧仍从同一处起算。
+    fn take_receipt(&self, id: &RequestId) -> Instant {
+        self.receipts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(id)
+            .unwrap_or_else(Instant::now)
+    }
+
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, CallError> {
-        self.rpc_with_timeout(method, params, RESPONSE_TIMEOUT)
+        self.rpc_until(method, params, Budget::starting_now(RESPONSE_TIMEOUT))
             .await
     }
 
-    /// 带自定义应答死线的远程调用：死线随方法分发，长等待不放大其它工具预算。
-    async fn rpc_with_timeout(
+    /// 带自定义死线的远程调用：死线随方法分发，长等待不放大其它工具预算。
+    async fn rpc_until(
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
+        budget: Budget,
     ) -> Result<Value, CallError> {
-        let mut slot = self.conn.lock().await;
-        if slot.is_none() {
-            *slot = Some(DaemonConnection::connect().await?);
-        }
-        let conn = slot.as_mut().ok_or_else(|| {
-            CallError::transport(
-                RpcErrorCode::DaemonUnavailable,
-                "daemon connection not established",
-            )
-        })?;
-        let result = conn.call_with_timeout(method, params, timeout).await;
-        if matches!(&result, Err(e) if e.is_transport()) {
-            // 断链不留在槽里：下次调用重新建立连接（失败的调用本身不重试）。
-            *slot = None;
-        }
-        result
+        self.session.call(method, params, budget).await
     }
 
     /// 构建 18 个注册工具。
@@ -720,18 +1767,39 @@ impl AgentShellMcpServer {
     }
 
     /// 执行工具调用——处理需要多步 RPC 的工具（如 focus_window 先解析再操作）。
+    #[cfg(test)]
     async fn execute_tool(&self, tool_name: &str, args: &Value) -> Result<Value, CallError> {
+        self.execute_tool_at(tool_name, args, Instant::now()).await
+    }
+
+    /// 工具入口的带时间戳形态：`received` 是 MCP 收到完整请求的时刻，各工具
+    /// 的原死线都从它起算（C-162 第 1 条）。
+    async fn execute_tool_at(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        received: Instant,
+    ) -> Result<Value, CallError> {
         match tool_name {
             "focus_window" => self.execute_focus_window(args).await,
             "wait_for_window" => self.execute_wait_for_window(args).await,
             "click_element" => self.execute_click_element(args).await,
-            "screenshot" => self.execute_screenshot(args).await,
+            "screenshot" => self.execute_screenshot(args, received).await,
             _ => {
                 let (method, params) =
                     match Self::map_tool(tool_name, args).map_err(CallError::local)? {
                         Some(m) => m,
                         None => return Err(CallError::local(format!("unknown tool: {tool_name}"))),
                     };
+                if method == method::DAEMON_STATUS {
+                    return self
+                        .rpc_until(
+                            method,
+                            params,
+                            Budget::from_receipt(received, RESPONSE_TIMEOUT),
+                        )
+                        .await;
+                }
                 self.rpc(method, params).await
             }
         }
@@ -831,18 +1899,23 @@ impl AgentShellMcpServer {
     /// screenshot：`target` 选择器决定实际捕获范围（全屏 / 窗口 / 区域）。
     ///
     /// 选择器与其它入参冲突时报错，不静默丢弃——否则 `target` 形同虚设。
-    /// 传输死线随本次确认等待伸缩：门户授权界面需要用户点按，缺省 3s 只够静默
-    /// 路径；等待预算的上界由 `screenshot_params` 按 rpc 常量本地拒绝。
-    async fn execute_screenshot(&self, args: &Value) -> Result<Value, CallError> {
+    /// 死线是「确认等待值 + 2 秒」，自 MCP 收到完整请求起算，排队不缩短传给
+    /// 服务的等待值（C-162 第 1 条）；等待预算的上界由 `screenshot_params`
+    /// 按 rpc 常量本地拒绝。
+    async fn execute_screenshot(
+        &self,
+        args: &Value,
+        received: Instant,
+    ) -> Result<Value, CallError> {
         let params = screenshot_params(args).map_err(CallError::local)?;
         let wait_ms = params
             .get("wait_ms")
             .and_then(Value::as_u64)
             .unwrap_or(agent_shell_rpc::DEFAULT_CAPTURE_WAIT_MS);
-        self.rpc_with_timeout(
-            "screenshot.capture",
+        self.rpc_until(
+            method::SCREENSHOT_CAPTURE,
             params,
-            screenshot_rpc_timeout(wait_ms),
+            Budget::from_receipt(received, screenshot_rpc_timeout(wait_ms)),
         )
         .await
     }
@@ -954,8 +2027,11 @@ impl ServerHandler for AgentShellMcpServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
+        // 预算从传输层收到完整帧起算（C-162 第 1 条）：rmcp 从取包到 handler
+        // 首次被调度的延迟属于调用已用掉的时间，排队、建连、写入都不重置死线。
+        let received = self.take_receipt(&context.id);
         let tool_name = request.name.to_string();
         let args: Value = request
             .arguments
@@ -964,7 +2040,7 @@ impl ServerHandler for AgentShellMcpServer {
             .unwrap_or(Value::Null);
 
         async move {
-            let result = self.execute_tool(&tool_name, &args).await;
+            let result = self.execute_tool_at(&tool_name, &args, received).await;
             match result {
                 Ok(value) => {
                     let text =
@@ -973,11 +2049,8 @@ impl ServerHandler for AgentShellMcpServer {
                     result.structured_content = Some(value);
                     Ok(result.into())
                 }
-                Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "error: {}",
-                    e.render()
-                ))])
-                .into()),
+                // 本地失败也是工具错误，内容为 `RPC error <code>: <message>`。
+                Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(e.render())]).into()),
             }
         }
     }
@@ -1115,9 +2188,12 @@ fn screenshot_params(args: &Value) -> Result<Value, String> {
 }
 
 /// `screenshot.wait`（人类可读时长）或 `screenshot.wait_ms` → 毫秒，缺省取 rpc 默认。
+///
+/// 参数名、类型、取值与校验是 C-013 的唯一入参例外（C-162 第 1 条）：两个等待
+/// 参数只能给一个，`null` 是类型错误而不是「未提供」，非法输入不得送到服务。
 fn screenshot_wait_ms(args: &Value) -> Result<u64, String> {
-    let wait = args.get("wait").filter(|v| !v.is_null());
-    let wait_ms = args.get("wait_ms").filter(|v| !v.is_null());
+    let wait = args.get("wait");
+    let wait_ms = args.get("wait_ms");
     if wait.is_some() && wait_ms.is_some() {
         return Err("wait 与 wait_ms 二选一，不能同时提供".to_string());
     }
@@ -1273,10 +2349,15 @@ fn find_daemon_binary() -> Result<String, String> {
 /// 启动 MCP server（stdio 传输）。
 pub async fn run_stdio() -> Result<(), String> {
     let (stdin, stdout) = stdio();
-    let server = AgentShellMcpServer::new();
+    let receipts: Receipts = Arc::new(StdMutex::new(HashMap::new()));
+    let server = AgentShellMcpServer::with_receipts(Arc::clone(&receipts));
     info!("MCP server starting (stdio), 18 tools registered");
 
-    let serve_result = serve_server(server, (stdin, stdout)).await;
+    let transport = ReceiptTransport {
+        inner: (stdin, stdout).into_transport(),
+        receipts,
+    };
+    let serve_result = serve_server(server, transport).await;
     match serve_result {
         Ok(running) => {
             let _ = running.waiting().await;
@@ -1287,6 +2368,28 @@ pub async fn run_stdio() -> Result<(), String> {
             error!(error = %e, "MCP server error");
             Err(format!("{e}"))
         }
+    }
+}
+
+/// 串行化会改进程环境变量的用例（两个测试模块共用）。
+#[cfg(test)]
+static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+#[cfg(test)]
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 用例结束时清除某个环境变量。
+#[cfg(test)]
+struct EnvGuard(&'static str);
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
     }
 }
 
@@ -1840,10 +2943,9 @@ mod tests {
             }
         });
 
-        let mut conn =
-            DaemonConnection::connect_socket_with_timeout(&socket, Duration::from_secs(1))
-                .await
-                .expect("connect to silent listener");
+        let (conn, _instance) = open_socket(&socket, Budget::starting_now(Duration::from_secs(1)))
+            .await
+            .expect("connect to silent listener");
         let started = std::time::Instant::now();
         assert!(
             !conn.probe(Duration::from_millis(200)).await,
@@ -1883,10 +2985,9 @@ mod tests {
             }
         });
 
-        let mut conn =
-            DaemonConnection::connect_socket_with_timeout(&socket, Duration::from_secs(1))
-                .await
-                .expect("connect to responsive listener");
+        let (conn, _instance) = open_socket(&socket, Budget::starting_now(Duration::from_secs(1)))
+            .await
+            .expect("connect to responsive listener");
         assert!(
             conn.probe(Duration::from_secs(1)).await,
             "a matching response must pass the readiness probe"
@@ -1896,8 +2997,16 @@ mod tests {
     }
 
     /// 默认入口对静默端点的完整判定：探测失败后绝不把它当成 daemon。
+    ///
+    /// 环境变量锁跨 await 持有是有意的：同一时刻只允许一个用例改
+    /// `AGENT_SHELL_SOCKET`，否则首接选择会读到别的用例的端点。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn default_entry_does_not_adopt_silent_listener() {
+        // 首接选择只读 AGENT_SHELL_SOCKET：与其它改环境变量的用例互斥。
+        let _lock = env_lock();
+        let _guard = EnvGuard("AGENT_SHELL_SOCKET");
+        std::env::remove_var("AGENT_SHELL_SOCKET");
         let dir = probe_dir("default");
         let socket = dir.join("agent-shell.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
@@ -1912,7 +3021,7 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let outcome = DaemonConnection::connect_default_at(Some(&socket)).await;
+        let outcome = attach_first(Some(&socket), Budget::starting_now(RESPONSE_TIMEOUT)).await;
         let elapsed = started.elapsed();
         accepted_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1922,7 +3031,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         match outcome {
-            Ok(conn) => assert!(
+            Ok((conn, _form)) => assert!(
                 conn.endpoint.starts_with("spawned "),
                 "silent listener must not be adopted as the daemon: {}",
                 conn.endpoint
@@ -1948,9 +3057,6 @@ mod inprocess_tests {
     use std::io::{BufRead, Write};
     use std::sync::Mutex as StdMutex;
 
-    /// Serializes tests that mutate process-wide environment variables.
-    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
-
     /// One scripted reply the fake daemon emits for a request line.
     enum Reply {
         Result(Value),
@@ -1963,43 +3069,47 @@ mod inprocess_tests {
         Close,
         /// 读完请求后等 `delay` 再应答（死线/预算用例；配 `start_paused` 走虚拟时间）。
         After(Duration, Value),
+        /// 读完请求后等 `delay` 再回服务错误（保留服务原码用）。
+        ErrorAfter(Duration, i32, String),
     }
 
     /// In-process daemon over a duplex pipe, speaking the same newline-delimited
-    /// JSON-RPC framing as the real one. Exercises transport handling without a
+    /// JSON-RPC framing as the real one. Exercises multiplexing without a
     /// process, a desktop session, or a socket on disk.
     struct Fake {
-        conn: DaemonConnection,
+        conn: Arc<Connection>,
         log: Arc<StdMutex<Vec<Value>>>,
     }
 
     impl Fake {
         fn new(replies: Vec<Reply>) -> Self {
+            Self::with_stderr(replies, None)
+        }
+
+        fn with_stderr(replies: Vec<Reply>, stderr: Option<&str>) -> Self {
             let (client, server) = tokio::io::duplex(64 * 1024);
             let log = Arc::new(StdMutex::new(Vec::new()));
             tokio::spawn(serve_fake(server, replies, Arc::clone(&log)));
             let (read, write) = tokio::io::split(client);
+            let stderr_tail = stderr.map(|text| {
+                let mut buf = VecDeque::new();
+                buf.extend(text.bytes());
+                Arc::new(Mutex::new(buf))
+            });
             Self {
-                conn: DaemonConnection {
-                    child: None,
-                    stdin: Box::new(write),
-                    reader: BufReader::new(Box::new(read)),
-                    stderr_tail: None,
-                    next_id: 1,
-                    endpoint: "socket test".into(),
-                },
+                conn: Connection::spawn(
+                    "socket test".into(),
+                    false,
+                    None,
+                    stderr_tail,
+                    Box::new(read),
+                    Box::new(write),
+                ),
                 log,
             }
         }
 
-        fn stderr(mut self, text: &str) -> Self {
-            let mut buf = VecDeque::new();
-            buf.extend(text.bytes());
-            self.conn.stderr_tail = Some(Arc::new(Mutex::new(buf)));
-            self
-        }
-
-        async fn call(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
             self.conn.call(method, params).await
         }
 
@@ -2009,12 +3119,7 @@ mod inprocess_tests {
 
         fn into_server(self) -> (AgentShellMcpServer, Arc<StdMutex<Vec<Value>>>) {
             let log = Arc::clone(&self.log);
-            (
-                AgentShellMcpServer {
-                    conn: Mutex::new(Some(self.conn)),
-                },
-                log,
-            )
+            (AgentShellMcpServer::with_connection(self.conn), log)
         }
     }
 
@@ -2053,6 +3158,10 @@ mod inprocess_tests {
                 Reply::After(delay, result) => {
                     tokio::time::sleep(delay).await;
                     json!({"jsonrpc": "2.0", "id": id, "result": result})
+                }
+                Reply::ErrorAfter(delay, code, message) => {
+                    tokio::time::sleep(delay).await;
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
                 }
                 Reply::Notification(_) => unreachable!("handled above"),
             };
@@ -2111,10 +3220,7 @@ mod inprocess_tests {
             self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "flush boom",
-            )))
+            std::task::Poll::Ready(Err(std::io::Error::other("flush boom")))
         }
 
         fn poll_shutdown(
@@ -2125,15 +3231,62 @@ mod inprocess_tests {
         }
     }
 
-    fn failing_connection(writer: Box<dyn AsyncWrite + Unpin + Send>) -> DaemonConnection {
-        DaemonConnection {
-            child: None,
-            stdin: writer,
-            reader: BufReader::new(Box::new(tokio::io::empty())),
-            stderr_tail: None,
-            next_id: 1,
-            endpoint: "socket test".into(),
+    /// 读侧永不就绪：写侧用例不需要任何应答，也不会被 EOF 提前收尾。
+    struct Silent;
+
+    impl AsyncRead for Silent {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
         }
+    }
+
+    /// 写入背压：先接受 `accept` 字节，之后永不就绪（零字节 / 半帧用例）。
+    struct StalledWrite {
+        accept: usize,
+    }
+
+    impl AsyncWrite for StalledWrite {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.accept == 0 {
+                return std::task::Poll::Pending;
+            }
+            let n = self.accept.min(buf.len());
+            self.accept -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn failing_connection(writer: Box<dyn AsyncWrite + Unpin + Send>) -> Arc<Connection> {
+        Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(Silent),
+            writer,
+        )
     }
 
     fn expect_transport(error: CallError, code: RpcErrorCode) -> String {
@@ -2182,25 +3335,11 @@ mod inprocess_tests {
         })
     }
 
-    struct EnvGuard(&'static str);
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            std::env::remove_var(self.0);
-        }
-    }
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     // ── DaemonConnection::call ────────────────────────────────────────────
 
     #[tokio::test]
     async fn call_forwards_request_and_returns_matching_result() {
-        let mut fake = Fake::new(vec![Reply::Result(json!({"pong": true}))]);
+        let fake = Fake::new(vec![Reply::Result(json!({"pong": true}))]);
         let result = fake
             .call("daemon.ping", json!({"x": 1}))
             .await
@@ -2217,7 +3356,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_advances_request_ids_between_calls() {
-        let mut fake = Fake::new(vec![
+        let fake = Fake::new(vec![
             Reply::Result(json!({"first": 1})),
             Reply::Result(json!({"second": 2})),
         ]);
@@ -2229,7 +3368,6 @@ mod inprocess_tests {
             fake.call("daemon.status", json!({})).await.unwrap(),
             json!({"second": 2})
         );
-        assert_eq!(fake.conn.next_id, 3);
         let ids: Vec<Value> = fake
             .requests()
             .into_iter()
@@ -2240,7 +3378,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_skips_notification_lines_until_matching_response() {
-        let mut fake = Fake::new(vec![
+        let fake = Fake::new(vec![
             Reply::Notification(json!({
                 "jsonrpc": "2.0",
                 "method": "events.notify",
@@ -2262,48 +3400,59 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_rejects_response_with_mismatched_id() {
-        let mut fake = Fake::new(vec![Reply::Raw(
+        let fake = Fake::new(vec![Reply::Raw(
             r#"{"jsonrpc":"2.0","id":99,"result":{}}"#.to_string(),
         )]);
         let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::BackendError);
         assert!(
-            message.contains("response id mismatch from socket test: got 99 want 1"),
+            message.contains("protocol error from socket test")
+                && message.contains("response id 99 was never sent or is already settled"),
             "{message}"
         );
     }
 
     #[tokio::test]
     async fn call_rejects_unparseable_line() {
-        let mut fake = Fake::new(vec![Reply::Raw("this is not json".to_string())]);
+        let fake = Fake::new(vec![Reply::Raw("this is not json".to_string())]);
         let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::BackendError);
         assert!(
-            message.contains("malformed response line from socket test"),
+            message.contains("protocol error from socket test")
+                && message.contains("malformed response line"),
             "{message}"
         );
     }
 
     #[tokio::test]
     async fn call_rejects_response_without_jsonrpc_version() {
-        let mut fake = Fake::new(vec![Reply::Raw(r#"{"id":1,"result":{}}"#.to_string())]);
+        let fake = Fake::new(vec![Reply::Raw(r#"{"id":1,"result":{}}"#.to_string())]);
         let error = fake.call("daemon.status", json!({})).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::BackendError);
-        assert!(message.contains("malformed response line"), "{message}");
-        assert!(message.contains("bad response line"), "{message}");
+        assert!(
+            message.contains("protocol error from socket test"),
+            "{message}"
+        );
+        assert!(
+            message.contains("response line is not JSON-RPC 2.0"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
     async fn call_rejects_response_without_result_or_error() {
-        let mut fake = Fake::new(vec![Reply::Raw(r#"{"jsonrpc":"2.0","id":1}"#.to_string())]);
+        let fake = Fake::new(vec![Reply::Raw(r#"{"jsonrpc":"2.0","id":1}"#.to_string())]);
         let error = fake.call("daemon.status", json!({})).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::BackendError);
-        assert_eq!(message, "empty result from socket test for daemon.status");
+        assert_eq!(
+            message,
+            "protocol error from socket test: response carries neither or both of result and error"
+        );
     }
 
     #[tokio::test]
     async fn call_projects_remote_error_and_preserves_code() {
-        let mut fake = Fake::new(vec![Reply::Error {
+        let fake = Fake::new(vec![Reply::Error {
             code: RpcErrorCode::NotFound as i32,
             message: "window w1 is gone".into(),
         }]);
@@ -2320,8 +3469,10 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_reports_eof_with_endpoint_and_stderr_tail() {
-        let mut fake = Fake::new(vec![Reply::Close])
-            .stderr("panic: session lock held\nsecond diagnostic line\n\n");
+        let fake = Fake::with_stderr(
+            vec![Reply::Close],
+            Some("panic: session lock held\nsecond diagnostic line\n\n"),
+        );
         let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
         assert!(
@@ -2340,7 +3491,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_reports_eof_without_stderr_tail() {
-        let mut fake = Fake::new(vec![Reply::Close]);
+        let fake = Fake::new(vec![Reply::Close]);
         let error = fake.call("daemon.ping", Value::Null).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
         assert!(
@@ -2352,7 +3503,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_reports_write_failure_with_endpoint() {
-        let mut conn = failing_connection(Box::new(WriteFails));
+        let conn = failing_connection(Box::new(WriteFails));
         let error = conn.call("daemon.ping", Value::Null).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
         assert_eq!(message, "write to socket test: boom");
@@ -2360,7 +3511,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn call_reports_flush_failure_with_endpoint() {
-        let mut conn = failing_connection(Box::new(FlushFails));
+        let conn = failing_connection(Box::new(FlushFails));
         let error = conn.call("daemon.ping", Value::Null).await.unwrap_err();
         let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
         assert_eq!(message, "flush to socket test: flush boom");
@@ -2370,7 +3521,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn probe_accepts_error_response_as_readiness() {
-        let mut fake = Fake::new(vec![Reply::Error {
+        let fake = Fake::new(vec![Reply::Error {
             code: RpcErrorCode::MethodNotFound as i32,
             message: "unknown method: daemon.ping".into(),
         }]);
@@ -2383,7 +3534,7 @@ mod inprocess_tests {
 
     #[tokio::test]
     async fn probe_rejects_closed_connection() {
-        let mut fake = Fake::new(vec![Reply::Close]);
+        let fake = Fake::new(vec![Reply::Close]);
         assert!(
             !fake.conn.probe(Duration::from_secs(1)).await,
             "EOF before a matching reply is not readiness"
@@ -2464,7 +3615,7 @@ mod inprocess_tests {
     async fn connect_socket_reports_missing_endpoint() {
         let dir = temp_dir("missing");
         let path = dir.join("no-such.sock");
-        let error = match DaemonConnection::connect_socket(&path).await {
+        let error = match open_socket(&path, Budget::starting_now(RESPONSE_TIMEOUT)).await {
             Ok(_) => panic!("missing socket must not connect"),
             Err(error) => error,
         };
@@ -2481,13 +3632,11 @@ mod inprocess_tests {
             "{message}"
         );
 
-        let error =
-            match DaemonConnection::connect_socket_with_timeout(&path, Duration::from_millis(20))
-                .await
-            {
-                Ok(_) => panic!("missing socket must fail quickly"),
-                Err(error) => error,
-            };
+        let error = match open_socket(&path, Budget::starting_now(Duration::from_millis(20))).await
+        {
+            Ok(_) => panic!("missing socket must fail quickly"),
+            Err(error) => error,
+        };
         assert!(
             error.render().contains("cannot connect to daemon socket"),
             "{}",
@@ -2516,6 +3665,8 @@ mod inprocess_tests {
 
     // ── rpc: lazy connect and slot lifecycle ─────────────────────────────
 
+    // 环境变量锁跨 await 持有是有意的：同一时刻只允许一个用例改端点。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn rpc_connects_lazily_to_explicit_endpoint_from_env() {
         let _lock = env_lock();
@@ -2560,17 +3711,15 @@ mod inprocess_tests {
         assert_eq!(log[0]["method"], "daemon.status");
         assert_eq!(
             server
-                .conn
-                .try_lock()
-                .expect("slot unlocked")
-                .as_ref()
+                .session
+                .current_connection()
                 .map(|conn| conn.endpoint.clone()),
             Some(format!("socket {}", socket.display()))
         );
     }
 
     #[tokio::test]
-    async fn rpc_drops_connection_after_transport_failure() {
+    async fn rpc_retires_the_connection_after_a_transport_failure() {
         let (server, _log) = Fake::new(vec![Reply::Close]).into_server();
         let error = server
             .execute_tool("daemon_status", &Value::Null)
@@ -2578,8 +3727,21 @@ mod inprocess_tests {
             .unwrap_err();
         assert!(error.is_transport(), "{}", error.render());
         assert!(
-            server.conn.lock().await.is_none(),
-            "a transport failure must evict the connection for the next call"
+            server
+                .session
+                .current_connection()
+                .is_some_and(|conn| conn.is_retired()),
+            "a transport failure must retire the connection; the next call replaces it"
+        );
+        let next = server
+            .execute_tool("daemon_status", &Value::Null)
+            .await
+            .unwrap_err();
+        assert!(
+            next.render().contains("连接收尾中")
+                || next.render().contains("/nonexistent/agent-shell-daemon"),
+            "a retired connection must not be reused: {}",
+            next.render()
         );
     }
 
@@ -2595,10 +3757,7 @@ mod inprocess_tests {
             .await
             .unwrap_err();
         assert!(!error.is_transport(), "{}", error.render());
-        assert!(
-            server.conn.lock().await.is_some(),
-            "remote errors leave the connection usable"
-        );
+        assert_eq!(error.render(), "RPC error 1003: no session");
     }
 
     // ── map_tool: every single-step tool and rejection paths ─────────────
@@ -3378,7 +4537,7 @@ mod inprocess_tests {
         assert_eq!(failed["result"]["isError"], true);
         assert_eq!(
             failed["result"]["content"][0]["text"],
-            "error: unknown tool: nope"
+            "RPC error -32602: unknown tool: nope"
         );
         assert_eq!(daemon_log.lock().expect("daemon log").len(), 1);
 
@@ -3432,8 +4591,9 @@ mod inprocess_tests {
         );
     }
 
+    /// 收尾必须终止派生子进程，并等读写两侧都关闭后才算完成（第 5 条）。
     #[tokio::test]
-    async fn shutdown_kills_spawned_child_and_clears_it() {
+    async fn retire_kills_the_spawned_child_and_closes_both_sides() {
         let child = Command::new("sh")
             .arg("-c")
             .arg("sleep 30")
@@ -3441,17 +4601,26 @@ mod inprocess_tests {
             .spawn()
             .expect("spawn helper");
         let pid = child.id().expect("child pid");
-        let mut conn = failing_connection(Box::new(WriteFails));
-        conn.child = Some(child);
-        conn.shutdown();
-        assert!(conn.child.is_none(), "shutdown must take the child");
-        conn.shutdown();
+        let conn = Connection::spawn(
+            "spawned test".into(),
+            true,
+            Some(child),
+            None,
+            Box::new(Silent),
+            Box::new(StalledWrite { accept: usize::MAX }),
+        );
+        conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), conn.wait_closed())
+            .await
+            .expect("a retiring connection must close both sides");
+        assert!(conn.sides_closed(), "retirement must close both sides");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::path::Path::new(&format!("/proc/{pid}")).exists() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "child {pid} survived shutdown"
+                "child {pid} survived retirement"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3490,5 +4659,2200 @@ mod inprocess_tests {
             buf.iter().all(|byte| *byte == b'x' || *byte == b'\n'),
             "tail keeps the last bytes, not the first"
         );
+    }
+
+    // ── 会话内并发契约（C-162 第 1–5 条，AC-124–AC-129）──────────────────
+
+    /// 可编排的对端：请求转发给用例，应答由用例按任意顺序、任意时刻写回。
+    enum PeerCommand {
+        Line(String),
+    }
+
+    struct Peer {
+        requests: tokio::sync::mpsc::UnboundedReceiver<Value>,
+        commands: tokio::sync::mpsc::UnboundedSender<PeerCommand>,
+        log: Arc<StdMutex<Vec<Value>>>,
+    }
+
+    fn spawn_peer() -> (Arc<Connection>, Peer) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (requests_tx, requests) = tokio::sync::mpsc::unbounded_channel();
+        let (commands, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        tokio::spawn({
+            let log = Arc::clone(&log);
+            async move {
+                let (read, mut write) = tokio::io::split(server);
+                let mut reader = BufReader::new(read);
+                loop {
+                    let mut line = String::new();
+                    tokio::select! {
+                        command = command_rx.recv() => match command {
+                            Some(PeerCommand::Line(text)) => {
+                                let mut framed = text;
+                                framed.push('\n');
+                                let _ = write.write_all(framed.as_bytes()).await;
+                                let _ = write.flush().await;
+                            }
+                            None => break,
+                        },
+                        read = reader.read_line(&mut line) => match read {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+                                    log.lock().expect("request log").push(value.clone());
+                                    let _ = requests_tx.send(value);
+                                }
+                            }
+                        },
+                    }
+                }
+                // 退出时两半一起丢弃，客户端才观测到 EOF。
+                drop(write);
+                drop(reader);
+            }
+        });
+        let (read, write) = tokio::io::split(client);
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(read),
+            Box::new(write),
+        );
+        (
+            conn,
+            Peer {
+                requests,
+                commands,
+                log,
+            },
+        )
+    }
+
+    impl Peer {
+        async fn next_request(&mut self) -> Value {
+            tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+                .await
+                .expect("the peer must receive a request within 5s")
+                .expect("peer request channel")
+        }
+
+        fn reply(&self, id: u64, result: Value) {
+            let _ = self.commands.send(PeerCommand::Line(
+                json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+            ));
+        }
+
+        fn raw(&self, text: &str) {
+            let _ = self.commands.send(PeerCommand::Line(text.to_string()));
+        }
+
+        /// 同一次写入里送出多行：坏行之后的合法行也不得交付（第 4 条）。
+        fn raw_batch(&self, lines: &[String]) {
+            let _ = self.commands.send(PeerCommand::Line(lines.join("\n")));
+        }
+
+        fn requests(&self) -> Vec<Value> {
+            self.log.lock().expect("request log").clone()
+        }
+    }
+
+    fn request_id(value: &Value) -> u64 {
+        value["id"].as_u64().expect("service-side request id")
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "condition did not hold within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// AC-124：同一 MCP 会话里，截图待确认时状态查询仍在自身预算内返回，
+    /// 两条调用共用一条服务连接，并且应答按 id 乱序归属。
+    #[tokio::test]
+    async fn concurrent_tool_calls_share_one_connection_and_answer_out_of_order() {
+        let (conn, mut peer) = spawn_peer();
+        let server = AgentShellMcpServer::with_connection(conn);
+        let (mut client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            if let Ok(running) = serve_server(server, (server_in, server_out)).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let mut client_in = BufReader::new(client_in);
+
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "tsi-5288", "version": "0.1.0"}
+                }
+            }),
+        )
+        .await;
+        let _ = read_line_json(&mut client_in).await;
+        send_line(
+            &mut client_out,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+
+        // 截图以 60 秒等待发起，对端保持挂起。
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "screenshot",
+                    "arguments": {"target": "screen", "wait": "60s"}
+                }
+            }),
+        )
+        .await;
+        let shot = peer.next_request().await;
+        assert_eq!(shot["method"], "screenshot.capture");
+        assert_eq!(shot["params"]["wait_ms"], json!(60_000));
+        assert!(
+            shot["params"]["output_path"].as_str().is_some(),
+            "capture needs an output path: {shot}"
+        );
+
+        // 同一会话的第二条调用：状态查询。
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "daemon_status", "arguments": {}}
+            }),
+        )
+        .await;
+        let status = peer.next_request().await;
+        assert_eq!(status["method"], "daemon.status");
+
+        // 先回状态：截图仍在待确认。
+        peer.reply(request_id(&status), json!({"running": true}));
+        let response = read_line_json(&mut client_in).await;
+        assert_eq!(response["id"], 3);
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"running": true})
+        );
+
+        // 再回截图：两条调用各自拿到自己的结果。
+        peer.reply(request_id(&shot), json!({"path": "/tmp/shot.ppm"}));
+        let response = read_line_json(&mut client_in).await;
+        assert_eq!(response["id"], 2);
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"path": "/tmp/shot.ppm"})
+        );
+
+        // 连接判据：两条调用只走过这一条服务连接。
+        assert_eq!(peer.requests().len(), 2);
+
+        drop(client_out);
+        drop(client_in);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    /// AC-125：单次超时只结束本调用；首条合法迟到应答丢弃并结清，连接继续可用。
+    #[tokio::test]
+    async fn timed_out_call_is_abandoned_and_the_first_late_answer_is_discarded() {
+        let (conn, mut peer) = spawn_peer();
+        let x = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "slow.x",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_millis(100)),
+                )
+                .await
+            })
+        };
+        let x_id = request_id(&peer.next_request().await);
+        let y = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "slow.y",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let y_id = request_id(&peer.next_request().await);
+
+        // X 到截止只收一次超时（1005），此时 Y 仍在途。
+        let x_error = x.await.expect("X task").expect_err("X must time out");
+        let message = expect_transport(x_error, RpcErrorCode::BackendError);
+        assert!(message.contains("no response"), "{message}");
+
+        // 超时后同一连接再发 Z。
+        let z = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "z",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let z_id = request_id(&peer.next_request().await);
+
+        // 对端依次回 Z、X 的首条合法迟到应答、Y。
+        peer.reply(z_id, json!("z"));
+        peer.raw(&json!({"jsonrpc": "2.0", "id": x_id, "result": "late"}).to_string());
+        peer.reply(y_id, json!("y"));
+
+        assert_eq!(z.await.expect("Z task").expect("Z result"), json!("z"));
+        assert_eq!(y.await.expect("Y task").expect("Y result"), json!("y"));
+        assert!(
+            !conn.is_retired(),
+            "a single call timeout and one late answer must not retire the connection"
+        );
+        assert_eq!(
+            peer.requests().len(),
+            3,
+            "X must not be resent after it timed out"
+        );
+    }
+
+    /// AC-126：零字节写入耗尽预算只报本调用 1005，连接继续可用。
+    #[tokio::test]
+    async fn zero_byte_write_budget_exhaustion_keeps_the_connection() {
+        let conn = failing_connection(Box::new(StalledWrite { accept: 0 }));
+        let error = conn
+            .request(
+                "daemon.ping",
+                Value::Null,
+                Budget::starting_now(Duration::from_millis(50)),
+            )
+            .await
+            .expect_err("a stalled write must fail the call");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("before any byte was written"), "{message}");
+        assert!(
+            !conn.is_retired(),
+            "a zero-byte write timeout must keep the connection usable"
+        );
+    }
+
+    /// AC-126：半帧写入耗尽预算按帧失步 1005 退役连接，防止与下一请求拼接。
+    #[tokio::test]
+    async fn half_frame_write_budget_exhaustion_retires_the_connection() {
+        let conn = failing_connection(Box::new(StalledWrite { accept: 12 }));
+        let error = conn
+            .request(
+                "daemon.ping",
+                Value::Null,
+                Budget::starting_now(Duration::from_millis(50)),
+            )
+            .await
+            .expect_err("a half-frame write must fail the call");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("write frame desync"), "{message}");
+        assert!(
+            conn.is_retired(),
+            "a half-frame write must retire the connection"
+        );
+    }
+
+    /// AC-126：写入背压 + 另一调用排队时触发 EOF，两个旧调用都在各自预算内报 1001。
+    #[tokio::test]
+    async fn backpressure_and_eof_fail_writing_and_queued_calls_with_unavailable() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (read, _write) = tokio::io::split(client);
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(read),
+            Box::new(StalledWrite { accept: 0 }),
+        );
+        let writing = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "a",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(5)),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let queued = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "b",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(5)),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 对端结束连接：读循环见到 EOF，两个旧调用都要立即得到结论。
+        drop(server);
+        let writing = tokio::time::timeout(Duration::from_secs(1), writing)
+            .await
+            .expect("the writing call must end within its budget")
+            .expect("writing task");
+        let queued = tokio::time::timeout(Duration::from_secs(1), queued)
+            .await
+            .expect("the queued call must end within its budget")
+            .expect("queued task");
+        let writing = expect_transport(
+            writing.expect_err("write must fail"),
+            RpcErrorCode::DaemonUnavailable,
+        );
+        assert!(
+            writing.contains("closed the connection") || writing.contains("连接收尾中"),
+            "{writing}"
+        );
+        let queued = expect_transport(
+            queued.expect_err("queued call must fail"),
+            RpcErrorCode::DaemonUnavailable,
+        );
+        assert!(
+            queued.contains("连接收尾中") || queued.contains("closed the connection"),
+            "{queued}"
+        );
+    }
+
+    /// AC-126：收尾期内的新调用立即 1001，消息以 `连接收尾中` 开头，且不写旧连接。
+    #[tokio::test]
+    async fn retiring_connection_rejects_new_calls_without_writing() {
+        let (conn, peer) = spawn_peer();
+        conn.retire(Arc::new(RetireReason::Protocol("test teardown".into())))
+            .await;
+        let error = conn
+            .request(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("a retiring connection must reject new calls");
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(message.starts_with("连接收尾中"), "{message}");
+        assert!(
+            peer.requests().is_empty(),
+            "a retiring connection must not start a new write"
+        );
+    }
+
+    /// AC-126：只有旧读写两侧都关闭后，替代连接才建立，首个服务标识为 1。
+    #[tokio::test]
+    async fn replacement_connection_starts_service_ids_at_one() {
+        let dir = temp_dir("replacement");
+        let socket = dir.join("agent-shell.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Value>();
+        let serving = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read request");
+                let request: Value = serde_json::from_str(line.trim()).expect("request json");
+                let _ = seen_tx.send(request.clone());
+                writeln!(
+                    writer,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": true}})
+                )
+                .expect("write reply");
+                // 连接一结束就关掉：下一条调用必须建替代连接。
+            }
+        });
+
+        let identity = PeerIdentity {
+            pid: std::process::id(),
+            start_id: process_start_id(std::process::id()).expect("own process start id"),
+        };
+        let session = Session::with_state(
+            None,
+            Some(ServiceForm::Resident {
+                path: socket.clone(),
+                instance: identity,
+            }),
+        );
+
+        let first = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("first call");
+        assert_eq!(first, json!({"ok": true}));
+
+        // 等旧连接两侧都关闭：会话才允许建立替代连接。
+        let conn = session.current_connection().expect("connection installed");
+        tokio::time::timeout(Duration::from_secs(2), conn.wait_closed())
+            .await
+            .expect("the old connection must close");
+
+        let second = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("replacement call");
+        assert_eq!(second, json!({"ok": true}));
+
+        let first_request = seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first request");
+        let second_request = seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replacement request");
+        assert_eq!(first_request["id"], json!(1));
+        assert_eq!(
+            second_request["id"],
+            json!(1),
+            "a replacement connection starts its service ids at 1"
+        );
+        serving.join().expect("serving thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-126：实例比对以 PID 与进程启动标识为输入；同 PID 不同启动标识必须拒绝。
+    #[test]
+    fn instance_comparison_rejects_a_restarted_pid() {
+        let recorded = PeerIdentity {
+            pid: 4242,
+            start_id: 1_000,
+        };
+        let same = PeerIdentity {
+            pid: 4242,
+            start_id: 1_000,
+        };
+        let restarted = PeerIdentity {
+            pid: 4242,
+            start_id: 2_000,
+        };
+        let other = PeerIdentity {
+            pid: 5353,
+            start_id: 1_000,
+        };
+        assert!(
+            instance_matches(&recorded, &same, true),
+            "same instance + alive"
+        );
+        assert!(
+            !instance_matches(&recorded, &restarted, true),
+            "same pid with a different start identifier is a restarted process"
+        );
+        assert!(
+            !instance_matches(&recorded, &other, true),
+            "another pid took the endpoint"
+        );
+        assert!(
+            !instance_matches(&recorded, &same, false),
+            "the original instance must still be alive"
+        );
+    }
+
+    /// AC-127：合法通知不结束调用、也不重置预算（死线仍是收到请求后的 150 毫秒）。
+    ///
+    /// 用虚拟时间量出死线本身：通知若在中段重置了计时器，超时时刻会晚于 150 毫秒。
+    #[tokio::test(start_paused = true)]
+    async fn notifications_do_not_extend_the_call_deadline() {
+        let (conn, mut peer) = spawn_peer();
+        let started = Instant::now();
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "daemon.status",
+                    json!({}),
+                    Budget::starting_now(Duration::from_millis(150)),
+                )
+                .await
+            })
+        };
+        let _id = request_id(&peer.next_request().await);
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            peer.raw(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "events.notify",
+                    "params": {"kind": "WindowOpened"}
+                })
+                .to_string(),
+            );
+        }
+        let error = call
+            .await
+            .expect("call task")
+            .expect_err("the deadline must hold");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("no response"), "{message}");
+        assert!(
+            !conn.is_retired(),
+            "a single call timeout after notifications must keep the connection"
+        );
+        let elapsed = Instant::now().duration_since(started);
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(180),
+            "notifications must not reset the original deadline: {elapsed:?}"
+        );
+    }
+
+    /// AC-127：逐类坏行按第 4 条退役连接，在途调用各收一次 1005。
+    #[tokio::test]
+    async fn protocol_violations_retire_the_connection_with_one_backend_error() {
+        type Script = fn(u64) -> String;
+        let cases: Vec<(&str, Script)> = vec![
+            ("string id", |_| {
+                r#"{"jsonrpc":"2.0","id":"1","result":{}}"#.to_string()
+            }),
+            ("unknown id", |_| {
+                r#"{"jsonrpc":"2.0","id":99,"result":{}}"#.to_string()
+            }),
+            ("neither result nor error", |id| {
+                format!(r#"{{"jsonrpc":"2.0","id":{id}}}"#)
+            }),
+            ("no id and no method", |_| {
+                r#"{"jsonrpc":"2.0","params":{}}"#.to_string()
+            }),
+            ("missing jsonrpc version", |id| {
+                format!(r#"{{"id":{id},"result":{{}}}}"#)
+            }),
+            ("invalid notification params", |_| {
+                r#"{"jsonrpc":"2.0","method":"events.notify","params":"x"}"#.to_string()
+            }),
+            ("error without integer code", |id| {
+                format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":"1005","message":"x"}}}}"#)
+            }),
+        ];
+        for (name, script) in cases {
+            let (conn, mut peer) = spawn_peer();
+            let call = {
+                let conn = Arc::clone(&conn);
+                tokio::spawn(async move {
+                    conn.request(
+                        "daemon.status",
+                        json!({}),
+                        Budget::starting_now(Duration::from_secs(2)),
+                    )
+                    .await
+                })
+            };
+            let id = request_id(&peer.next_request().await);
+            peer.raw(&script(id));
+            let error = call.await.expect("call task").expect_err(name);
+            let message = expect_transport(error, RpcErrorCode::BackendError);
+            assert!(
+                message.contains("protocol error from socket test"),
+                "{name}: {message}"
+            );
+            assert!(conn.is_retired(), "{name}: must retire the connection");
+        }
+    }
+
+    /// AC-127：无在途调用时只退役连接；下一调用使用替代连接，首个标识为 1。
+    #[tokio::test]
+    async fn protocol_error_without_calls_retires_without_answering_anyone() {
+        let (conn, peer) = spawn_peer();
+        peer.raw(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        wait_until(|| conn.is_retired()).await;
+        let error = conn
+            .request(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("a retired connection must reject new calls");
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(message.starts_with("连接收尾中"), "{message}");
+    }
+
+    /// AC-127：同一次写入里的坏行先到，后续合法应答也不得交付，两条在途调用均 1005。
+    #[tokio::test]
+    async fn bad_line_then_valid_line_in_one_write_delivers_neither() {
+        let (conn, mut peer) = spawn_peer();
+        let first = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "a",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let _first_id = request_id(&peer.next_request().await);
+        let second = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "b",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let second_id = request_id(&peer.next_request().await);
+        peer.raw_batch(&[
+            r#"{"jsonrpc":"2.0","id":"x","result":{}}"#.to_string(),
+            json!({"jsonrpc": "2.0", "id": second_id, "result": {"leaked": true}}).to_string(),
+        ]);
+
+        let first = first
+            .await
+            .expect("first task")
+            .expect_err("bad line must fail a");
+        let second = second
+            .await
+            .expect("second task")
+            .expect_err("bad line must fail b");
+        assert_eq!(
+            expect_transport(first, RpcErrorCode::BackendError),
+            "protocol error from socket test: response id \"x\" is not a positive integer"
+        );
+        assert!(
+            expect_transport(second, RpcErrorCode::BackendError).contains("protocol error"),
+            "the legal line after the bad one must not be delivered"
+        );
+        assert!(conn.is_retired());
+    }
+
+    /// AC-127：已结清标识上的重复应答按协议错误退役连接。
+    #[tokio::test]
+    async fn duplicate_response_on_a_settled_id_retires_the_connection() {
+        let (conn, mut peer) = spawn_peer();
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "a",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let id = request_id(&peer.next_request().await);
+        peer.reply(id, json!(1));
+        assert_eq!(
+            call.await.expect("call task").expect("first answer"),
+            json!(1)
+        );
+        peer.reply(id, json!(2));
+        wait_until(|| conn.is_retired()).await;
+    }
+
+    /// AC-126：瞬态形态在旧子进程退出且两侧关闭后，按原启动条件派生新子进程。
+    #[tokio::test]
+    async fn transient_form_respawns_after_the_old_child_exits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("transient");
+        let script = dir.join("fake-daemon.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  [ -n \"$id\" ] && printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"pid\":%s,\"service_id\":%s}}\\n' \"$id\" \"$$\" \"$id\"\ndone\n",
+        )
+        .expect("write fake daemon script");
+        let mut perms = std::fs::metadata(&script)
+            .expect("script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("mark script executable");
+
+        let session = Session::with_state(
+            None,
+            Some(ServiceForm::Transient {
+                bin: script.display().to_string(),
+            }),
+        );
+        let first = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(5)),
+            )
+            .await
+            .expect("first transient call");
+        assert_eq!(first["service_id"], json!(1));
+        let first_pid = first["pid"].as_u64().expect("child pid");
+
+        let conn = session.current_connection().expect("connection installed");
+        conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), conn.wait_closed())
+            .await
+            .expect("the old transient child must exit and close both sides");
+
+        let second = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(5)),
+            )
+            .await
+            .expect("replacement transient call");
+        assert_ne!(
+            second["pid"].as_u64().expect("new child pid"),
+            first_pid,
+            "a new transient child must be spawned after the old one exits"
+        );
+        assert_eq!(
+            second["service_id"],
+            json!(1),
+            "the replacement connection starts its service ids at 1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-126：固定的常驻端点不可达时，在原预算内报 1001 而不是回退或另选端点。
+    #[tokio::test]
+    async fn resident_replacement_rejects_a_missing_endpoint_with_unavailable() {
+        let dir = temp_dir("gone");
+        let socket = dir.join("gone.sock");
+        let session = Session::with_state(
+            None,
+            Some(ServiceForm::Resident {
+                path: socket.clone(),
+                instance: PeerIdentity {
+                    pid: std::process::id(),
+                    start_id: 1,
+                },
+            }),
+        );
+        let error = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(1)),
+            )
+            .await
+            .expect_err("a missing fixed endpoint must fail");
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(
+            message.contains("cannot connect to daemon socket"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-129：截图等待参数在 MCP 入口折算与校验，非法入参一律 -32602 且不触达服务。
+    #[tokio::test]
+    async fn screenshot_wait_params_are_validated_at_the_entry() {
+        let valid = [
+            (json!({"target": "screen"}), 3_000u64),
+            (json!({"target": "screen", "wait": "60s"}), 60_000),
+            (json!({"target": "screen", "wait_ms": 60_000}), 60_000),
+            (json!({"target": "screen", "wait": " 0.5009 S "}), 500),
+            (json!({"target": "screen", "wait": "2m"}), 120_000),
+            (json!({"target": "screen", "wait": "500"}), 500),
+        ];
+        for (args, expected) in valid {
+            let (server, log) =
+                Fake::new(vec![Reply::Result(json!({"saved": true}))]).into_server();
+            server
+                .execute_tool("screenshot", &args)
+                .await
+                .unwrap_or_else(|error| panic!("{args} must be valid: {}", error.render()));
+            let requests = log.lock().expect("daemon log").clone();
+            assert_eq!(requests[0]["params"]["wait_ms"], json!(expected), "{args}");
+        }
+
+        let invalid = [
+            json!({"target": "screen", "wait_ms": 499}),
+            json!({"target": "screen", "wait_ms": 120_001}),
+            json!({"target": "screen", "wait": null}),
+            json!({"target": "screen", "wait_ms": null}),
+            json!({"target": "screen", "wait_ms": "30000"}),
+            json!({"target": "screen", "wait": 30}),
+            json!({"target": "screen", "wait": "30s", "wait_ms": 30_000}),
+            json!({"target": "screen", "wait": "10x"}),
+            json!({"target": "screen", "wait": "-5s"}),
+            json!({"target": "screen", "wait": ".5s"}),
+            json!({"target": "screen", "wait": "1.s"}),
+        ];
+        for args in invalid {
+            let (server, log) = Fake::new(Vec::new()).into_server();
+            let error = server.execute_tool("screenshot", &args).await.unwrap_err();
+            assert!(
+                error.render().starts_with("RPC error -32602:"),
+                "{args} must be an invalid-params error: {}",
+                error.render()
+            );
+            assert!(
+                log.lock().expect("daemon log").is_empty(),
+                "{args} must not reach the service"
+            );
+        }
+    }
+
+    /// AC-129：截图死线是「等待 + 2 秒」，服务在死线前的合法方法错误保留原码与说明。
+    #[tokio::test(start_paused = true)]
+    async fn screenshot_service_error_before_the_deadline_is_preserved() {
+        let (server, _log) = Fake::new(vec![Reply::ErrorAfter(
+            Duration::from_secs(59),
+            RpcErrorCode::BackendError as i32,
+            "portal rejected the request".into(),
+        )])
+        .into_server();
+        let error = server
+            .execute_tool("screenshot", &json!({"target": "screen", "wait": "60s"}))
+            .await
+            .expect_err("the service error is still a tool error");
+        let (code, message) = expect_rpc(error);
+        assert_eq!(code, RpcErrorCode::BackendError as i32);
+        assert_eq!(message, "portal rejected the request");
+    }
+
+    /// AC-129：排队时间计入原死线——排队 3 秒、应答晚于第 62 秒仍在原死线报超时。
+    #[tokio::test(start_paused = true)]
+    async fn screenshot_deadline_is_not_extended_by_queueing() {
+        let (conn, mut peer) = spawn_peer();
+        // 先占住写入资格，截图请求在队列中等待 3 秒。
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let holder = Arc::clone(&conn);
+        tokio::spawn(async move {
+            let guard = holder.writer.lock().await;
+            let _ = ready_tx.send(());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(guard);
+        });
+        ready_rx.await.expect("the write slot must be taken first");
+
+        let received = Instant::now();
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "screenshot.capture",
+                    json!({"output_path": "/tmp/shot.ppm", "wait_ms": 60_000u64}),
+                    Budget::from_receipt(received, screenshot_rpc_timeout(60_000)),
+                )
+                .await
+            })
+        };
+        let request = peer.next_request().await;
+        let id = request_id(&request);
+        // 应答晚于第 62 秒（排队 3 秒 + 服务 59.5 秒）。
+        let commands = peer.commands.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(59_500)).await;
+            let _ = commands.send(PeerCommand::Line(
+                json!({"jsonrpc": "2.0", "id": id, "result": {"late": true}}).to_string(),
+            ));
+        });
+
+        let error = call
+            .await
+            .expect("call task")
+            .expect_err("original deadline must hold");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(
+            message.contains("no response") && message.contains("screenshot.capture"),
+            "{message}"
+        );
+        let elapsed = Instant::now().duration_since(received);
+        assert!(
+            elapsed >= Duration::from_secs(62) && elapsed < Duration::from_secs(63),
+            "the deadline must stay at 62s from receipt, not restart after queueing: {elapsed:?}"
+        );
+    }
+
+    // ── 真实 MCP 入口的预算起点（C-162 第 1 条）────────────────────────────
+
+    /// 逐行 JSON-RPC 的 rmcp 传输层：测试用它驱动真实的 `serve_server`。
+    struct RawTransport<R, W> {
+        reader: BufReader<R>,
+        writer: Arc<Mutex<W>>,
+    }
+
+    impl<R, W> Transport<RoleServer> for RawTransport<R, W>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        type Error = std::io::Error;
+
+        fn send(
+            &mut self,
+            item: TxJsonRpcMessage<RoleServer>,
+        ) -> impl Future<Output = Result<(), std::io::Error>> + Send + 'static {
+            let writer = Arc::clone(&self.writer);
+            async move {
+                let line = serde_json::to_vec(&item)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let mut writer = writer.lock().await;
+                writer.write_all(&line).await?;
+                writer.write_all(b"\n").await?;
+                writer.flush().await
+            }
+        }
+
+        async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => None,
+                Ok(_) => serde_json::from_str(line.trim()).ok(),
+            }
+        }
+
+        fn close(&mut self) -> impl Future<Output = Result<(), std::io::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// 收包记账之后再延迟交给 handler：模拟 rmcp 取包到 handler 首次调度的延迟；
+    /// 这段延迟必须计入调用已用时间（C-162 第 1 条）。
+    ///
+    /// 待交付的消息存在 `pending` 里、不放进 future 的栈上：rmcp 的取包分支可能被
+    /// 同一次 select 的其它分支取消，取消后消息不能丢。
+    struct DispatchDelay<T> {
+        inner: T,
+        delay: Duration,
+        pending: Option<(Instant, RxJsonRpcMessage<RoleServer>)>,
+    }
+
+    impl<T> DispatchDelay<T>
+    where
+        T: Transport<RoleServer>,
+    {
+        fn new(inner: T, delay: Duration) -> Self {
+            Self {
+                inner,
+                delay,
+                pending: None,
+            }
+        }
+    }
+
+    impl<T> Transport<RoleServer> for DispatchDelay<T>
+    where
+        T: Transport<RoleServer>,
+    {
+        type Error = T::Error;
+
+        fn send(
+            &mut self,
+            item: TxJsonRpcMessage<RoleServer>,
+        ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+            self.inner.send(item)
+        }
+
+        async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+            loop {
+                if let Some((ready_at, _)) = &self.pending {
+                    let ready_at = *ready_at;
+                    if Instant::now() < ready_at {
+                        tokio::time::sleep_until(ready_at).await;
+                    }
+                    if let Some((_, message)) = self.pending.take() {
+                        return Some(message);
+                    }
+                    continue;
+                }
+                let message = self.inner.receive().await;
+                match message {
+                    Some(message) if request_id_of(&message).is_some() => {
+                        self.pending = Some((Instant::now() + self.delay, message));
+                    }
+                    other => return other,
+                }
+            }
+        }
+
+        fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+            self.inner.close()
+        }
+    }
+
+    async fn read_json_unbounded(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("read response line");
+        serde_json::from_str(line.trim()).expect("response is JSON")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_budgets_start_at_the_transport_receipt_through_the_real_entry() {
+        let (conn, _peer) = spawn_peer();
+        let receipts: Receipts = Arc::new(StdMutex::new(HashMap::new()));
+        let server = AgentShellMcpServer::with_state_and_receipts(
+            Some(ServiceForm::Transient {
+                bin: "/nonexistent/agent-shell-daemon".into(),
+            }),
+            Some(conn),
+            Arc::clone(&receipts),
+        );
+        let (mut client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        let transport = DispatchDelay::new(
+            ReceiptTransport {
+                inner: RawTransport {
+                    reader: BufReader::new(server_in),
+                    writer: Arc::new(Mutex::new(server_out)),
+                },
+                receipts,
+            },
+            Duration::from_secs(3),
+        );
+        let task = tokio::spawn(async move {
+            if let Ok(running) = serve_server(server, transport).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let mut client_in = BufReader::new(client_in);
+
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "budget", "version": "0.1.0"}
+                }
+            }),
+        )
+        .await;
+        let init = read_json_unbounded(&mut client_in).await;
+        assert_eq!(init["id"], 1);
+        send_line(
+            &mut client_out,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+
+        // 状态工具：10 秒死线从传输层收包起算，3 秒调度延迟不能免计。
+        let sent = Instant::now();
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "daemon_status", "arguments": {}}
+            }),
+        )
+        .await;
+        let status = read_json_unbounded(&mut client_in).await;
+        let elapsed = Instant::now().duration_since(sent);
+        assert_eq!(status["result"]["isError"], json!(true), "{status}");
+        assert!(
+            elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(11),
+            "the status budget must start at the transport receipt: {elapsed:?}"
+        );
+
+        // 截图工具：62 秒原始死线同样从收包起算，不因调度延迟变成 65 秒。
+        let sent = Instant::now();
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "screenshot",
+                    "arguments": {"target": "screen", "wait": "60s"}
+                }
+            }),
+        )
+        .await;
+        let shot = read_json_unbounded(&mut client_in).await;
+        let elapsed = Instant::now().duration_since(sent);
+        assert_eq!(shot["result"]["isError"], json!(true), "{shot}");
+        assert!(
+            elapsed >= Duration::from_secs(62) && elapsed < Duration::from_secs(63),
+            "the screenshot budget must keep 62s from the transport receipt: {elapsed:?}"
+        );
+        task.abort();
+    }
+
+    /// AC-125：应答在截止后才被读到——即便等待者还没被调度，也必须是该调用的
+    /// 超时，不能因为等待者晚跑而变成成功；同一标识的第二次应答按第 4 条判错。
+    #[tokio::test(start_paused = true)]
+    async fn late_answer_is_a_timeout_even_before_the_waiter_runs() {
+        let (conn, mut peer) = spawn_peer();
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "late",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(10)),
+                )
+                .await
+            })
+        };
+        let id = request_id(&peer.next_request().await);
+        conn.deliver(
+            &json!({"jsonrpc": "2.0", "id": id, "result": "late"}).to_string(),
+            Instant::now() + Duration::from_secs(11),
+        )
+        .expect("a late but well-formed answer is the first late answer, not a protocol error");
+        let error = call
+            .await
+            .expect("call task")
+            .expect_err("the call must time out");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("no response"), "{message}");
+        assert!(
+            !conn.is_retired(),
+            "a late answer must keep the connection usable"
+        );
+        peer.reply(id, json!(1));
+        wait_until(|| conn.is_retired()).await;
+    }
+
+    /// AC-125 反向：截止前被校验的应答，即便等待者晚调度也仍是本调用的结果。
+    #[tokio::test(start_paused = true)]
+    async fn answer_validated_before_the_deadline_survives_a_late_waiter() {
+        let (conn, mut peer) = spawn_peer();
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "x",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(10)),
+                )
+                .await
+            })
+        };
+        let id = request_id(&peer.next_request().await);
+        conn.deliver(
+            &json!({"jsonrpc": "2.0", "id": id, "result": "on time"}).to_string(),
+            Instant::now(),
+        )
+        .expect("an on-time answer is delivered");
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(
+            call.await.expect("call task").expect("on-time answer"),
+            json!("on time")
+        );
+    }
+
+    /// 写侧闸门：`open` 前 `poll_write` 保持 Pending（零字节阻塞用例）。
+    struct GatedWrite {
+        inner: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        open: Arc<AtomicBool>,
+        waker: Arc<StdMutex<Option<std::task::Waker>>>,
+    }
+
+    impl AsyncWrite for GatedWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            if !this.open.load(Ordering::SeqCst) {
+                *this.waker.lock().expect("gate waker") = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    /// 记录写入字节的 writer：判定「过期调用零写入」。
+    struct RecordingWrite {
+        written: Arc<StdMutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for RecordingWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.written
+                .lock()
+                .expect("written log")
+                .extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 未发送标识上的应答不得结清该调用（第 2、4 条）。
+    #[tokio::test]
+    async fn response_before_the_request_is_fully_sent_is_a_protocol_error() {
+        let (mut reader_peer, reader_side) = tokio::io::duplex(64 * 1024);
+        let (_write_peer, write_side) = tokio::io::duplex(64 * 1024);
+        let (read_half, _) = tokio::io::split(reader_side);
+        let (_, write_half) = tokio::io::split(write_side);
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(read_half),
+            Box::new(GatedWrite {
+                inner: write_half,
+                open: Arc::new(AtomicBool::new(false)),
+                waker: Arc::new(StdMutex::new(None)),
+            }),
+        );
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "first",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(5)),
+                )
+                .await
+            })
+        };
+        wait_until(|| conn.lock_calls().pending.len() == 1).await;
+        reader_peer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+            .await
+            .expect("write answer for an unsent id");
+        let error = call
+            .await
+            .expect("call task")
+            .expect_err("an answer must not settle an unsent id");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(
+            message.contains("before its request was fully sent"),
+            "{message}"
+        );
+        assert!(conn.is_retired());
+    }
+
+    /// EOF 截断的未完成应答行不是完整帧，不得作为成功结果交付（第 4 条）。
+    #[tokio::test]
+    async fn unterminated_response_line_is_never_delivered() {
+        let (peer, client) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client);
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(read),
+            Box::new(write),
+        );
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "x",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let (peer_read, mut peer_write) = tokio::io::split(peer);
+        let mut lines = BufReader::new(peer_read);
+        let mut line = String::new();
+        lines.read_line(&mut line).await.expect("request line");
+        let id = request_id(&serde_json::from_str(line.trim()).expect("request json"));
+        peer_write
+            .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\"x\"}}").as_bytes())
+            .await
+            .expect("write a frame without its terminator");
+        drop(peer_write);
+        drop(lines);
+        let error = call
+            .await
+            .expect("call task")
+            .expect_err("an unterminated frame must not be delivered");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("newline terminator"), "{message}");
+        assert!(conn.is_retired());
+    }
+
+    /// 第 3 条：协议错时写入中与排队中的旧调用都取已确定的原因（1005），
+    /// 不是收尾期新调用专用的 `连接收尾中`（1001）。
+    #[tokio::test]
+    async fn protocol_error_fails_writing_and_queued_calls_with_backend_error() {
+        let (mut peer, client) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client);
+        drop(write);
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(read),
+            Box::new(StalledWrite { accept: 0 }),
+        );
+        let writing = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "a",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(5)),
+                )
+                .await
+            })
+        };
+        wait_until(|| conn.lock_calls().pending.len() == 1).await;
+        let queued = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "b",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(5)),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        peer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":{}}\n")
+            .await
+            .expect("write a bad line");
+        for call in [writing, queued] {
+            let error = call
+                .await
+                .expect("call task")
+                .expect_err("the connection-level error must end the call");
+            let message = expect_transport(error, RpcErrorCode::BackendError);
+            assert!(
+                message.contains("protocol error from socket test"),
+                "{message}"
+            );
+            assert!(!message.contains(CLOSING_PREFIX), "{message}");
+        }
+    }
+
+    /// AC-126：零字节写入超时不写任何字节，同一连接的下一次调用仍然可用。
+    #[tokio::test]
+    async fn zero_byte_timeout_keeps_the_connection_for_the_next_write() {
+        let (peer, client) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(client);
+        let open = Arc::new(AtomicBool::new(false));
+        let waker: Arc<StdMutex<Option<std::task::Waker>>> = Arc::new(StdMutex::new(None));
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(read),
+            Box::new(GatedWrite {
+                inner: write,
+                open: Arc::clone(&open),
+                waker: Arc::clone(&waker),
+            }),
+        );
+        let first = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "first",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_millis(50)),
+                )
+                .await
+            })
+        };
+        wait_until(|| conn.lock_calls().pending.len() == 1).await;
+        let error = first
+            .await
+            .expect("call task")
+            .expect_err("a stalled first byte must time out");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("before any byte was written"), "{message}");
+        assert!(!conn.is_retired());
+        let mut peer = BufReader::new(peer);
+        let mut line = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.read_line(&mut line))
+                .await
+                .is_err(),
+            "a zero-byte timeout must not forward any byte"
+        );
+        open.store(true, Ordering::SeqCst);
+        if let Some(waker) = waker.lock().expect("gate waker").take() {
+            waker.wake();
+        }
+        let second = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "second",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_secs(2)),
+                )
+                .await
+            })
+        };
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), peer.read_line(&mut line))
+            .await
+            .expect("the same connection must accept the next frame")
+            .expect("read the request line");
+        let id = request_id(&serde_json::from_str(line.trim()).expect("request json"));
+        peer.write_all(
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\"ok\"}}\n").as_bytes(),
+        )
+        .await
+        .expect("reply");
+        assert_eq!(
+            second.await.expect("call task").expect("second"),
+            json!("ok")
+        );
+    }
+
+    /// 第 1 条：死线与写入资格同时就绪时死线先裁决——过期调用零写入。
+    #[tokio::test(start_paused = true)]
+    async fn expired_deadline_wins_over_a_ready_write_slot() {
+        let written = Arc::new(StdMutex::new(Vec::new()));
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(Silent),
+            Box::new(RecordingWrite {
+                written: Arc::clone(&written),
+            }),
+        );
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let holder = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                let guard = conn.writer.lock().await;
+                let _ = ready_tx.send(());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(guard);
+            })
+        };
+        ready_rx.await.expect("the write slot is held first");
+        let error = conn
+            .request(
+                "late",
+                Value::Null,
+                Budget::starting_now(Duration::from_secs(5)),
+            )
+            .await
+            .expect_err("the deadline must decide, not the ready write slot");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(
+            message.contains("queued for write eligibility"),
+            "{message}"
+        );
+        holder.await.expect("holder task");
+        assert!(
+            written.lock().expect("written log").is_empty(),
+            "an expired call must not write a single byte"
+        );
+    }
+
+    /// AC-126：只有旧读写两侧都真实关闭后才建替代连接；收尾期内的新调用立即
+    /// 1001 且不 accept、不写；闭合后并发调用共用一条替代连接，首个标识为 1。
+    #[tokio::test]
+    async fn replacement_accepts_once_after_both_sides_close() {
+        let dir = temp_dir("barrier");
+        let socket = dir.join("agent-shell.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (requests_tx, requests_rx) = std::sync::mpsc::channel::<Value>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let serving = std::thread::spawn({
+            let accepts = Arc::clone(&accepts);
+            move || loop {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let index = accepts.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                if index == 1 {
+                    // 应答第一个请求后保持连接开启，直到测试放行。
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let request: Value = serde_json::from_str(line.trim()).expect("request json");
+                    let _ = requests_tx.send(request.clone());
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": {}})
+                    );
+                    if release_rx.recv().is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                // 第二条连接：读并应答两条请求后退出。
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(line.trim()).expect("request json");
+                    let _ = requests_tx.send(request.clone());
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": {}})
+                    );
+                }
+                return;
+            }
+        });
+
+        let identity = PeerIdentity {
+            pid: std::process::id(),
+            start_id: process_start_id(std::process::id()).expect("own process start id"),
+        };
+        let session = Session::with_state(
+            None,
+            Some(ServiceForm::Resident {
+                path: socket.clone(),
+                instance: identity,
+            }),
+        );
+        session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("first call");
+        let conn = session.current_connection().expect("connection installed");
+
+        conn.retire(Arc::new(RetireReason::Protocol("test teardown".into())))
+            .await;
+        assert!(
+            !conn.sides_closed(),
+            "the peer still holds the read side open in this fixture"
+        );
+        // 收尾中：立即 1001、不 accept、不写。
+        let error = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("a closing connection must reject new calls");
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(message.starts_with(CLOSING_PREFIX), "{message}");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "no replacement may be opened while the old read side is still open"
+        );
+        assert_eq!(requests_rx.try_iter().count(), 1);
+
+        release_tx.send(()).expect("release the first connection");
+        tokio::time::timeout(Duration::from_secs(2), conn.wait_closed())
+            .await
+            .expect("the old connection must close both sides");
+
+        let (first, second) = tokio::join!(
+            session.call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2))
+            ),
+            session.call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2))
+            ),
+        );
+        first.expect("first replacement call");
+        second.expect("second replacement call");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "concurrent calls must share exactly one replacement connection"
+        );
+        let seen: Vec<Value> = requests_rx.try_iter().collect();
+        assert_eq!(seen.len(), 2, "both concurrent calls must reach the peer");
+        assert_eq!(
+            seen[0]["id"],
+            json!(1),
+            "a replacement connection starts its service ids at 1"
+        );
+        serving.join().expect("serving thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-126：实例信号必须与当前连接的对端绑定；缺失或指向别的进程时校验失败。
+    #[tokio::test]
+    async fn peer_identity_binds_pid_and_start_id_to_the_connection_peer() {
+        let dir = temp_dir("peerid");
+        let socket = dir.join("s.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let client = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("connect endpoint");
+        let (server_side, _) = listener.accept().await.expect("accept");
+        let own_pid = std::process::id();
+        let identity = peer_identity(&client, Some(own_pid), &socket).expect("bound identity");
+        assert_eq!(
+            identity,
+            PeerIdentity {
+                pid: own_pid,
+                start_id: process_start_id(own_pid).expect("own start id"),
+            }
+        );
+        // 连接对端描述符指向本进程：换个 PID 就是「无法绑定」，不发请求也不回退。
+        let error = peer_identity(&client, Some(own_pid + 1), &socket)
+            .expect_err("a mismatching peer pid must fail the identity check");
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(
+            message.contains("peer descriptor names another process"),
+            "{message}"
+        );
+        let error = peer_identity(&client, None, &socket).expect_err("no pid cannot be bound");
+        assert!(
+            expect_transport(error, RpcErrorCode::DaemonUnavailable).contains("no PID"),
+            "a missing pid is a binding failure"
+        );
+        drop(server_side);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-126：同路径换实例被拒且不发请求；新 MCP 会话可重新选择当前实例。
+    ///
+    /// 环境变量锁跨 await 持有是有意的：与其它改 `AGENT_SHELL_SOCKET` 的用例互斥，
+    /// 首接选择才不会被别的用例改写。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn resident_replacement_rejects_a_different_instance_without_sending() {
+        let dir = temp_dir("instance");
+        let socket = dir.join("agent-shell.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+        let serving = std::thread::spawn(move || {
+            // 两次 accept：被拒的候选连接（无请求）与新会话的连接（一条请求）。
+            for stream in listener.incoming().take(2) {
+                let Ok(stream) = stream else {
+                    return;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => continue,
+                    Ok(_) => {}
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let _ = lines_tx.send(line.clone());
+                let _ = writeln!(
+                    writer,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": true}})
+                );
+            }
+        });
+        let recorded = PeerIdentity {
+            pid: std::process::id(),
+            start_id: process_start_id(std::process::id()).expect("own start id") + 1,
+        };
+        let session = Session::with_state(
+            None,
+            Some(ServiceForm::Resident {
+                path: socket.clone(),
+                instance: recorded,
+            }),
+        );
+        let error = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("a different instance must be rejected");
+        let message = expect_transport(error, RpcErrorCode::DaemonUnavailable);
+        assert!(
+            message.contains("cannot reach the daemon instance"),
+            "{message}"
+        );
+        assert!(
+            lines_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a rejected candidate must not carry a request"
+        );
+        // 新 MCP 会话按同一路径重新选择：这次记录的是当前实例身份。
+        let _guard = env_lock();
+        let previous = std::env::var_os("AGENT_SHELL_SOCKET");
+        std::env::set_var("AGENT_SHELL_SOCKET", &socket);
+        let fresh = Session::new();
+        let ok = fresh
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("a new session reattaches to the current instance");
+        assert_eq!(ok, json!({"ok": true}));
+        match previous {
+            Some(value) => std::env::set_var("AGENT_SHELL_SOCKET", value),
+            None => std::env::remove_var("AGENT_SHELL_SOCKET"),
+        }
+        if let Some(conn) = fresh.current_connection() {
+            conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+                .await;
+            conn.wait_closed().await;
+        }
+        drop(fresh);
+        if let Some(conn) = session.current_connection() {
+            conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+                .await;
+            conn.wait_closed().await;
+        }
+        serving.join().expect("serving thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-129：瞬态形态的调用预算同样是入口给的死线，不由派生/排队重算。
+    #[tokio::test(start_paused = true)]
+    async fn transient_form_call_budget_is_the_entry_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("transient_budget");
+        let script = dir.join("silent-daemon.sh");
+        std::fs::write(&script, "#!/bin/sh\ncat > /dev/null\n").expect("write silent daemon");
+        let mut perms = std::fs::metadata(&script)
+            .expect("script metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("mark script executable");
+        let session = Session::with_state(
+            None,
+            Some(ServiceForm::Transient {
+                bin: script.display().to_string(),
+            }),
+        );
+        let received = Instant::now();
+        let error = session
+            .call(
+                method::SCREENSHOT_CAPTURE,
+                json!({"output_path": "/tmp/tsi-5288-budget.png", "wait_ms": 60_000u64}),
+                Budget::from_receipt(received, screenshot_rpc_timeout(60_000)),
+            )
+            .await
+            .expect_err("a silent transient service must hit the entry deadline");
+        let message = expect_transport(error, RpcErrorCode::BackendError);
+        assert!(message.contains("screenshot.capture"), "{message}");
+        let elapsed = Instant::now().duration_since(received);
+        assert!(
+            elapsed >= Duration::from_secs(62) && elapsed < Duration::from_secs(63),
+            "the transient call must keep the 62s entry deadline: {elapsed:?}"
+        );
+        if let Some(conn) = session.current_connection() {
+            conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+                .await;
+            conn.wait_closed().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// AC-127：放弃标识上的坏应答按第 4 条退役连接。
+    #[tokio::test]
+    async fn bad_answer_on_an_abandoned_id_retires_the_connection() {
+        let (conn, mut peer) = spawn_peer();
+        let call = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.request(
+                    "slow",
+                    Value::Null,
+                    Budget::starting_now(Duration::from_millis(50)),
+                )
+                .await
+            })
+        };
+        let id = request_id(&peer.next_request().await);
+        call.await
+            .expect("call task")
+            .expect_err("the call must time out first");
+        peer.raw(&format!(r#"{{"jsonrpc":"2.0","id":{id}}}"#));
+        wait_until(|| conn.is_retired()).await;
+    }
+
+    fn tool_error_text(response: &Value) -> String {
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// C-162 第 1 条 / AC-129：收包台账不按时间清理——旧请求的 handler 越过 60 秒
+    /// 才被调度、期间又收到下一条请求时，旧调用仍按自己的收包时刻判死线：
+    /// 状态调用过期的被拒绝且不写服务，截图仍守原 62 秒而不是重获新预算。
+    #[tokio::test(start_paused = true)]
+    async fn receipts_stay_with_their_call_across_later_receipts() {
+        let written = Arc::new(StdMutex::new(Vec::new()));
+        let conn = Connection::spawn(
+            "socket test".into(),
+            false,
+            None,
+            None,
+            Box::new(Silent),
+            Box::new(RecordingWrite {
+                written: Arc::clone(&written),
+            }),
+        );
+        let receipts: Receipts = Arc::new(StdMutex::new(HashMap::new()));
+        let server = AgentShellMcpServer::with_state_and_receipts(
+            Some(ServiceForm::Transient {
+                bin: "/nonexistent/agent-shell-daemon".into(),
+            }),
+            Some(conn),
+            Arc::clone(&receipts),
+        );
+        let (mut client_out, server_in) = tokio::io::duplex(64 * 1024);
+        let (server_out, client_in) = tokio::io::duplex(64 * 1024);
+        // 每次调度延迟 65 秒：handler 被调度时早已越过旧的 60 秒保留窗口。
+        let transport = DispatchDelay::new(
+            ReceiptTransport {
+                inner: RawTransport {
+                    reader: BufReader::new(server_in),
+                    writer: Arc::new(Mutex::new(server_out)),
+                },
+                receipts,
+            },
+            Duration::from_secs(65),
+        );
+        let task = tokio::spawn(async move {
+            if let Ok(running) = serve_server(server, transport).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let mut client_in = BufReader::new(client_in);
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "receipts", "version": "0.1.0"}
+                }
+            }),
+        )
+        .await;
+        let _ = read_json_unbounded(&mut client_in).await;
+        send_line(
+            &mut client_out,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+
+        // 同一时刻发出：状态调用先到，截图后到（它的收包会触发任何「清理」）。
+        let sent = Instant::now();
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "daemon_status", "arguments": {}}
+            }),
+        )
+        .await;
+        send_line(
+            &mut client_out,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "screenshot",
+                    "arguments": {"target": "screen", "wait": "60s"}
+                }
+            }),
+        )
+        .await;
+
+        let status = read_json_unbounded(&mut client_in).await;
+        let status_elapsed = Instant::now().duration_since(sent);
+        let status_text = tool_error_text(&status);
+        assert!(
+            status_text.contains("RPC error 1005") && status_text.contains("no response"),
+            "the delayed status call must expire on its original receipt: {status_text}"
+        );
+        assert!(
+            status_elapsed >= Duration::from_secs(65) && status_elapsed < Duration::from_secs(70),
+            "a fresh 10s budget would answer at 75s: {status_elapsed:?}"
+        );
+
+        let shot = read_json_unbounded(&mut client_in).await;
+        let shot_elapsed = Instant::now().duration_since(sent);
+        let shot_text = tool_error_text(&shot);
+        assert!(
+            shot_text.contains("RPC error 1005") && shot_text.contains("no response"),
+            "the delayed screenshot must expire on its original receipt: {shot_text}"
+        );
+        assert!(
+            shot_elapsed >= Duration::from_secs(130) && shot_elapsed < Duration::from_secs(135),
+            "a fresh 62s budget would answer at 192s: {shot_elapsed:?}"
+        );
+        assert!(
+            written.lock().expect("written log").is_empty(),
+            "expired calls must not write to the service"
+        );
+        task.abort();
+    }
+
+    /// 测试开关守卫：开启 `FORCE_PIDFD_OPEN`，作用域结束时恢复。
+    struct ForcedPidfdOpen(bool);
+
+    impl ForcedPidfdOpen {
+        fn enter() -> Self {
+            Self(FORCE_PIDFD_OPEN.with(|flag| flag.replace(true)))
+        }
+    }
+
+    impl Drop for ForcedPidfdOpen {
+        fn drop(&mut self) {
+            FORCE_PIDFD_OPEN.with(|flag| flag.set(self.0));
+        }
+    }
+
+    /// C-162 第 5 条 / C-101 / C-123：内核没有 `SO_PEERPIDFD`（Linux < 6.5，如
+    /// Debian bullseye）时，显式端点的首次接入与同实例恢复仍可用，换实例仍被拒。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn resident_attach_and_recovery_work_without_so_peerpidfd() {
+        let _forced = ForcedPidfdOpen::enter();
+        let _guard = env_lock();
+        let _env = EnvGuard("AGENT_SHELL_SOCKET");
+        let dir = temp_dir("no-peerpidfd");
+        let socket = dir.join("agent-shell.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let (requests_tx, requests_rx) = std::sync::mpsc::channel::<Value>();
+        let serving = std::thread::spawn(move || {
+            // 三次连接：被拒候选（无请求）、首次接入、同实例恢复。
+            for stream in listener.incoming().take(3) {
+                let Ok(stream) = stream else {
+                    return;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let _ = requests_tx.send(request.clone());
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": true}})
+                    );
+                }
+            }
+        });
+        // 换实例仍被拒：同路径同 PID、不同启动标识。
+        let recorded = PeerIdentity {
+            pid: std::process::id(),
+            start_id: process_start_id(std::process::id()).expect("own start id") + 1,
+        };
+        let rejected = Session::with_state(
+            None,
+            Some(ServiceForm::Resident {
+                path: socket.clone(),
+                instance: recorded,
+            }),
+        );
+        let error = rejected
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect_err("a different instance must be rejected without SO_PEERPIDFD");
+        assert!(expect_transport(error, RpcErrorCode::DaemonUnavailable)
+            .contains("cannot reach the daemon instance"));
+
+        std::env::set_var("AGENT_SHELL_SOCKET", &socket);
+        let session = Session::new();
+        let first = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("first attach with the pidfd_open fallback");
+        assert_eq!(first, json!({"ok": true}));
+        let conn = session.current_connection().expect("connection installed");
+        conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), conn.wait_closed())
+            .await
+            .expect("the old connection must close");
+        let second = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("same-instance recovery with the pidfd_open fallback");
+        assert_eq!(second, json!({"ok": true}));
+        assert_eq!(
+            requests_rx.try_iter().count(),
+            2,
+            "each accepted connection carries one status request"
+        );
+        let conn = session.current_connection().expect("replacement installed");
+        conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), conn.wait_closed())
+            .await
+            .expect("the replacement must close");
+        serving.join().expect("serving thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 默认入口（无 `AGENT_SHELL_SOCKET`）在 `SO_PEERPIDFD` 不可用时仍接入可应答的
+    /// 常驻端点，而不是放弃它去派生瞬态 daemon。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn default_entry_attaches_resident_without_so_peerpidfd() {
+        let _forced = ForcedPidfdOpen::enter();
+        let _guard = env_lock();
+        let _env = EnvGuard("AGENT_SHELL_SOCKET");
+        std::env::remove_var("AGENT_SHELL_SOCKET");
+        let previous_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+        let dir = temp_dir("no-peerpidfd-default");
+        let socket = dir.join("agent-shell.sock");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind endpoint");
+        let (methods_tx, methods_rx) = std::sync::mpsc::channel::<String>();
+        let serving = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let Ok(stream) = stream else {
+                    return;
+                };
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut writer = stream;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                    let _ =
+                        methods_tx.send(request["method"].as_str().unwrap_or_default().to_string());
+                    let result = if request["method"] == "daemon.ping" {
+                        json!({"pong": true})
+                    } else {
+                        json!({"ok": true})
+                    };
+                    let _ = writeln!(
+                        writer,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                    );
+                }
+            }
+        });
+        let session = Session::new();
+        let result = session
+            .call(
+                "daemon.status",
+                json!({}),
+                Budget::starting_now(Duration::from_secs(2)),
+            )
+            .await
+            .expect("the default entry must attach the answering resident endpoint");
+        assert_eq!(result, json!({"ok": true}));
+        let methods: Vec<String> = methods_rx.try_iter().collect();
+        assert_eq!(
+            methods,
+            vec!["daemon.ping".to_string(), "daemon.status".to_string()],
+            "the default entry must probe and use the resident endpoint"
+        );
+        match previous_xdg {
+            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        let conn = session.current_connection().expect("connection installed");
+        conn.retire(Arc::new(RetireReason::Io("test teardown".into())))
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), conn.wait_closed())
+            .await
+            .expect("closed");
+        serving.join().expect("serving thread");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

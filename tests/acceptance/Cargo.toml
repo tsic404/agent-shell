@@ -397,8 +397,12 @@ name = "TC-toolchain-05"
 path = "TC-toolchain-05.rs"
 
 [[test]]
-name = "TC-mcp-01"
-path = "TC-mcp-01.rs"
+name = "mcp-projection"
+path = "mcp_projection.rs"
+
+[[test]]
+name = "mcp-session-multiplex"
+path = "mcp_session_multiplex.rs"
 
 [[test]]
 name = "a11y-click-fallback"
