@@ -518,7 +518,7 @@ impl CaptureDispatcher {
                 let cleanup_deadline = (tokio::time::Instant::now() + SCREENCAST_CLEANUP_BUDGET)
                     .min(pre_interactive_deadline);
                 session.shutdown_until(cleanup_deadline).await;
-                *self.session.lock().await = None;
+                self.clear_session_if_current(&session).await;
                 self.set_active(None);
             }
         }
@@ -683,6 +683,22 @@ impl CaptureDispatcher {
         Ok(CapturedFrame::Pixels(frame))
     }
 
+    /// 摘下某个会话：只有槽里仍是它自己时才清空。
+    ///
+    /// 截图等待已移到状态锁外后，同一个旧会话可能被两个调用同时持有——一个在等
+    /// `shutdown_until` 的 Close 返回，另一个幂等立即返回并先清槽、随后装上新会
+    /// 话。迟到的清理不能按「槽里有什么就清什么」摘掉别人的新会话。
+    #[cfg(feature = "portal-screencast")]
+    async fn clear_session_if_current(&self, session: &std::sync::Arc<ScreenCastCapture>) {
+        let mut slot = self.session.lock().await;
+        if slot
+            .as_ref()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(current, session))
+        {
+            *slot = None;
+        }
+    }
+
     #[cfg(feature = "portal-screencast")]
     /// 建立（或复用）ScreenCast 流会话，返回可复用的会话句柄。
     ///
@@ -824,7 +840,7 @@ impl CaptureDispatcher {
                 }
                 let cleanup_deadline = tokio::time::Instant::now() + SCREENCAST_CLEANUP_BUDGET;
                 session.shutdown_until(cleanup_deadline).await;
-                *self.session.lock().await = None;
+                self.clear_session_if_current(&session).await;
                 self.set_active(None);
             }
         }
@@ -2718,6 +2734,49 @@ mod tests {
         assert!(session.is_none());
         assert_eq!(mock.create_calls(), 1);
         assert!(d.session.lock().await.is_none());
+    }
+
+    /// 旧会话的清理迟到时不能摘掉别人装的新会话。
+    ///
+    /// 复现：A 被一次截图持有并在 `shutdown_until` 里等 Close，槽被清空后装入新
+    /// 会话 C；A 的清理此刻才返回。按「槽里有什么就清什么」会摘掉 C，下一次调用
+    /// 只好重建（第三次 CreateSession）。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn stale_session_cleanup_keeps_the_newer_session() {
+        let bus = PrivateBus::start();
+        let mock = ScreenCastMock::new();
+        let _server = serve_screencast_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, true, false, false, false, None);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+
+        let _ = d
+            .ensure_screencast_session(CaptureTarget::Monitor, true, deadline)
+            .await
+            .expect("first session");
+        // A 已离开槽位、正被并发截图使用。
+        let a = d.session.lock().await.take().expect("session slot");
+        let fresh = d
+            .ensure_screencast_session(CaptureTarget::Monitor, true, deadline)
+            .await
+            .expect("replacement session");
+        assert!(!std::sync::Arc::ptr_eq(&a, &fresh));
+
+        // A 的迟到清理。
+        d.clear_session_if_current(&a).await;
+        let reused = d
+            .ensure_screencast_session(CaptureTarget::Monitor, true, deadline)
+            .await
+            .expect("replacement session must stay in the slot");
+        assert!(
+            std::sync::Arc::ptr_eq(&fresh, &reused),
+            "the late cleanup dropped the newer session"
+        );
+        assert_eq!(
+            mock.create_calls(),
+            2,
+            "no third CreateSession after a stale cleanup"
+        );
     }
 
     /// 装配探测判定 ScreenCast 不可用时直接跳过，不触碰 portal。

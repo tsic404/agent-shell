@@ -31,6 +31,11 @@ use tracing::{error, info};
 /// 连接也受同一上限约束——调用方持着连接锁，端点卡住时不得让后续调用整体无响应。
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `screenshot` 调用对 daemon 的 RPC 余量：与 CLI `SCREENSHOT_RPC_MARGIN` 同口径，
+/// 覆盖静默探测与进程往返。确认等待本身由工具的 `wait` 入参决定——门户授权界面
+/// 需要用户点按，缺省 3s 不足以完成确认（KDE 6.8 的 Allow 按钮）。
+const SCREENSHOT_RPC_MARGIN: Duration = Duration::from_secs(2);
+
 /// 默认入口探测随包常驻端点的连接上限：不可达/无监听即回退瞬态，不把端点
 /// 故障拖成一次工具调用的 10 秒超时。
 const RESIDENT_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -245,6 +250,18 @@ impl DaemonConnection {
     /// 直到拿到匹配本请求 id 的响应——避免后续任何工具调用把通知误解析
     /// 为响应。
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
+        self.call_with_timeout(method, params, RESPONSE_TIMEOUT)
+            .await
+    }
+
+    /// 带自定义应答死线的请求：截图的门户确认等待用方法自己的预算（见
+    /// [`SCREENSHOT_RPC_MARGIN`]），其它工具沿用 [`RESPONSE_TIMEOUT`]。
+    async fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
         let id = self.next_id;
         self.next_id += 1;
         let req = agent_shell_rpc::Request::new(id, method, params);
@@ -272,9 +289,9 @@ impl DaemonConnection {
             let mut buf = String::new();
             let read = if first {
                 first = false;
-                tokio::time::timeout(RESPONSE_TIMEOUT, self.reader.read_line(&mut buf))
+                tokio::time::timeout(timeout, self.reader.read_line(&mut buf))
                     .await
-                    .map_err(|_| no_response_error(&endpoint, spawned, method))?
+                    .map_err(|_| no_response_error(&endpoint, spawned, method, timeout))?
             } else {
                 self.reader.read_line(&mut buf).await
             }
@@ -429,7 +446,7 @@ async fn stderr_tail_text(tail: &Option<Arc<Mutex<VecDeque<u8>>>>) -> String {
 
 /// 首个应答行超时：派生形态下把单实例锁等待这一常见根因写进错误，操作方据此
 /// 改为接入常驻实例，而不是把上限当修复。
-fn no_response_error(endpoint: &str, spawned: bool, method: &str) -> CallError {
+fn no_response_error(endpoint: &str, spawned: bool, method: &str, timeout: Duration) -> CallError {
     let hint = if spawned {
         "; a spawned daemon waits up to 30s on the session single-instance lock when a \
          resident daemon holds it — point AGENT_SHELL_SOCKET at the resident endpoint to reuse it"
@@ -440,7 +457,7 @@ fn no_response_error(endpoint: &str, spawned: bool, method: &str) -> CallError {
         RpcErrorCode::BackendError,
         format!(
             "no response from {endpoint} within {}s for {method}{hint}",
-            RESPONSE_TIMEOUT.as_secs()
+            timeout.as_secs()
         ),
     )
 }
@@ -470,6 +487,17 @@ impl AgentShellMcpServer {
 
     /// 一次远程方法调用：连接按需建立并串行复用（每个进程同时一条连接）。
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        self.rpc_with_timeout(method, params, RESPONSE_TIMEOUT)
+            .await
+    }
+
+    /// 带自定义应答死线的远程调用：死线随方法分发，长等待不放大其它工具预算。
+    async fn rpc_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
         let mut slot = self.conn.lock().await;
         if slot.is_none() {
             *slot = Some(DaemonConnection::connect().await?);
@@ -480,7 +508,7 @@ impl AgentShellMcpServer {
                 "daemon connection not established",
             )
         })?;
-        let result = conn.call(method, params).await;
+        let result = conn.call_with_timeout(method, params, timeout).await;
         if matches!(&result, Err(e) if e.is_transport()) {
             // 断链不留在槽里：下次调用重新建立连接（失败的调用本身不重试）。
             *slot = None;
@@ -527,10 +555,24 @@ impl AgentShellMcpServer {
             ),
             make_tool(
                 "screenshot",
-                "截图：全屏/窗口/区域，返回文件路径",
+                "截图：全屏/窗口/区域，返回文件路径；门户确认等待由 wait/wait_ms 控制",
                 json!({
                     "type": "object",
-                    "properties": { "target": {"type":"string","enum":["screen","window","area"]}, "window": {"type":"string"}, "area": {"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4} }
+                    "properties": {
+                        "target": {"type":"string","enum":["screen","window","area"]},
+                        "window": {"type":"string"},
+                        "area": {"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},
+                        "wait": {
+                            "type": "string",
+                            "description": "门户确认等待（人类可读时长，如 `30s`、`500ms`），与 `wait_ms` 二选一；缺省 3s，范围 500ms~120s"
+                        },
+                        "wait_ms": {
+                            "type": "integer",
+                            "minimum": agent_shell_rpc::MIN_CAPTURE_WAIT_MS,
+                            "maximum": agent_shell_rpc::MAX_CAPTURE_WAIT_MS,
+                            "description": "门户确认等待毫秒，与 `wait` 二选一"
+                        }
+                    }
                 }),
             ),
             make_tool(
@@ -789,9 +831,20 @@ impl AgentShellMcpServer {
     /// screenshot：`target` 选择器决定实际捕获范围（全屏 / 窗口 / 区域）。
     ///
     /// 选择器与其它入参冲突时报错，不静默丢弃——否则 `target` 形同虚设。
+    /// 传输死线随本次确认等待伸缩：门户授权界面需要用户点按，缺省 3s 只够静默
+    /// 路径；等待预算的上界由 `screenshot_params` 按 rpc 常量本地拒绝。
     async fn execute_screenshot(&self, args: &Value) -> Result<Value, CallError> {
         let params = screenshot_params(args).map_err(CallError::local)?;
-        self.rpc("screenshot.capture", params).await
+        let wait_ms = params
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(agent_shell_rpc::DEFAULT_CAPTURE_WAIT_MS);
+        self.rpc_with_timeout(
+            "screenshot.capture",
+            params,
+            screenshot_rpc_timeout(wait_ms),
+        )
+        .await
     }
 
     /// focus_window: 先 windows.list 取列表，按 window_id/app_id/title/pid
@@ -996,6 +1049,12 @@ fn parse_area(args: &Value) -> Result<Option<[i32; 4]>, String> {
     Ok(Some(out))
 }
 
+/// screenshot 的传输死线：确认等待 + 固定余量（与 CLI `SCREENSHOT_RPC_MARGIN`
+/// 同口径）。调用方据此保证 daemon 的确认结论先于传输上限到达。
+fn screenshot_rpc_timeout(wait_ms: u64) -> Duration {
+    Duration::from_millis(wait_ms) + SCREENSHOT_RPC_MARGIN
+}
+
 /// `screenshot.target` 选择器语义 → `screenshot.capture` 参数。
 ///
 /// `target` 显式给出时与 window/area 的组合必须自洽，冲突即报错；缺省时按
@@ -1043,8 +1102,43 @@ fn screenshot_params(args: &Value) -> Result<Value, String> {
             (None, Some(area))
         }
     };
+    // 门户确认等待随本次调用进 RPC：缺省值由 rpc 常量给出，越界值在本地拒绝
+    // （与 daemon 侧同一口径），不要把无效预算送到远端再等它回参数错误。
+    let wait_ms = screenshot_wait_ms(args)?;
     let output_path = format!("/tmp/agent-shell-mcp-{}.ppm", std::process::id());
-    Ok(json!({ "window": window, "area": area, "output_path": output_path }))
+    Ok(json!({
+        "window": window,
+        "area": area,
+        "output_path": output_path,
+        "wait_ms": wait_ms,
+    }))
+}
+
+/// `screenshot.wait`（人类可读时长）或 `screenshot.wait_ms` → 毫秒，缺省取 rpc 默认。
+fn screenshot_wait_ms(args: &Value) -> Result<u64, String> {
+    let wait = args.get("wait").filter(|v| !v.is_null());
+    let wait_ms = args.get("wait_ms").filter(|v| !v.is_null());
+    if wait.is_some() && wait_ms.is_some() {
+        return Err("wait 与 wait_ms 二选一，不能同时提供".to_string());
+    }
+    let ms = match (wait, wait_ms) {
+        (Some(v), None) => {
+            let spec = v.as_str().ok_or("wait 必须为字符串（如 `30s`、`500ms`）")?;
+            agent_shell_rpc::duration::parse_duration(spec).map_err(|e| format!("wait: {e}"))?
+        }
+        (None, Some(v)) => v.as_u64().ok_or("wait_ms 必须为非负整数")?,
+        (None, None) => agent_shell_rpc::DEFAULT_CAPTURE_WAIT_MS,
+        (Some(_), Some(_)) => unreachable!("both wait forms rejected above"),
+    };
+    if !(agent_shell_rpc::MIN_CAPTURE_WAIT_MS..=agent_shell_rpc::MAX_CAPTURE_WAIT_MS).contains(&ms)
+    {
+        return Err(format!(
+            "screenshot wait must be between {}ms and {}ms",
+            agent_shell_rpc::MIN_CAPTURE_WAIT_MS,
+            agent_shell_rpc::MAX_CAPTURE_WAIT_MS
+        ));
+    }
+    Ok(ms)
 }
 
 /// `click_element.fallback_coordinate` → `[x, y]`。
@@ -1860,10 +1954,15 @@ mod inprocess_tests {
     /// One scripted reply the fake daemon emits for a request line.
     enum Reply {
         Result(Value),
-        Error { code: i32, message: String },
+        Error {
+            code: i32,
+            message: String,
+        },
         Notification(Value),
         Raw(String),
         Close,
+        /// 读完请求后等 `delay` 再应答（死线/预算用例；配 `start_paused` 走虚拟时间）。
+        After(Duration, Value),
     }
 
     /// In-process daemon over a duplex pipe, speaking the same newline-delimited
@@ -1951,6 +2050,10 @@ mod inprocess_tests {
                     continue;
                 }
                 Reply::Close => return,
+                Reply::After(delay, result) => {
+                    tokio::time::sleep(delay).await;
+                    json!({"jsonrpc": "2.0", "id": id, "result": result})
+                }
                 Reply::Notification(_) => unreachable!("handled above"),
             };
             write_line(&mut write, &message.to_string()).await;
@@ -2290,7 +2393,7 @@ mod inprocess_tests {
     #[test]
     fn no_response_error_names_spawned_daemon_hint() {
         let message = expect_transport(
-            no_response_error("spawned /bin/daemon", true, "daemon.ping"),
+            no_response_error("spawned /bin/daemon", true, "daemon.ping", RESPONSE_TIMEOUT),
             RpcErrorCode::BackendError,
         );
         assert!(
@@ -2300,7 +2403,12 @@ mod inprocess_tests {
         assert!(message.contains("single-instance lock"), "{message}");
 
         let message = expect_transport(
-            no_response_error("socket /run/agent-shell.sock", false, "windows.list"),
+            no_response_error(
+                "socket /run/agent-shell.sock",
+                false,
+                "windows.list",
+                RESPONSE_TIMEOUT,
+            ),
             RpcErrorCode::BackendError,
         );
         assert_eq!(
@@ -2308,6 +2416,31 @@ mod inprocess_tests {
             "no response from socket /run/agent-shell.sock within 10s for windows.list"
         );
         assert!(!message.contains("single-instance lock"), "{message}");
+    }
+
+    /// 截图确认等待要跨过 MCP 的默认 10s 上限：传输死线跟随 `wait` 伸缩，并留出
+    /// daemon 端到端预算之上的返回余量（AC-40 的 MCP 腿）。
+    #[test]
+    fn screenshot_rpc_budget_outlives_the_daemon_end_to_end_budget() {
+        for wait_ms in [
+            agent_shell_rpc::MIN_CAPTURE_WAIT_MS,
+            agent_shell_rpc::DEFAULT_CAPTURE_WAIT_MS,
+            30_000,
+            agent_shell_rpc::MAX_CAPTURE_WAIT_MS,
+        ] {
+            let daemon =
+                agent_shell_capture::end_to_end_budget(true, Duration::from_millis(wait_ms));
+            let client = screenshot_rpc_timeout(wait_ms);
+            assert!(
+                client > daemon,
+                "wait {wait_ms}ms: MCP budget {client:?} must exceed daemon {daemon:?}"
+            );
+            assert!(
+                client >= daemon + agent_shell_capture::CAPTURE_RETURN_MARGIN,
+                "wait {wait_ms}ms: MCP budget {client:?} must keep the daemon return margin over \
+                 {daemon:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2667,6 +2800,76 @@ mod inprocess_tests {
             "{}",
             requests[0]["params"]["output_path"]
         );
+    }
+
+    /// 门户确认等待从工具入口进 RPC：`wait`（时长串）与 `wait_ms`（毫秒）都落成
+    /// `screenshot.capture` 的 `wait_ms`；缺省值是 rpc 的 3s。
+    #[tokio::test]
+    async fn execute_screenshot_forwards_wait_budget_from_the_tool_entry() {
+        let cases = [
+            (json!({"target": "screen", "wait": "30s"}), 30_000u64),
+            (json!({"target": "screen", "wait_ms": 45_000}), 45_000),
+            (
+                json!({"target": "screen"}),
+                agent_shell_rpc::DEFAULT_CAPTURE_WAIT_MS,
+            ),
+        ];
+        for (args, expected) in cases {
+            let (server, log) =
+                Fake::new(vec![Reply::Result(json!({"saved": "/tmp/x.png"}))]).into_server();
+            server
+                .execute_tool("screenshot", &args)
+                .await
+                .expect("screenshot tool result");
+            let requests = log.lock().expect("daemon log").clone();
+            assert_eq!(requests.len(), 1, "args {args}");
+            assert_eq!(requests[0]["method"], "screenshot.capture");
+            assert_eq!(
+                requests[0]["params"]["wait_ms"],
+                json!(expected),
+                "args {args}"
+            );
+        }
+    }
+
+    /// 两种等待入参不能同时给；越界/类型错在本地拒绝，不触达 daemon。
+    #[tokio::test]
+    async fn execute_screenshot_rejects_invalid_wait_from_the_tool_entry() {
+        let bad = [
+            json!({"target": "screen", "wait": "30s", "wait_ms": 30_000}),
+            json!({"target": "screen", "wait": "100ms"}),
+            json!({"target": "screen", "wait_ms": 200_000}),
+            json!({"target": "screen", "wait": 30}),
+            json!({"target": "screen", "wait_ms": "30000"}),
+        ];
+        for args in bad {
+            let (server, log) = Fake::new(vec![]).into_server();
+            let error = server
+                .execute_tool("screenshot", &args)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("args {args} must be rejected locally"));
+            assert!(!error.is_transport(), "{}", error.render());
+            assert!(log.lock().expect("daemon log").is_empty(), "args {args}");
+        }
+    }
+
+    /// 确认等待跨过旧 10s 默认上限：应答 12s 后才到，工具按 `wait` 伸缩后的
+    /// 22s 死线接收它（`start_paused` 下按虚拟时间瞬时完成）。
+    #[tokio::test(start_paused = true)]
+    async fn screenshot_wait_outlasts_the_default_response_timeout() {
+        let (server, log) = Fake::new(vec![Reply::After(
+            Duration::from_secs(12),
+            json!({"saved": "/tmp/x.png"}),
+        )])
+        .into_server();
+        let result = server
+            .execute_tool("screenshot", &json!({"target": "screen", "wait": "20s"}))
+            .await
+            .expect("a 12s confirmation fits the wait-scaled deadline");
+        assert_eq!(result, json!({"saved": "/tmp/x.png"}));
+        let requests = log.lock().expect("daemon log").clone();
+        assert_eq!(requests[0]["params"]["wait_ms"], json!(20_000));
     }
 
     #[tokio::test]

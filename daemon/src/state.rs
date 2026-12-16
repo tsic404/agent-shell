@@ -343,7 +343,10 @@ pub struct Daemon {
     /// 空闲退出时限（§22.2：默认 30min，可配置）。
     pub idle_timeout: Duration,
     /// capture 组件（三级降级链；None = 全后端探测失败，TTY 场景）。
-    pub capture: Option<CaptureDispatcher>,
+    ///
+    /// `Arc` 让长请求在状态锁外持有句柄执行（见 `dispatch::dispatch_screenshot`）：
+    /// 门户确认等待期间不占锁，同会话的只读命令仍可应答（AC-116、C-023/C-024）。
+    pub capture: Option<std::sync::Arc<CaptureDispatcher>>,
     /// input 组件（libei → ydotool → uinput → XTest 降级链；None = 全后端探测失败，TTY 场景）。
     pub input: Option<agent_shell_input::InputComponentHandle>,
     /// input 装配失败的首选后端探测根因（如 portal 缺 ConnectToEIS）。
@@ -472,7 +475,9 @@ impl Daemon {
             pending_acceptance_compositor: None,
             #[cfg(debug_assertions)]
             pending_acceptance_input: None,
-            capture: CaptureDispatcher::with_token_store(Some(token_store)).await,
+            capture: CaptureDispatcher::with_token_store(Some(token_store))
+                .await
+                .map(std::sync::Arc::new),
             cache: Vec::new(),
             cached_at: None,
             idle_timeout,
@@ -1248,7 +1253,7 @@ mod tests {
     async fn capture_token_store_lives_in_sandbox() {
         let probe = format!("capture-token-isolation-probe-{}", std::process::id());
         let d = TestDaemon::start(Duration::from_secs(1)).await;
-        let Some(store) = d.capture.as_ref().and_then(|c| c.token_store()) else {
+        let Some(store) = d.capture.as_deref().and_then(|c| c.token_store()) else {
             return;
         };
         let daemon_store: std::sync::Arc<dyn agent_shell_capture::TokenStore> =

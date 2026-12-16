@@ -364,7 +364,7 @@ async fn doctor(d: &mut Daemon) -> RpcResult {
     // 3. AT-SPI 存活性（分级探测：session bus → a11y bus → Registry）。
     lines.push(crate::a11y::atspi_line().await);
     // 4. capture 组件（三级降级链状态，§13）。
-    lines.push(agent_shell_capture::doctor_line(d.capture.as_ref()).await);
+    lines.push(agent_shell_capture::doctor_line(d.capture.as_deref()).await);
     // 5. input 组件（libei → ydotool → uinput → XTest 降级链，§12）。
     lines.push(input_doctor_line(d).await);
     if d.input.is_none() && d.input_error.is_some() {
@@ -915,6 +915,14 @@ async fn input_send(d: &mut Daemon, req: &Request) -> RpcResult {
 /// X11）；窗口直捕仅 X11。链路含 portal 弹窗授权等待——async 直调不占
 /// `spawn_blocking`（组件内部已对同步段做 spawn_blocking）。
 async fn screenshot_capture(daemon: &mut Daemon, req: &Request) -> RpcResult {
+    screenshot_capture_with(daemon.capture.as_deref(), req).await
+}
+
+/// 截图执行体：只读 `capture` 句柄，不触碰共享状态，因此可在状态锁外等待。
+async fn screenshot_capture_with(
+    capture: Option<&agent_shell_capture::CaptureDispatcher>,
+    req: &Request,
+) -> RpcResult {
     let p: CaptureParams = serde_json::from_value(params_of(req)?.clone())
         .map_err(|e| (RpcErrorCode::InvalidParams, format!("bad params: {e}")))?;
     // 等待预算只影响门户确认界面的等待；默认值与 CLI 的 `--wait` 一致。
@@ -933,7 +941,11 @@ async fn screenshot_capture(daemon: &mut Daemon, req: &Request) -> RpcResult {
             ),
         ));
     }
-    let capture = daemon.capture.as_ref().ok_or_else(|| {
+    // 单测夹具：在真实执行体里复现「门户待确认」的挂起。仅测试构建存在，
+    // 生产路径没有这一行——真实截图在无门户主机上会立即失败，等不到。
+    #[cfg(test)]
+    crate::test_support::screenshot_hold::wait_if_installed(&p.output_path).await;
+    let capture = capture.ok_or_else(|| {
         (
             RpcErrorCode::BackendUnavailable,
             "capture unavailable (no portal backend and no DISPLAY)".into(),
@@ -948,6 +960,40 @@ async fn screenshot_capture(daemon: &mut Daemon, req: &Request) -> RpcResult {
     )
     .await?;
     Ok(serde_json::to_value(r).expect("CaptureResult serializable"))
+}
+
+/// `screenshot.capture` 的锁外执行路径。
+///
+/// 截图会等门户确认界面，最长到 `--wait` 上限；等待期间不得占着 daemon 状态锁，
+/// 否则同一会话的 `windows.list`、`daemon.status`、`a11y.status` 会排队到自身 5s
+/// 命令预算耗尽（AC-116、C-023/C-024 要求待确认时健康行仍可读）。门禁结论与
+/// `capture` 句柄在锁内取得，执行与执行结果审计都在锁外。
+pub(crate) async fn dispatch_screenshot(
+    daemon: &tokio::sync::Mutex<Daemon>,
+    req: &Request,
+) -> Response {
+    // 锁内只取门禁结论与 capture 句柄；执行与执行结果审计都在锁外。
+    let (gated_op, capture, security, caller_id) = {
+        let d = daemon.lock().await;
+        let gated_op = match gate(&d.security, &d.caller_id, req) {
+            Ok(op) => op,
+            Err(refusal) => return *refusal,
+        };
+        (
+            gated_op,
+            d.capture.clone(),
+            d.security.clone(),
+            d.caller_id.clone(),
+        )
+    };
+    let result = screenshot_capture_with(capture.as_deref(), req).await;
+    if let Some(op) = gated_op {
+        security.record_execution(&caller_id, &op, result.is_ok());
+    }
+    match result {
+        Ok(v) => Response::ok(req.id, v),
+        Err((code, msg)) => Response::err(req.id, code, msg),
+    }
 }
 
 // ───────────────────────── a11y ─────────────────────────

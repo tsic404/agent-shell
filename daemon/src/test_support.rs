@@ -121,3 +121,64 @@ impl DerefMut for TestDaemon {
         &mut self.daemon
     }
 }
+
+/// 单测夹具：按 `-f` 输出路径把截图执行体挂起，复现「门户待确认」的长等待。
+///
+/// 真实截图在没有门户、没有 X 的测试环境里立即失败，无法观察等待期间的行为。
+/// 这条接缝只在 `cfg(test)` 构建里存在，生产路径没有它。
+pub(crate) mod screenshot_hold {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::{mpsc, Semaphore};
+
+    struct Hold {
+        entered: mpsc::UnboundedSender<()>,
+        release: Arc<Semaphore>,
+    }
+
+    fn holds() -> &'static Mutex<HashMap<String, Hold>> {
+        static HOLDS: LazyLock<Mutex<HashMap<String, Hold>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &HOLDS
+    }
+
+    /// 在 `path` 上安装挂起点：返回（进入通知、放行句柄、卸载守卫）。
+    pub(crate) fn install(path: &str) -> (mpsc::UnboundedReceiver<()>, Arc<Semaphore>, Guard) {
+        let (entered, receiver) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        holds().lock().expect("holds").insert(
+            path.to_string(),
+            Hold {
+                entered,
+                release: Arc::clone(&release),
+            },
+        );
+        (
+            receiver,
+            release,
+            Guard {
+                path: path.to_string(),
+            },
+        )
+    }
+
+    /// 本次请求命中的挂起点：先通知测试，再等放行。命中一次即卸载。
+    pub(crate) async fn wait_if_installed(path: &str) {
+        let hold = holds().lock().expect("holds").remove(path);
+        if let Some(hold) = hold {
+            let _ = hold.entered.send(());
+            let _ = hold.release.acquire().await;
+        }
+    }
+
+    /// 卸载守卫：用例提前结束也不把挂起点留给后续用例。
+    pub(crate) struct Guard {
+        path: String,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            holds().lock().expect("holds").remove(&self.path);
+        }
+    }
+}
