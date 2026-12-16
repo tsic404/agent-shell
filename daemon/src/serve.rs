@@ -10,9 +10,11 @@ use crate::path_guard::describe_file_type;
 use crate::state::Daemon;
 use agent_shell_core::security::SecurityManager;
 use agent_shell_rpc::{Notification, Request, Response};
+use std::future::Future;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -28,6 +30,17 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// 退出前等待在途审计追加的上限：不让一次慢写拖住进程退出。
 const EXIT_AUDIT_FLUSH: Duration = Duration::from_millis(300);
+
+/// 停服收尾的等待上限：端点已摘掉，收尾只剩组件释放与审计刷新。
+///
+/// 请求正在处理时会一直占着状态锁；等它归还就可能拖过 systemd 的停服窗口，进程与
+/// 单实例锁因此滞留到强杀（停服后环境不再可立即再启动）。超预算即放弃组件释放，
+/// 进程照常以 0 退出，锁由内核在退出时释放。
+const STOP_TEARDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+/// 看门狗等软收尾的额外宽限：异步侧超预算后还要收尾当前语句，硬收尾不能抢在它
+/// 前面把进程结束在半路。
+const STOP_WATCHDOG_GRACE: Duration = Duration::from_secs(2);
 
 /// 监听模式的活动时钟：连入与每个请求都刷新，监听循环据此判定空闲退出。
 struct ActivityClock {
@@ -54,32 +67,58 @@ impl ActivityClock {
     }
 }
 
-/// 绑定成功后的显式端点：listener + 绑定路径身份（dev/ino）。
+/// 端点身份（dev/ino）：回收端点前复核，避免摘掉后来者重建的端点。
 ///
-/// Drop 时按身份复核后回收 socket 文件：空闲超时退出与 panic 展开（含装配期 panic）
-/// 都不留残留端点。被信号终止（SIGKILL/SIGTERM）不执行析构，仍会留下文件——由下次
-/// `bind_socket` 的连通性探测接管，与崩溃现场同一路径。
+/// 软收尾（[`BoundSocket`] 析构）与硬收尾（停服看门狗线程）共用这一处复核。
 #[derive(Debug)]
-pub struct BoundSocket {
-    listener: UnixListener,
+pub struct EndpointIdentity {
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
 
-impl Drop for BoundSocket {
-    fn drop(&mut self) {
-        // 先复核 inode 再删：旧端点退出与新端点启动重叠时，路径可能已被新 daemon
-        // 回收重建；按路径盲删会摘掉后来者的端点，让它变成无人可达的孤儿。
+impl EndpointIdentity {
+    /// 按身份复核后回收端点；路径已不存在或已被替换（dev/ino 不符）时不动手。
+    pub fn reclaim(&self) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
-            return;
+            return false;
         };
         if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
-            return;
+            return false;
         }
-        if let Err(e) = std::fs::remove_file(&self.path) {
-            tracing::warn!(socket = %self.path.display(), "cannot unlink socket endpoint: {e}");
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(socket = %self.path.display(), "cannot unlink socket endpoint: {e}");
+                false
+            }
         }
+    }
+}
+
+/// 绑定成功后的显式端点：listener + 绑定路径身份（dev/ino）。
+///
+/// Drop 时按身份复核后回收 socket 文件：空闲超时退出、停服收尾与 panic 展开（含
+/// 装配期 panic）都不留残留端点。执行器被同步阻塞、软收尾推进不了时，停服看门狗
+/// 用同一身份直接回收（见 [`StopSignals`]）；未被接管的信号（SIGKILL）与致命信号
+/// 默认处置（SIGQUIT/SIGABRT 等）都跳过析构，仍会留下文件——由下次 `bind_socket`
+/// 的连通性探测接管。
+#[derive(Debug)]
+pub struct BoundSocket {
+    listener: UnixListener,
+    identity: Arc<EndpointIdentity>,
+}
+
+impl BoundSocket {
+    /// 绑定路径的身份：停服看门狗按同一身份做硬收尾。
+    pub fn identity(&self) -> Arc<EndpointIdentity> {
+        Arc::clone(&self.identity)
+    }
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        self.identity.reclaim();
     }
 }
 
@@ -137,15 +176,175 @@ pub fn bind_socket(path: &Path) -> Result<BoundSocket, String> {
             path.display()
         )
     })?;
-    let bound = BoundSocket {
-        listener,
+    let identity = Arc::new(EndpointIdentity {
         path: path.to_path_buf(),
         dev: meta.dev(),
         ino: meta.ino(),
-    };
+    });
+    let bound = BoundSocket { listener, identity };
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("cannot restrict socket {}: {e}", path.display()))?;
     Ok(bound)
+}
+
+/// 停服信号写端 fd：处理器只做一次异步信号安全的 `write`。
+static STOP_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+/// SIGTERM/SIGINT 处理器：把一次信号写进自管道，不做任何别的工作。
+extern "C" fn notify_stop(_signal: libc::c_int) {
+    let fd = STOP_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: 只对创建时保存的管道写端 write(2)；写端非阻塞，处理器不会阻塞。
+        unsafe {
+            libc::write(fd, b"x".as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// 安装停服信号（自管道 + 异步信号安全处理器），不依赖 tokio。
+///
+/// `systemctl --user stop` 的 SIGTERM 可能落在同步阻塞里（KDE Wayland 的 registry
+/// 往返、同步文件读取等）：执行器不推进时，异步 select 与 tokio 信号驱动都跑不到。
+/// 这里由独立 OS 线程接管收尾，须在绑定端点前安装。
+pub fn watch_stop_signals() -> Result<StopSignals, String> {
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe2 只写这两个 int；O_NONBLOCK 让处理器里的 write 永不阻塞。
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(format!(
+            "cannot create stop pipe: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: 两个 fd 都由本进程刚创建、未移交他人；OwnedFd 负责关闭。
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    STOP_PIPE_WRITE.store(write.as_raw_fd(), Ordering::SeqCst);
+    // 只有写端需要非阻塞（处理器里不能等读者）；读端恢复阻塞语义，看门狗线程据此
+    // 等信号，而不是空转。
+    // SAFETY: read 是本进程刚创建的管道读端 fd。
+    unsafe {
+        let flags = libc::fcntl(read.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0
+        {
+            return Err(format!(
+                "cannot configure stop pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    // SAFETY: 处理器只做 write(2)；sa_mask 清零、SA_RESTART 让无关系统调用继续。
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = notify_stop as *const () as usize;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(format!(
+                    "cannot install stop signal handler: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
+    Ok(StopSignals {
+        read,
+        _write: write,
+    })
+}
+
+/// 已安装的停服信号；绑定端点后 [`Self::start`] 启动看门狗。
+pub struct StopSignals {
+    read: OwnedFd,
+    _write: OwnedFd,
+}
+
+impl StopSignals {
+    /// 启动停服看门狗（独立 OS 线程，不占 tokio 执行器）。
+    ///
+    /// 收到信号先通知异步收尾（关闭 portal 会话、刷新审计）；预算耗尽仍未完成就按
+    /// dev/ino 回收端点并以 0 退出——锁由内核在进程退出时释放，systemd 停服不会因
+    /// 信号终止状态触发重启。
+    ///
+    /// 线程起不来即启动错误：没有线程消费停服管道时 SIGTERM/SIGINT 换不来任何收尾
+    /// （端点与锁只能等 systemd 强杀），后果与安装不了信号处置相同——调用方不得在
+    /// 这种情况下占用端点继续服务。
+    pub fn start(self, identity: Arc<EndpointIdentity>) -> Result<StopController, String> {
+        self.start_with(identity, |name, body| {
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(body)
+                .map(|_| ())
+        })
+    }
+
+    /// [`Self::start`] 的可注入版本：用例用固定失败的 spawner 验证失败传播。
+    fn start_with(
+        self,
+        identity: Arc<EndpointIdentity>,
+        spawn: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Result<StopController, String> {
+        let (stop_tx, stop) = tokio::sync::mpsc::unbounded_channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let watchdog_done = Arc::clone(&done);
+        let read = self.read;
+        let write = self._write;
+        let body: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // 两端都留在本线程：管道生命周期跟随看门狗，写入不会被提前关闭。
+            let _write = write;
+            let mut byte = [0u8; 1];
+            loop {
+                // SAFETY: 只读本进程的管道读端。
+                let n = unsafe { libc::read(read.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+                if n > 0 {
+                    break;
+                }
+                if n == 0 {
+                    return;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+            // 软收尾优先：异步侧按预算关闭组件、刷新审计。
+            let _ = stop_tx.send(());
+            let deadline = Instant::now() + STOP_TEARDOWN_BUDGET + STOP_WATCHDOG_GRACE;
+            while Instant::now() < deadline {
+                if watchdog_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if watchdog_done.load(Ordering::SeqCst) {
+                return;
+            }
+            // 硬收尾：执行器被同步阻塞时异步侧推进不了。端点已摘，锁随进程退出
+            // 释放，停服后的环境可立即再启动。
+            identity.reclaim();
+            crate::log_exit("stop watchdog: teardown did not finish in budget; endpoint reclaimed");
+            std::process::exit(0);
+        });
+        spawn("stop-watchdog".to_string(), body)
+            .map_err(|e| format!("cannot start stop watchdog: {e}"))?;
+        Ok(StopController { stop, done })
+    }
+}
+
+/// 停服控制器：异步侧等待停服请求，收尾完成时通知看门狗不必兜底。
+pub struct StopController {
+    stop: tokio::sync::mpsc::UnboundedReceiver<()>,
+    done: Arc<AtomicBool>,
+}
+
+impl StopController {
+    /// 等待停服请求。可反复创建：消息在通道里排队，重复调用不会丢。
+    pub async fn requested(&mut self) {
+        let _ = self.stop.recv().await;
+    }
+
+    /// 标记软收尾已完成（进程即将退出）；看门狗不再兜底。
+    pub fn finish(&self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
 }
 
 /// stdio 形态：单连接，stdin EOF 或空闲超时退出。
@@ -168,15 +367,49 @@ pub async fn serve_stdio(daemon: Daemon, idle_timeout: Duration) {
     shutdown(&daemon).await;
 }
 
-/// 监听形态：每条连接一个任务，共享同一 daemon 状态；无请求且无连接达空闲超时退出。
-pub async fn serve_socket(bound: BoundSocket, daemon: Daemon, idle_timeout: Duration) {
+/// 装配与停服请求并行等待；停服先到返回 `None`，端点随本次调用返回/守卫析构按
+/// dev/ino 回收。
+///
+/// 装配不响应信号——同步探测可能长时间无应答（KDE Wayland 的 registry 往返没有
+/// 超时）。不能等装配完成再收信号：systemd 停服窗口一过就强杀，端点文件会残留。
+pub async fn assemble_serving(
+    endpoint: BoundSocket,
+    connect: impl Future<Output = Daemon>,
+    stop: impl Future<Output = ()>,
+) -> Option<(BoundSocket, Daemon)> {
+    tokio::select! {
+        daemon = connect => Some((endpoint, daemon)),
+        _ = stop => None,
+    }
+}
+
+/// 监听形态：每条连接一个任务，共享同一 daemon 状态；无请求且无连接达空闲超时、
+/// 或 `stop` 就绪即退出。
+///
+/// `stop` 是停服请求（进程入口把 SIGTERM/SIGINT 接进来）：与空闲退出共用同一收尾
+/// ——先按 dev/ino 复核摘端点，再在预算内释放组件（见 [`STOP_TEARDOWN_BUDGET`]）。
+/// 停服因此不留残留端点，也不会被在途请求拖到强杀，不以信号终止的退出状态触发
+/// `Restart=on-failure`。
+pub async fn serve_socket(
+    bound: BoundSocket,
+    daemon: Daemon,
+    idle_timeout: Duration,
+    stop: impl Future<Output = ()>,
+) {
     let gate = Arc::new(Gate::new(&daemon.security, &daemon.caller_id));
     let daemon = Arc::new(Mutex::new(daemon));
     let activity = Arc::new(ActivityClock::new());
     let connections = Arc::new(AtomicUsize::new(0));
     let mut tick = tokio::time::interval(IDLE_CHECK_INTERVAL);
+    let mut stop = std::pin::pin!(stop);
     loop {
+        // `biased` + stop 首查：装配期到达的停服信号在服务首条连接之前就生效。
         tokio::select! {
+            biased;
+            _ = stop.as_mut() => {
+                tracing::info!("stop requested; exiting");
+                break;
+            }
             _ = tick.tick() => {
                 if should_exit(activity.idle_for(), idle_timeout, connections.load(Ordering::SeqCst)) {
                     tracing::info!("idle timeout reached; exiting");
@@ -204,7 +437,14 @@ pub async fn serve_socket(bound: BoundSocket, daemon: Daemon, idle_timeout: Dura
     // 先摘端点（关 fd + 回收路径）再做收尾：portal Close 可能要等 D-Bus 往返，
     // 期间留着「文件在、却无人接受」的假端点，客户端会连上后无限等待。
     drop(bound);
-    shutdown(&daemon).await;
+    // 收尾必须有界：执行中的请求占着状态锁时，等它归还会让进程与单实例锁滞留到
+    // systemd 强杀。超预算即退出——端点已回收，锁由内核在进程退出时释放。
+    if tokio::time::timeout(STOP_TEARDOWN_BUDGET, shutdown(&daemon))
+        .await
+        .is_err()
+    {
+        tracing::warn!("stop teardown budget exhausted; exiting without component release");
+    }
 }
 
 /// 空闲退出判定：无请求达 `timeout` **且**没有客户端连着才退。
@@ -1855,7 +2095,12 @@ mod tests {
         let path = dir.path().join("agent-shell-test.sock");
         let bound = bind_socket(&path).expect("bind socket");
         let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
-        let serving = tokio::spawn(serve_socket(bound, daemon, Duration::from_millis(50)));
+        let serving = tokio::spawn(serve_socket(
+            bound,
+            daemon,
+            Duration::from_millis(50),
+            std::future::pending(),
+        ));
 
         let mut client = tokio::net::UnixStream::connect(&path)
             .await
@@ -1885,5 +2130,265 @@ mod tests {
             !path.exists(),
             "BoundSocket drop must unlink the endpoint on idle exit"
         );
+    }
+
+    /// 停服请求与空闲退出共用同一收尾：请求就绪即退出并回收端点，不等空闲窗口、
+    /// 也不等在连客户端自然断开（`systemctl --user stop` 不会给连接留时间）。
+    #[tokio::test]
+    async fn serve_socket_stop_request_unlinks_endpoint_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell-stop.sock");
+        let bound = bind_socket(&path).expect("bind socket");
+        let (daemon, _sandbox) = TestDaemon::start(Duration::from_secs(600))
+            .await
+            .into_parts();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_socket(
+            bound,
+            daemon,
+            Duration::from_secs(600),
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        // 客户端连着、且请求已走过一轮分派（连接确实被 accept）也不得拖住停服。
+        let mut client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("connect endpoint");
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"daemon.ping\"}\n")
+            .await
+            .expect("write ping");
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            BufReader::new(&mut client).read_line(&mut line),
+        )
+        .await
+        .expect("ping response within budget")
+        .expect("read ping response");
+        assert!(
+            line.contains("\"result\""),
+            "accepted connection must answer: {line}"
+        );
+        assert!(path.exists(), "endpoint must exist while serving");
+
+        stop_tx.send(()).expect("request stop");
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .expect("stop must end serving without waiting for the idle window")
+            .expect("serve task");
+        assert!(
+            !path.exists(),
+            "BoundSocket drop must unlink the endpoint on a stop request"
+        );
+        drop(client);
+    }
+
+    /// 端点已绑定、装配未完成：停服放弃装配并按 dev/ino 回收端点，不等同步探测。
+    ///
+    /// 装配本身不响应信号（KDE Wayland 的 registry 往返没有超时）；先等装配完成再收
+    /// 信号会撞上 systemd 的停服窗口，强杀后端点文件残留。
+    #[tokio::test]
+    async fn assembly_stop_request_reclaims_endpoint_without_waiting_for_connect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell-assembling.sock");
+        let bound = bind_socket(&path).expect("bind socket");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let assembling = tokio::spawn(assemble_serving(
+            bound,
+            std::future::pending::<Daemon>(),
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        assert!(
+            path.exists(),
+            "endpoint must exist while assembly is unfinished"
+        );
+        stop_tx.send(()).expect("request stop");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), assembling)
+            .await
+            .expect("stop must abandon assembly without waiting for the probes")
+            .expect("assembly task");
+        assert!(outcome.is_none(), "stop must abandon assembly");
+        assert!(
+            !path.exists(),
+            "endpoint must be reclaimed while assembly was unfinished"
+        );
+    }
+
+    /// 停服不等执行中的请求归还状态锁：端点立即回收，收尾在预算内结束。
+    ///
+    /// 请求经真实 socket 连接进入分派并卡在后端（占着状态锁）——systemd 停服时最坏
+    /// 的在途状态。无预算的收尾会一直等这把锁，进程与单实例锁滞留到强杀。
+    #[tokio::test]
+    async fn stop_request_is_not_blocked_by_an_in_flight_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell-in-flight.sock");
+        let bound = bind_socket(&path).expect("bind socket");
+        let (mut daemon, _sandbox) = TestDaemon::start(Duration::from_secs(600))
+            .await
+            .into_parts();
+        // 在途请求远超停服收尾预算：模拟挂死的后端一直占着状态锁。
+        daemon.window_op_budget = Duration::from_secs(600);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        daemon.install_acceptance_compositor(
+            Arc::new(HungCloseCompositor {
+                entered: Arc::clone(&entered),
+            }),
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            event::EventSource::MutterExtension,
+        );
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let serving = tokio::spawn(serve_socket(
+            bound,
+            daemon,
+            Duration::from_secs(600),
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let mut client = tokio::net::UnixStream::connect(&path)
+            .await
+            .expect("connect endpoint");
+        client
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"windows.op\",\
+                  \"params\":{\"op\":\"close\",\"target\":\"w-1\"}}\n",
+            )
+            .await
+            .expect("write request");
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("request must reach the backend and hold the state lock");
+
+        let started = Instant::now();
+        stop_tx.send(()).expect("request stop");
+        tokio::time::timeout(STOP_TEARDOWN_BUDGET + Duration::from_secs(2), serving)
+            .await
+            .expect("stop must not wait for the in-flight request")
+            .expect("serve task");
+        assert!(
+            started.elapsed() < STOP_TEARDOWN_BUDGET + Duration::from_secs(2),
+            "stop must finish within its teardown budget"
+        );
+        assert!(
+            !path.exists(),
+            "endpoint must be reclaimed while the request is still in flight"
+        );
+        drop(client);
+    }
+
+    /// 端点身份回收只在路径仍指向同一 inode 时动手：缺失的路径与后来者替换掉的
+    /// 路径都不得回收（否则会摘掉新 daemon 的端点）。
+    #[tokio::test]
+    async fn endpoint_identity_reclaims_only_the_bound_inode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 路径已不在：回收返回未执行，析构也不得因缺失路径报错。
+        let missing = dir.path().join("agent-shell-missing.sock");
+        let bound = bind_socket(&missing).expect("bind socket");
+        let identity = bound.identity();
+        std::fs::remove_file(&missing).expect("remove bound path");
+        assert!(
+            !identity.reclaim(),
+            "reclaim must report a missing path as not reclaimed"
+        );
+        drop(bound);
+
+        // 同名替换的 inode：身份不符，新文件必须保留。
+        let replaced = dir.path().join("agent-shell-replaced.sock");
+        let bound = bind_socket(&replaced).expect("bind socket");
+        let identity = bound.identity();
+        std::fs::remove_file(&replaced).expect("remove bound path");
+        std::fs::write(&replaced, b"replacement").expect("write replacement");
+        assert!(
+            !identity.reclaim(),
+            "reclaim must ignore a path re-created by another writer"
+        );
+        assert!(replaced.exists(), "the replacement file must survive");
+    }
+
+    /// 停服信号处置是进程级状态：会安装/恢复它的用例必须串行，避免互相把对方的
+    /// 处理器换成默认处置。
+    static SIGNAL_HANDLERS: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    /// 看门狗线程起不来时必须报错：没有线程消费停服管道就没有停服收尾，调用方据此
+    /// 按启动错误退出，不占用端点继续服务。
+    #[tokio::test]
+    async fn watchdog_spawn_failure_is_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell-no-watchdog.sock");
+        let bound = bind_socket(&path).expect("bind socket");
+        let guard = SIGNAL_HANDLERS.lock().await;
+        let signals = watch_stop_signals().expect("install stop signals");
+
+        let outcome = signals.start_with(bound.identity(), |name, _body| {
+            assert_eq!(name, "stop-watchdog");
+            Err(std::io::Error::other("no thread slots"))
+        });
+        let err = match outcome {
+            Err(e) => e,
+            Ok(_) => panic!("spawn failure must be reported"),
+        };
+        assert!(
+            err.contains("cannot start stop watchdog"),
+            "error must name the watchdog: {err}"
+        );
+
+        // SAFETY: 只恢复本进程的信号处置、清掉自己保存的 fd。
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+        STOP_PIPE_WRITE.store(-1, Ordering::SeqCst);
+        drop(guard);
+        drop(bound);
+    }
+
+    /// 停服信号走自管道与看门狗线程：信号经处理器写进管道，看门狗把它变成异步侧
+    /// 可等待的停服请求，收尾完成后不再兜底。
+    #[tokio::test]
+    async fn stop_signals_deliver_a_termination_request() {
+        let _serial = SIGNAL_HANDLERS.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-shell-signal.sock");
+        let bound = bind_socket(&path).expect("bind socket");
+        let signals = watch_stop_signals().expect("install stop signals");
+        let mut stop = signals.start(bound.identity()).expect("start watchdog");
+        // 断言失败时也让看门狗停止倒计时，否则它的超时兜底会结束整个测试进程。
+        let _guard = FinishOnDrop(Arc::clone(&stop.done));
+
+        // SAFETY: 处理器由本进程刚安装，只向自管道写一个字节。
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0, "raise SIGTERM");
+        tokio::time::timeout(Duration::from_secs(5), stop.requested())
+            .await
+            .expect("stop request must reach the async side");
+        stop.finish();
+
+        // 恢复默认处置并取下写端，避免影响同进程的其它测试。
+        // SAFETY: 只恢复本进程的信号处置、清掉自己保存的 fd。
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+        }
+        STOP_PIPE_WRITE.store(-1, Ordering::SeqCst);
+
+        drop(bound);
+        assert!(!path.exists(), "teardown must reclaim the endpoint");
+    }
+
+    /// [`stop_signals_deliver_a_termination_request`] 的收尾标记守卫。
+    struct FinishOnDrop(Arc<AtomicBool>);
+
+    impl Drop for FinishOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
 }
