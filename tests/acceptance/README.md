@@ -12,7 +12,7 @@ TC-tech-03、TC-tech-04 据此取证。
 
 | 类型 | 用例 | 执行入口 |
 |---|---|---|
-| 可隔离自动化测试 | 本目录全部 `TC-*.rs`、`a11y-click-fallback`、`mcp-projection`、`mcp-session-multiplex` | CI 的 `cargo test --all-targets`；四个 `required-features` 目标由 `pr-check.yml` 按特性逐目标执行 |
+| 可隔离自动化测试 | 本目录全部 `TC-*.rs`、`a11y-click-fallback`、`mcp-projection`、`mcp-session-multiplex`、`input-pending-authorization`、`health-report-slots` | CI 的 `cargo test --all-targets`；四个 `required-features` 目标由 `pr-check.yml` 按特性逐目标执行 |
 | 真实桌面运行验收 | 设计仓 `TC-uat-01` ~ `TC-uat-08` | 部署后从真实 UI／CLI／API 入口逐项取证；不要求实现仓载体 |
 
 `a11y-click-fallback` 不是任何设计用例的执行形式：它承载 AC-54／AC-55 的点按
@@ -23,6 +23,14 @@ TC-tech-03、TC-tech-04 据此取证。
 MCP 会话的两个目标按职责命名：`mcp-projection`（设计用例 TC-mcp-01）与
 `mcp-session-multiplex`（设计用例 TC-mcp-02）。编号只保留在文件头的追溯注释与
 `docs/dev/feature-map.md` 的引用里，目标名与运行命令不再承载编号。
+
+输入授权待确认的目标也按行为命名：`input-pending-authorization` 承载设计用例
+TC-input-09（AC-122，ADR-018 选项 B）。编号只保留在文件头注释与
+`docs/dev/feature-map.md` 的引用里，目标名与运行命令不再承载编号。
+
+后端组件槽与健康/执行一致性的目标同样按行为命名：`health-report-slots` 承载
+设计用例 TC-doctor-08（AC-110）。编号只保留在文件头注释与
+`docs/dev/feature-map.md` 的引用里。
 
 测试函数命名：新增或修改的测试用不带编号的逻辑名，前段写场景、后段写可观察的
 预期结果，断言必须证明命名承诺的结果。分段用单下划线连接——Rust 的

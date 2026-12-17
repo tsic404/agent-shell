@@ -379,23 +379,41 @@ async fn input(out: OutputFormat, c: &mut DaemonClient, cmd: cli::InputCommand) 
     let backend = match cmd {
         cli::InputCommand::Key { combo } => {
             cli::parse_key_combo(&combo)?; // 语法校验在 CLI（快速失败）
-            c.input(Key, json!({ "combo": combo })).await?
+            c.input(Key, json!({ "combo": combo })).await
         }
-        cli::InputCommand::Type { text } => c.input(TypeText, json!({ "text": text })).await?,
+        cli::InputCommand::Type { text } => c.input(TypeText, json!({ "text": text })).await,
         cli::InputCommand::Click { button, at } => {
             let at_v = at.as_deref().map(cli::parse_xy_json).transpose()?;
             c.input(Click, json!({ "button": button, "at": at_v }))
-                .await?
+                .await
         }
         cli::InputCommand::Scroll { dx, dy } => {
-            c.input(Scroll, json!({ "dx": dx, "dy": dy })).await?
+            c.input(Scroll, json!({ "dx": dx, "dy": dy })).await
         }
+    };
+    let backend = match backend {
+        Ok(backend) => backend,
+        // 授权待确认/被拒是语义化的未就绪结果，不是通用错误（C-003）。
+        Err(e) => return input_rpc_error(e),
     };
     match out {
         OutputFormat::Json => println!("{}", json!({ "ok": true, "backend": backend })),
         OutputFormat::Table => println!("injected via {backend}"),
     }
     Ok(0)
+}
+
+/// input RPC 错误 → `CmdResult`：授权待确认/被拒（1004）→ exit 2
+/// （C-003：输入无候选成功注入而授权仍待确认）；其余保留 `rpc error N: …`
+/// 形态交 `run` 统一打印（exit 1）。
+fn input_rpc_error(e: CallError) -> CmdResult {
+    match &e {
+        CallError::Rpc { code, .. } if *code == RpcErrorCode::Denied as i32 => {
+            eprintln!("error: {e}");
+            Ok(2)
+        }
+        other => Err(other.to_string()),
+    }
 }
 
 // ───────────────────────── screenshot ─────────────────────────
@@ -1375,11 +1393,12 @@ fn sysctl_rpc_error(e: CallError) -> CmdResult {
 mod tests {
     use super::{
         a11y_query_exit_code, brightness_rpc_error, command_call_timeout, dispatch,
-        is_auth_required, job_status_outcome, log_query_timeout_error, parse_log_filter,
-        pkg_failed_job_line, process_rootd_error, render_capability, render_doctor,
-        render_extension_status, render_info, security_audit_params, security_request,
-        socket_endpoint, sysctl_rpc_error, sysctl_set_accepted_line, validate_area,
-        wait_for_job_impl, JobStatusSource, EXTENSION_RPC_TIMEOUT, LOG_QUERY_TIMEOUT,
+        input_rpc_error, is_auth_required, job_status_outcome, log_query_timeout_error,
+        parse_log_filter, pkg_failed_job_line, process_rootd_error, render_capability,
+        render_doctor, render_extension_status, render_info, security_audit_params,
+        security_request, socket_endpoint, sysctl_rpc_error, sysctl_set_accepted_line,
+        validate_area, wait_for_job_impl, JobStatusSource, EXTENSION_RPC_TIMEOUT,
+        LOG_QUERY_TIMEOUT,
     };
     use crate::client::CallError;
     use crate::{CapabilityStatus, OutputFormat, RpcErrorCode};
@@ -1936,6 +1955,27 @@ mod tests {
         assert_eq!(
             brightness_rpc_error(e),
             Err("daemon write: broken pipe".into())
+        );
+    }
+
+    #[test]
+    fn input_rpc_error_maps_pending_authorization_to_two() {
+        let e = CallError::Rpc {
+            code: RpcErrorCode::Denied as i32,
+            message: "portal RemoteDesktop 授权未在本次命令预算内确认".into(),
+        };
+        assert_eq!(input_rpc_error(e), Ok(2));
+    }
+
+    #[test]
+    fn input_rpc_error_keeps_backend_failure_as_one() {
+        let e = CallError::Rpc {
+            code: RpcErrorCode::BackendError as i32,
+            message: "ydotool: socket not found".into(),
+        };
+        assert_eq!(
+            input_rpc_error(e),
+            Err("rpc error 1005: ydotool: socket not found".into())
         );
     }
 

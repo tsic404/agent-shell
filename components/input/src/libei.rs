@@ -108,6 +108,40 @@ enum PendingPhase {
     AwaitingStart(Box<zbus::MessageStream>),
     /// 用户已确认；取消后可直接重新 ConnectToEIS，不再弹窗。
     Authorized,
+    /// 用户拒绝授权（非 0 回执码）；下一条命令按原语义报拒绝并撤回会话。
+    Refused(u32),
+    /// `Start` 回执读取/解析失败；下一条命令按原语义报通道错误并撤回会话。
+    Failed(String),
+}
+
+impl PendingPortalSession {
+    /// 非阻塞吸收已经入队的 `Start` Response。
+    ///
+    /// 用户在命令预算之外确认后，成功回执可能已进入订阅流，但下一次输入
+    /// 尚未到达；健康查询必须据此看到「已确认」而不是本地 `AwaitingStart`，
+    /// 否则会把早已关闭的弹窗继续报成待授权确认。未入队时保持原状、不等待。
+    async fn absorb_arrived_start(&mut self) {
+        let PendingPhase::AwaitingStart(stream) = &mut self.phase else {
+            return;
+        };
+        let next = match tokio::time::timeout(std::time::Duration::ZERO, stream.next()).await {
+            Err(_) => return,
+            Ok(None) => PendingPhase::Failed("portal signal stream ended".into()),
+            Ok(Some(Err(e))) => PendingPhase::Failed(format!("signal read: {e}")),
+            Ok(Some(Ok(msg))) => match parse_response_body(&msg) {
+                Ok((0, _)) => PendingPhase::Authorized,
+                Ok((code, _)) => PendingPhase::Refused(code),
+                Err(AgentShellError::DBus(message)) => PendingPhase::Failed(message),
+                Err(other) => PendingPhase::Failed(other.to_string()),
+            },
+        };
+        self.phase = next;
+    }
+
+    /// 当前是否真的还在等用户确认（已确认/被拒/回执失败都不算）。
+    fn awaiting_confirmation(&self) -> bool {
+        matches!(self.phase, PendingPhase::AwaitingStart(_))
+    }
 }
 
 /// 一条已授权的 portal→EI 链路。
@@ -868,7 +902,7 @@ async fn resume_pending_portal_session(
                 PendingPhase::AwaitingStart(stream) => {
                     drain_response(stream, "Start", deadline).await
                 }
-                PendingPhase::Authorized => unreachable!("checked AwaitingStart"),
+                _ => unreachable!("checked AwaitingStart"),
             }
         };
         match wait {
@@ -901,6 +935,32 @@ async fn resume_pending_portal_session(
                 }
                 return Err(e);
             }
+        }
+    }
+    // 健康查询可能已非阻塞吸收过回执：拒绝/读取失败按原有语义收尾，不建 EIS。
+    match state.pending.as_ref().map(|p| &p.phase) {
+        Some(PendingPhase::Authorized) => {}
+        Some(PendingPhase::Refused(code)) => {
+            let code = *code;
+            if let Some(pending) = state.pending.take() {
+                withdraw_pending_session(bus, &pending).await;
+            }
+            return Err(SetupFailure::Unavailable(AgentShellError::Permission(
+                format!("portal RemoteDesktop Start authorization refused (code {code})"),
+            )));
+        }
+        Some(PendingPhase::Failed(message)) => {
+            let message = message.clone();
+            if let Some(pending) = state.pending.take() {
+                withdraw_pending_session(bus, &pending).await;
+            }
+            return Err(SetupFailure::Unavailable(AgentShellError::DBus(message)));
+        }
+        Some(PendingPhase::AwaitingStart(_)) => unreachable!("awaiting Start was handled"),
+        None => {
+            return Err(SetupFailure::Unavailable(AgentShellError::Input(
+                "libei: no pending portal session to resume".into(),
+            )))
         }
     }
 
@@ -1185,7 +1245,7 @@ impl InputService for LibeiInput {
 
     async fn health(&self) -> agent_shell_core::component::ComponentHealth {
         use agent_shell_core::component::ComponentHealth;
-        let g = self.state.lock().await;
+        let mut g = self.state.lock().await;
         if let Some(session) = g.session.as_ref() {
             // 会话存在不等于全部操作可用：按实际绑到的接口报告缺项，
             // 避免 doctor 就绪而点击/滚动/绝对定位返回 BackendUnavailable。
@@ -1198,16 +1258,42 @@ impl InputService for LibeiInput {
                     missing.join(", ")
                 ))
             }
-        } else if g.pending.is_some() {
-            // 弹窗已发出、授权尚未确认：会话资源仍在，等用户允许即可接续。
-            ComponentHealth::Degraded(
-                "portal RemoteDesktop 授权待确认（会话已保留，下一条命令可接续）".into(),
-            )
+        } else if let Some(pending) = g.pending.as_mut() {
+            pending.absorb_arrived_start().await;
+            match &pending.phase {
+                PendingPhase::AwaitingStart(_) => {
+                    // 弹窗已发出、授权尚未确认：会话资源仍在，等用户允许即可接续。
+                    ComponentHealth::Degraded(
+                        "portal RemoteDesktop 授权待确认（会话已保留，下一条命令可接续）".into(),
+                    )
+                }
+                PendingPhase::Authorized => {
+                    // 成功回执已到达、下一条命令尚未接续：不再是待确认。
+                    ComponentHealth::Degraded(
+                        "portal 授权已确认，EIS 会话尚未建立（下一条命令接续）".into(),
+                    )
+                }
+                PendingPhase::Refused(code) => ComponentHealth::Degraded(format!(
+                    "portal RemoteDesktop 授权已拒绝（code {code}）"
+                )),
+                PendingPhase::Failed(message) => ComponentHealth::Degraded(format!(
+                    "portal RemoteDesktop 授权回执读取失败：{message}"
+                )),
+            }
         } else {
             ComponentHealth::Degraded(
                 "portal present but EIS session not yet established (lazy)".into(),
             )
         }
+    }
+
+    async fn pending_authorization(&self) -> bool {
+        let mut g = self.state.lock().await;
+        let Some(pending) = g.pending.as_mut() else {
+            return false;
+        };
+        pending.absorb_arrived_start().await;
+        pending.awaiting_confirmation()
     }
 
     async fn ensure_ready(&self, op: Op<'_>) -> Result<(), SetupFailure> {
@@ -2746,6 +2832,58 @@ mod tests {
             "resume must not re-create or re-prompt"
         );
         assert!(input.state.lock().await.pending.is_none());
+    }
+
+    #[tokio::test]
+    async fn confirmed_start_response_clears_pending_before_next_command() {
+        let inner = shared_portal();
+        inner.lock().unwrap().start = StepMode::DelayReply(120);
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(60),
+            records,
+        )
+        .await;
+        let combo = key_combo(
+            vec![agent_shell_core::types::Key::Named(
+                agent_shell_core::types::KeyName::Return,
+            )],
+            agent_shell_core::types::ModifierMask::NONE,
+        );
+        let first = input.ensure_ready(Op::Key(&combo)).await;
+        assert!(
+            matches!(first, Err(SetupFailure::Pending(_))),
+            "late Start reply must leave the session pending, got: {first:?}"
+        );
+        // 成功回执入队，但下一次输入尚未到达。
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !input.pending_authorization().await,
+            "confirmed response must clear pending before the next command"
+        );
+        let health = input.health().await;
+        assert!(
+            matches!(&health, agent_shell_core::component::ComponentHealth::Degraded(m)
+                if !m.contains("待授权确认") && !m.contains("授权待确认")),
+            "health must not report awaiting confirmation after the response arrived: {health:?}"
+        );
+        assert_eq!(
+            portal_calls(&inner),
+            (1, 1, 1, 0),
+            "health must not establish the EIS session before the next command"
+        );
+        input
+            .ensure_ready(Op::Key(&combo))
+            .await
+            .expect("next command resumes the authorized session");
+        assert_eq!(
+            portal_calls(&inner),
+            (1, 1, 1, 1),
+            "resume must reuse the authorization without re-prompting"
+        );
     }
 
     #[tokio::test]

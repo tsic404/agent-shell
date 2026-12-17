@@ -29,7 +29,9 @@ pub use compositor::{window, workspace, FakeCompositor, FakeDesktop};
 pub use events::RecordingRawSource;
 pub use input::{RecordedOp, RecordingInput, SetupBehaviour};
 pub use portal::{PortalBehaviour, ScreenshotMock};
-pub use remote_desktop::{serve_remote_desktop, EisLog, FakeEis, PortalCalls, RemoteDesktopMock};
+pub use remote_desktop::{
+    serve_remote_desktop, EisKey, EisLog, FakeEis, PortalCalls, RemoteDesktopMock,
+};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

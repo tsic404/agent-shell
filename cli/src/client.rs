@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 
 /// 结构化调用错误：RPC 错误携带 code，便于调用方按退出码分派
 /// （如 mount 的 polkit 拒绝 → exit 2，其余 → exit 1）。
+#[derive(Debug)]
 pub enum CallError {
     /// JSON-RPC 错误响应（code + message）。
     Rpc { code: i32, message: String },
@@ -673,13 +674,16 @@ impl DaemonClient {
     }
 
     /// 注入输入，返回实际生效的后端名（daemon 回传）。
+    ///
+    /// 保留 RPC code 供命令层把「授权待确认/被拒」（1004）映射为退出码 2
+    /// （C-003：输入无候选成功注入而授权仍待确认）。
     pub async fn input(
         &mut self,
         kind: agent_shell_rpc::InputKind,
         payload: Value,
-    ) -> Result<String, String> {
+    ) -> Result<String, CallError> {
         let v = self
-            .call(
+            .call_rpc(
                 method::INPUT_SEND,
                 json!({ "kind": kind, "payload": payload }),
             )

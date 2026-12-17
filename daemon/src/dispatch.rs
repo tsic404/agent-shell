@@ -402,16 +402,20 @@ async fn input_doctor_line(d: &Daemon) -> String {
         }
         Some(handle) => {
             let chain = handle.dispatcher().backend_names().join(" → ");
-            // detect 仅在选出 active 后端时返回 Ok，故 backend_name 恒 Some。
-            let name = handle
-                .backend_name()
-                .expect("detect guarantees an active backend");
+            let pending = handle.pending_authorization_name().await;
+            let Some(name) = handle.backend_name() else {
+                // 全部候选已在本会话摘除；待确认项仍要如实说明（C-024）。
+                let reason = pending
+                    .map(|pending| format!("{pending} 授权待确认"))
+                    .unwrap_or_else(|| "无可选后端".to_string());
+                return format!("✗ {LABEL:<12}: {chain}（不可用：{reason}）");
+            };
             match handle.health().await {
                 // 首选候选待授权、实际经降级候选注入：这是降级态，不是就绪，
                 // 也不是不可用——行内同时给出真实选中后端与待恢复候选。
-                ComponentHealth::Healthy => match handle.recovering_backend_name() {
-                    Some(recovering) if recovering != name => {
-                        format!("⚠ {LABEL:<12}: {chain}（选中 {name}；{recovering} 待授权确认）")
+                ComponentHealth::Healthy => match pending {
+                    Some(pending) if pending != name => {
+                        format!("⚠ {LABEL:<12}: {chain}（选中 {name}；{pending} 待授权确认）")
                     }
                     _ => format!("✓ {LABEL:<12}: {chain}（选中 {name}）"),
                 },
@@ -419,9 +423,13 @@ async fn input_doctor_line(d: &Daemon) -> String {
                 ComponentHealth::Degraded(reason) => {
                     format!("⚠ {LABEL:<12}: {chain}（选中 {name}；{reason}）")
                 }
-                ComponentHealth::Unavailable => {
-                    format!("✗ {LABEL:<12}: {chain}（选中 {name}，但健康探测不可用）")
-                }
+                // 选中项仍在等授权且没有别的后端注入过：输入不可用（C-024/C-020）。
+                ComponentHealth::Unavailable => match pending {
+                    Some(pending) if pending == name => {
+                        format!("✗ {LABEL:<12}: {chain}（不可用：{pending} 授权待确认）")
+                    }
+                    _ => format!("✗ {LABEL:<12}: {chain}（选中 {name}，但健康探测不可用）"),
+                },
             }
         }
     }
@@ -3022,6 +3030,104 @@ mod tests {
         let line = input_doctor_line(&d).await;
         assert!(line.contains("不可用（TTY 或无注入后端）"), "got: {line}");
         assert!(!line.contains("恢复："), "TTY 缺能力不附恢复动作: {line}");
+    }
+
+    /// 仅返回 Pending 的输入候选：选中项仍待授权，没有任何后端完成注入。
+    struct PendingOnlyInputService;
+
+    #[async_trait]
+    impl agent_shell_input::InputService for PendingOnlyInputService {
+        fn name(&self) -> &'static str {
+            "libei"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn health(&self) -> ComponentHealth {
+            ComponentHealth::Degraded("portal RemoteDesktop 授权待确认（会话已保留）".into())
+        }
+        async fn pending_authorization(&self) -> bool {
+            true
+        }
+        async fn ensure_ready(
+            &self,
+            _op: agent_shell_input::Op<'_>,
+        ) -> std::result::Result<(), agent_shell_input::SetupFailure> {
+            Err(agent_shell_input::SetupFailure::Pending(
+                agent_shell_core::error::AgentShellError::Permission(
+                    "portal RemoteDesktop 授权待确认".into(),
+                ),
+            ))
+        }
+        async fn send_key(
+            &self,
+            _combo: &agent_shell_core::types::KeyCombo,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn type_text(
+            &self,
+            _text: &str,
+            _delay_ms: u32,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(
+            &self,
+            _button: agent_shell_core::types::MouseButton,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_input_line_reports_pending_only_chain_unavailable() {
+        let mut d = test_daemon().await;
+        d.input = Some(
+            agent_shell_input::InputComponentHandle::from_candidates(
+                agent_shell_core::types::DesktopEnvironment::KDE,
+                vec![Box::new(PendingOnlyInputService)],
+            )
+            .await
+            .expect("pending-only chain"),
+        );
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({ "kind": "key", "payload": { "combo": "a" } })),
+            ),
+        )
+        .await;
+        assert_eq!(
+            resp.error.expect("pending authorization").code,
+            RpcErrorCode::Denied as i32
+        );
+
+        let resp = dispatch(&mut d, &req(method::DOCTOR, None)).await;
+        let report: DoctorResult =
+            serde_json::from_value(resp.result.expect("doctor ok")).expect("DoctorResult");
+        let line = report
+            .lines
+            .iter()
+            .find(|line| !line.starts_with(' ') && line.contains("输入后端"))
+            .expect("input row");
+        assert!(line.starts_with("✗ 输入后端"), "got: {line}");
+        assert!(
+            line.contains("libei") && line.contains("授权待确认"),
+            "got: {line}"
+        );
+        assert!(
+            !report.healthy,
+            "unavailable input must make the report unhealthy: {:?}",
+            report.lines
+        );
     }
 
     #[tokio::test]

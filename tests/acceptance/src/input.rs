@@ -5,7 +5,7 @@
 //! 确定性候选链，请求仍走真实 `dispatch` 与真实 dispatcher（降级、能力缺口、
 //! 错误映射都在生产路径上）。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_shell_core::component::ComponentHealth;
@@ -57,6 +57,8 @@ pub struct RecordingInput {
     degraded_reason: Option<&'static str>,
     /// `PendingThenReady` 剩余待授权次数（首次为 1，之后为 0）。
     pending_remaining: Arc<AtomicUsize>,
+    /// 当前确有等待用户确认的授权界面（用户确认或请求撤回后清 false）。
+    authorization_pending: Arc<AtomicBool>,
     calls: Arc<Mutex<Vec<RecordedOp>>>,
 }
 
@@ -69,6 +71,7 @@ impl RecordingInput {
             setup: SetupBehaviour::Ready,
             degraded_reason: None,
             pending_remaining: Arc::new(AtomicUsize::new(0)),
+            authorization_pending: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -81,6 +84,7 @@ impl RecordingInput {
             setup: SetupBehaviour::Ready,
             degraded_reason: None,
             pending_remaining: Arc::new(AtomicUsize::new(0)),
+            authorization_pending: Arc::new(AtomicBool::new(false)),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -142,30 +146,49 @@ impl InputService for RecordingInput {
         }
     }
 
+    async fn pending_authorization(&self) -> bool {
+        self.authorization_pending.load(Ordering::SeqCst)
+    }
+
     async fn ensure_ready(&self, _op: Op<'_>) -> std::result::Result<(), SetupFailure> {
         match self.setup {
-            SetupBehaviour::Ready => Ok(()),
+            SetupBehaviour::Ready => {
+                self.authorization_pending.store(false, Ordering::SeqCst);
+                Ok(())
+            }
             SetupBehaviour::CapabilityGap(reason) => {
+                self.authorization_pending.store(false, Ordering::SeqCst);
                 Err(SetupFailure::CapabilityGap(reason.to_string()))
             }
-            SetupBehaviour::PendingPermission => Err(SetupFailure::Pending(
-                AgentShellError::Permission("fixture authorization pending".into()),
-            )),
+            SetupBehaviour::PendingPermission => {
+                self.authorization_pending.store(true, Ordering::SeqCst);
+                Err(SetupFailure::Pending(AgentShellError::Permission(
+                    "fixture authorization pending".into(),
+                )))
+            }
             SetupBehaviour::PendingThenReady => {
                 if self.pending_remaining.swap(0, Ordering::SeqCst) > 0 {
+                    self.authorization_pending.store(true, Ordering::SeqCst);
                     Err(SetupFailure::Pending(AgentShellError::Permission(
                         "fixture authorization pending".into(),
                     )))
                 } else {
+                    self.authorization_pending.store(false, Ordering::SeqCst);
                     Ok(())
                 }
             }
-            SetupBehaviour::Permission => Err(SetupFailure::Unavailable(
-                AgentShellError::Permission("fixture authorization denied".into()),
-            )),
-            SetupBehaviour::BackendUnavailable => Err(SetupFailure::Unavailable(
-                AgentShellError::BackendUnavailable("fixture channel unavailable".into()),
-            )),
+            SetupBehaviour::Permission => {
+                self.authorization_pending.store(false, Ordering::SeqCst);
+                Err(SetupFailure::Unavailable(AgentShellError::Permission(
+                    "fixture authorization denied".into(),
+                )))
+            }
+            SetupBehaviour::BackendUnavailable => {
+                self.authorization_pending.store(false, Ordering::SeqCst);
+                Err(SetupFailure::Unavailable(
+                    AgentShellError::BackendUnavailable("fixture channel unavailable".into()),
+                ))
+            }
             SetupBehaviour::Hang => {
                 std::future::pending::<std::result::Result<(), SetupFailure>>().await
             }
