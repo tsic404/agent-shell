@@ -1,10 +1,10 @@
-//! TC-doctor-08（AC-110，P1）：各桌面环境后端组件槽填充矩阵与健康/执行一致性。
+//! 各桌面环境后端组件槽填充矩阵与健康/执行一致性（设计用例 TC-doctor-08，AC-110，P1）。
 //!
 //! - 场景：应填的槽非空、标为不提供的槽报明确不可用、健康报告与命令执行路径
 //!   对同一能力的判定一致
 //! - 判据：槽集合与装配契约一致；结构性缺能力明确不可用；就绪能力不返回后端
 //!   不可用，不可用能力不静默成功
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-doctor-08`
+//! - 执行：`cargo test -p agent-shell-acceptance --test health-report-slots`
 //!
 //! 无图形 CI 只能建立 TTY 与「夹具合成器」两种装配形态：TTY 的缺能力是结构性
 //! 的（C-033），夹具合成器提供窗口/工作区/事件槽。五种目标组合的真实后端装配
@@ -406,8 +406,8 @@ async fn pending_authorization_reports_the_backend_that_injected() {
         "doctor must name the actual backend and the recoverable candidate: {input_row}"
     );
     assert!(
-        !input_row.starts_with('✓'),
-        "a degraded chain must not be reported ready: {input_row}"
+        input_row.starts_with('⚠'),
+        "a working fallback with a pending candidate must be a degraded row: {input_row}"
     );
 
     // 第二条命令：用户已确认授权，libei 接续该会话并完成注入。

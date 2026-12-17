@@ -53,6 +53,15 @@ pub trait InputService: Send + Sync {
         }
     }
 
+    /// 当前是否真的有等待用户确认的授权界面。
+    ///
+    /// dispatcher 的 recovering 只是「下一条命令优先重试」的游标；授权请求
+    /// 可能已因会话预算耗尽被后端撤回。健康与 doctor 必须依据后端的真实
+    /// 待确认态，不能继续引导用户确认已撤下的弹窗。
+    async fn pending_authorization(&self) -> bool {
+        false
+    }
+
     /// 建立/验证注入通道，但不注入任何事件。
     ///
     /// `op` 用于校验该操作所需能力——libei 建会话后据此检查 keyboard/
@@ -558,6 +567,15 @@ impl InputDispatcher {
         self.current_recovering().map(|i| self.backends[i].name())
     }
 
+    /// 当前仍在等待用户确认的候选名；依据后端真实授权状态，不看重试游标。
+    pub async fn pending_authorization_name(&self) -> Option<&'static str> {
+        let i = self.current_recovering()?;
+        self.backends[i]
+            .pending_authorization()
+            .await
+            .then(|| self.backends[i].name())
+    }
+
     /// 候选后端名列表（诊断/测试用，按降级链顺序）。
     pub fn backend_names(&self) -> Vec<&'static str> {
         self.backends.iter().map(|b| b.name()).collect()
@@ -619,6 +637,15 @@ impl InputDispatcher {
         let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if g.recovering == Some(i) {
             g.recovering = None;
+        }
+    }
+
+    /// 记录等待授权的候选：即使后续候选无一完成注入，健康行也必须知道
+    /// 当前选中项仍待确认（C-024：无可用活动后端 → 不可用行）。
+    fn note_pending(&self, i: usize) {
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if g.recovering.is_none() {
+            g.recovering = Some(i);
         }
     }
 
@@ -751,6 +778,7 @@ impl InputDispatcher {
                         "input: backend setup pending; keeping candidate"
                     );
                     pending_from.get_or_insert(i);
+                    self.note_pending(i);
                     pending_err.get_or_insert(e);
                     idx = self.next_index(i);
                     continue;

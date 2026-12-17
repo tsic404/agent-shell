@@ -141,8 +141,8 @@ name = "TC-doctor-07"
 path = "TC-doctor-07.rs"
 
 [[test]]
-name = "TC-doctor-08"
-path = "TC-doctor-08.rs"
+name = "health-report-slots"
+path = "health_report_slots.rs"
 
 [[test]]
 name = "TC-windows-01"
@@ -211,6 +211,10 @@ path = "TC-input-07.rs"
 [[test]]
 name = "TC-input-08"
 path = "TC-input-08.rs"
+
+[[test]]
+name = "input-pending-authorization"
+path = "input_pending_authorization.rs"
 
 [[test]]
 name = "TC-capture-01"

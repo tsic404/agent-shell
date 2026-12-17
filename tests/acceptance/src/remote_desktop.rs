@@ -375,14 +375,23 @@ fn watch_client_disconnects(conn: &zbus::Connection, state: Arc<Mutex<PortalStat
     });
 }
 
+/// EIS 服务端收到的一次按键请求：键码与按下/抬起状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EisKey {
+    pub code: u32,
+    pub pressed: bool,
+}
+
 /// EIS 服务端观测结果。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EisLog {
     pub handshakes: usize,
     pub binds: usize,
     /// 服务端实际创建并广告的 EI 设备数。
     pub devices: usize,
     pub keys: usize,
+    /// 按到达顺序记录的按键请求（键码 + 按下/抬起）。
+    pub key_events: Vec<EisKey>,
     pub motion_absolute: usize,
     pub last_absolute: Option<(f32, f32)>,
     pub button_presses: usize,
@@ -439,7 +448,7 @@ impl FakeEis {
 
     /// 当前观测结果。
     pub fn log(&self) -> EisLog {
-        *self.log.lock().expect("eis log")
+        self.log.lock().expect("eis log").clone()
     }
 
     /// 等到至少 `keys` 个按键请求被服务端解析。
@@ -574,8 +583,16 @@ fn serve_eis(
                                 let _ = conv.handle().flush();
                                 log.lock().expect("eis log").binds += 1;
                             }
-                            reis::request::EisRequest::KeyboardKey(_) => {
-                                log.lock().expect("eis log").keys += 1;
+                            reis::request::EisRequest::KeyboardKey(key) => {
+                                let mut l = log.lock().expect("eis log");
+                                l.keys += 1;
+                                l.key_events.push(EisKey {
+                                    code: key.key,
+                                    pressed: matches!(
+                                        key.state,
+                                        reis::eis::keyboard::KeyState::Press
+                                    ),
+                                });
                             }
                             reis::request::EisRequest::PointerMotionAbsolute(motion) => {
                                 let mut l = log.lock().expect("eis log");

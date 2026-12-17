@@ -106,6 +106,11 @@ impl InputComponentHandle {
         self.dispatcher.recovering_backend_name()
     }
 
+    /// 当前仍在等待用户确认的候选名（健康/doctor 用；不沿用已撤回请求）。
+    pub async fn pending_authorization_name(&self) -> Option<&'static str> {
+        self.dispatcher.pending_authorization_name().await
+    }
+
     /// 统一注入入口。
     pub fn dispatcher(&self) -> &InputDispatcher {
         &self.dispatcher
@@ -144,11 +149,17 @@ impl DesktopComponent for InputComponentHandle {
                 "{name}: selected but unavailable (stale probe?)"
             )),
         };
-        // 首选候选仍待授权确认：能力本身可用（经实际注入后端），但链路是
-        // 降级态——不能报成完全就绪，也不能说成不可用。
-        match (active, self.dispatcher.recovering_backend_name()) {
-            (ComponentHealth::Healthy, Some(recovering)) if recovering != name => {
-                ComponentHealth::Degraded(format!("{recovering} 待授权确认，当前经 {name} 注入"))
+        // 首选候选仍待授权确认（后端当前确有等待确认的请求）：实际由降级
+        // 候选注入时是降级态（不能报成就绪，也不是不可用）；若当前选中的
+        // 就是待确认候选且没有别的后端注入过，则没有可用的活动后端——
+        // 按 C-024 报不可用。已撤回的请求不算待确认。
+        let pending = self.dispatcher.pending_authorization_name().await;
+        match (active, pending) {
+            (ComponentHealth::Degraded(_), Some(pending)) if pending == name => {
+                ComponentHealth::Unavailable
+            }
+            (ComponentHealth::Healthy, Some(pending)) if pending != name => {
+                ComponentHealth::Degraded(format!("{pending} 待授权确认，当前经 {name} 注入"))
             }
             (active, _) => active,
         }
@@ -387,6 +398,179 @@ mod tests {
             Some("fake"),
             "selected backend remains reported while degraded"
         );
+    }
+
+    /// 仅返回 Pending 的候选（授权尚未确认，没有任何后端完成注入）。
+    struct PendingOnlyInput;
+
+    #[async_trait]
+    impl InputService for PendingOnlyInput {
+        fn name(&self) -> &'static str {
+            "libei"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn health(&self) -> agent_shell_core::component::ComponentHealth {
+            agent_shell_core::component::ComponentHealth::Degraded(
+                "portal RemoteDesktop 授权待确认（会话已保留）".into(),
+            )
+        }
+        async fn pending_authorization(&self) -> bool {
+            true
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> std::result::Result<(), SetupFailure> {
+            Err(SetupFailure::Pending(AgentShellError::Permission(
+                "portal RemoteDesktop 授权待确认".into(),
+            )))
+        }
+        async fn send_key(&self, _combo: &agent_shell_core::types::KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: agent_shell_core::types::MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_only_chain_reports_unavailable_health() {
+        use agent_shell_core::component::ComponentHealth;
+
+        let handle = InputComponentHandle::from_candidates(
+            DesktopEnvironment::KDE,
+            vec![Box::new(PendingOnlyInput)],
+        )
+        .await
+        .expect("chain with pending candidate");
+        let err = handle
+            .dispatcher()
+            .type_text("a", 0)
+            .await
+            .expect_err("only candidate awaits authorization");
+        assert!(
+            matches!(err, AgentShellError::Permission(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(handle.recovering_backend_name(), Some("libei"));
+        assert!(
+            matches!(handle.health().await, ComponentHealth::Unavailable),
+            "no usable active backend while the selected candidate is pending"
+        );
+    }
+
+    /// 待确认态可随请求撤回消失的候选（授权预算耗尽）。
+    struct TogglePendingInput {
+        pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl InputService for TogglePendingInput {
+        fn name(&self) -> &'static str {
+            "libei"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn health(&self) -> agent_shell_core::component::ComponentHealth {
+            if self.pending.load(std::sync::atomic::Ordering::SeqCst) {
+                agent_shell_core::component::ComponentHealth::Degraded(
+                    "portal RemoteDesktop 授权待确认（会话已保留）".into(),
+                )
+            } else {
+                agent_shell_core::component::ComponentHealth::Degraded(
+                    "portal present but EIS session not yet established (lazy)".into(),
+                )
+            }
+        }
+        async fn pending_authorization(&self) -> bool {
+            self.pending.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> std::result::Result<(), SetupFailure> {
+            if self.pending.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(SetupFailure::Pending(AgentShellError::Permission(
+                    "portal RemoteDesktop 授权待确认".into(),
+                )))
+            } else {
+                Ok(())
+            }
+        }
+        async fn send_key(&self, _combo: &agent_shell_core::types::KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: agent_shell_core::types::MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawn_authorization_is_not_reported_as_pending() {
+        use agent_shell_core::component::ComponentHealth;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let pending = Arc::new(AtomicBool::new(true));
+        let handle = InputComponentHandle::from_candidates(
+            DesktopEnvironment::KDE,
+            vec![Box::new(TogglePendingInput {
+                pending: Arc::clone(&pending),
+            })],
+        )
+        .await
+        .expect("chain with pending candidate");
+        let err = handle
+            .dispatcher()
+            .type_text("a", 0)
+            .await
+            .expect_err("authorization is pending");
+        assert!(
+            matches!(err, AgentShellError::Permission(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(handle.pending_authorization_name().await, Some("libei"));
+        assert!(matches!(
+            handle.health().await,
+            ComponentHealth::Unavailable
+        ));
+
+        // 请求到期撤回：保留重试游标，但不再报待授权确认。
+        pending.store(false, Ordering::SeqCst);
+        assert_eq!(
+            handle.recovering_backend_name(),
+            Some("libei"),
+            "the retry target must stay for the next command"
+        );
+        assert_eq!(handle.pending_authorization_name().await, None);
+        let health = handle.health().await;
+        assert!(
+            matches!(&health, ComponentHealth::Degraded(m) if !m.contains("待授权确认")),
+            "withdrawn request must not stay pending: {health:?}"
+        );
+
+        // 重新发起：待确认语义恢复。
+        pending.store(true, Ordering::SeqCst);
+        assert_eq!(handle.pending_authorization_name().await, Some("libei"));
+        assert!(matches!(
+            handle.health().await,
+            ComponentHealth::Unavailable
+        ));
     }
 
     #[tokio::test]

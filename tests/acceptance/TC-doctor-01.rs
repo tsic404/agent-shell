@@ -147,7 +147,7 @@ async fn health_report_has_fixed_top_level_order_and_explicit_statuses() {
         );
     }
     // 截图与输入行以全角括注呈递原因，括注为空即根因被摘掉。合成器行在
-    // 生产侧是固定状态短句（文案由 TC-doctor-08 锚定），故不在此列。
+    // 生产侧是固定状态短句（文案由 health-report-slots 锚定，见 TC-doctor-08），故不在此列。
     for label in ["截图捕获", "输入后端"] {
         assert!(
             annotation(row_of(label)).is_some(),
