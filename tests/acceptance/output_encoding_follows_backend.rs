@@ -1,12 +1,12 @@
-//! TC-capture-04（AC-43，P1）：输出编码与后端一致性。
+//! 输出编码跟随捕获后端（设计用例 TC-capture-04，AC-43，P1）。
 //!
 //! - 场景：输出编码由捕获后端决定，与扩展名无关
 //! - 判据：文件魔数与当前选中后端一致
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-capture-04`
+//! - 执行：`cargo test -p agent-shell-acceptance --test output-encoding-follows-backend`
 //!
-//! 可判定分支：portal Screenshot → PNG（全屏，即使目标名 `.ppm`）；区域/原始
-//! 像素链 → PPM(P6)（即使目标名 `.png`）；交互兜底同样产出 PNG。`x11` 与
-//! portal 屏幕流的 PPM 需要真实 X server / PipeWire，由真机验收覆盖。
+//! 可判定分支：portal Screenshot（含区域裁剪）→ PNG（即使目标名 `.ppm`/`.out`）；
+//! 屏幕流 / X11 原始像素链 → PPM(P6)（即使目标名 `.png`）；交互兜底同样产出
+//! PNG。`x11` 与 portal 屏幕流的 PPM 需要真实 X server / PipeWire，由真机验收覆盖。
 
 use std::path::Path;
 
@@ -45,9 +45,9 @@ async fn output_encoding_follows_backend_not_extension() {
     );
     assert_eq!(bytes, png, "portal PNG must be copied byte-for-byte");
 
-    // 区域/像素链 → PPM(P6)，扩展名不影响编码。
-    let area = out_dir.path().join("area.png");
-    fixture
+    // 区域裁剪：选中后端为 portal Screenshot 时输出 PNG，扩展名不影响编码。
+    let area = out_dir.path().join("area.ppm");
+    let result = fixture
         .call_ok(
             method::SCREENSHOT_CAPTURE,
             Some(json!({
@@ -57,10 +57,17 @@ async fn output_encoding_follows_backend_not_extension() {
             })),
         )
         .await;
+    assert_eq!(
+        result.get("width"),
+        Some(&json!(4)),
+        "area result must report the cropped dimensions: {result}"
+    );
+    assert_eq!(result.get("height"), Some(&json!(3)), "{result}");
     let bytes = std::fs::read(&area).expect("area capture");
-    assert!(
-        bytes.starts_with(b"P6\n4 3\n255\n"),
-        "pixel path must write PPM(P6) even with a .png name"
+    assert_eq!(
+        &bytes[..8],
+        &PNG_MAGIC,
+        "portal Screenshot area output must be PNG, not PPM, even with a .ppm name"
     );
 
     // 交互兜底：静默被拒、交互成功 → 仍是 portal Screenshot 的 PNG。

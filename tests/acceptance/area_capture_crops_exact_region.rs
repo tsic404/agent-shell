@@ -1,12 +1,12 @@
-//! TC-capture-03（AC-42，P0）：区域截图与非法区域。
+//! 区域截图裁剪与非法区域（设计用例 TC-capture-03，AC-42，P0）。
 //!
 //! - 场景：`screenshot --area X,Y,W,H` 的裁剪与边界
 //! - 判据：图像尺寸与内容对应指定区域；非法区域行为可解释
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-capture-03`
+//! - 执行：`cargo test -p agent-shell-acceptance --test area-capture-crops-exact-region`
 //!
 //! 判定面是真实 `screenshot.capture` 的区域路由：门户 PNG 在捕获组件内解码为
-//! 像素、daemon 按区域裁剪并写 PPM(P6)。样例 PNG 的像素由夹具确定，故可逐
-//! 字节断言裁剪结果；负坐标/越界/零尺寸给出 InvalidParams 且不落盘。
+//! 像素、daemon 按区域裁剪并按选中后端写 PNG（portal-screenshot）。样例 PNG 的
+//! 像素由夹具确定，故可逐像素断言裁剪结果；负坐标/越界/零尺寸给出 InvalidParams 且不落盘。
 
 use std::path::Path;
 
@@ -39,19 +39,26 @@ fn file_count(dir: &Path) -> usize {
         .count()
 }
 
-/// 断言 PPM(P6) 的头部与逐像素内容。
-fn assert_ppm(path: &Path, width: u32, height: u32, pixels: &[(i32, i32)]) {
-    let bytes = std::fs::read(path).expect("ppm exists");
-    let header = format!("P6\n{width} {height}\n255\n");
-    assert!(
-        bytes.starts_with(header.as_bytes()),
-        "PPM header must be {header:?}"
+/// 断言 PNG 的尺寸与逐像素内容（裁剪后仍按 portal-screenshot 写 PNG）。
+fn assert_png_crop(path: &Path, width: u32, height: u32, pixels: &[(i32, i32)]) {
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let bytes = std::fs::read(path).expect("png exists");
+    assert_eq!(&bytes[..8], &PNG_MAGIC, "area output must be PNG");
+    let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+    let mut reader = decoder.read_info().expect("png info");
+    assert_eq!(
+        (reader.info().width, reader.info().height),
+        (width, height),
+        "PNG header dimensions must match the cropped area"
     );
-    let body = &bytes[header.len()..];
-    assert_eq!(body.len(), (width * height * 3) as usize);
+    let buf_size = reader.output_buffer_size().expect("png buffer size");
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).expect("png frame");
+    assert_eq!((info.width, info.height), (width, height));
+    assert_eq!(info.color_type, png::ColorType::Rgb);
     let expected: Vec<u8> = pixels.iter().flat_map(|(x, y)| pixel(*x, *y)).collect();
     assert_eq!(
-        body,
+        &buf[..info.buffer_size()],
         expected.as_slice(),
         "cropped pixels must match the area"
     );
@@ -77,7 +84,7 @@ async fn area_capture_crops_exact_region_and_rejects_invalid_area() {
         .await;
     assert_eq!(result.get("width"), Some(&json!(2)));
     assert_eq!(result.get("height"), Some(&json!(2)));
-    assert_ppm(&output, 2, 2, &[(1, 1), (2, 1), (1, 2), (2, 2)]);
+    assert_png_crop(&output, 2, 2, &[(1, 1), (2, 1), (1, 2), (2, 2)]);
 
     // 越界区域：裁剪到捕获边界（右下 1×1）。
     let clipped = out_dir.path().join("clipped.ppm");
@@ -89,7 +96,7 @@ async fn area_capture_crops_exact_region_and_rejects_invalid_area() {
         .await;
     assert_eq!(result.get("width"), Some(&json!(1)));
     assert_eq!(result.get("height"), Some(&json!(1)));
-    assert_ppm(&clipped, 1, 1, &[(3, 2)]);
+    assert_png_crop(&clipped, 1, 1, &[(3, 2)]);
 
     // 非法区域：负坐标 / 零尺寸 / 完全在界外 → InvalidParams 且不落盘。
     let invalid = out_dir.path().join("invalid.ppm");
@@ -151,7 +158,7 @@ async fn area_capture_crops_exact_region_and_rejects_invalid_area() {
         .await;
     assert_eq!(result.get("width"), Some(&json!(2)));
     assert_eq!(result.get("height"), Some(&json!(2)));
-    assert_ppm(&interactive, 2, 2, &[(1, 1), (2, 1), (1, 2), (2, 2)]);
+    assert_png_crop(&interactive, 2, 2, &[(1, 1), (2, 1), (1, 2), (2, 2)]);
     assert_eq!(
         file_count(portal_dir.path()),
         0,
