@@ -112,6 +112,13 @@ impl CapturedFrame {
     }
 }
 
+/// 一次区域捕获的像素帧与其真实后端（同一次操作内绑定，避免并发错配）。
+#[derive(Clone, Debug)]
+pub struct PixelCapture {
+    pub frame: Frame,
+    pub backend: ActiveBackend,
+}
+
 /// 实际选中的后端名（doctor / `active_backend` 输出）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveBackend {
@@ -291,7 +298,9 @@ impl CaptureDispatcher {
         interactive: bool,
         wait: std::time::Duration,
     ) -> Result<CapturedFrame> {
-        self.capture_impl(target, interactive, false, wait).await
+        self.capture_impl(target, interactive, false, wait)
+            .await
+            .map(|(frame, _)| frame)
     }
 
     /// 区域裁剪所需的原始像素捕获（`--area` 路径）：静默 Screenshot → ScreenCast → X11。
@@ -313,8 +322,24 @@ impl CaptureDispatcher {
         interactive: bool,
         wait: std::time::Duration,
     ) -> Result<Frame> {
-        match self.capture_impl(target, interactive, true, wait).await? {
-            CapturedFrame::Pixels(frame) => Ok(frame),
+        self.capture_pixels_with_backend_wait(target, interactive, wait)
+            .await
+            .map(|capture| capture.frame)
+    }
+
+    /// 区域裁剪用：返回本次操作实际产出的像素帧与对应后端。
+    ///
+    /// 后端在前端捕获路径成功时与帧一同返回，不依赖跨请求共享的
+    /// `active` 状态；并发请求之间不会把另一请求的后端配给本帧（C-061）。
+    pub async fn capture_pixels_with_backend_wait(
+        &self,
+        target: CaptureTarget,
+        interactive: bool,
+        wait: std::time::Duration,
+    ) -> Result<PixelCapture> {
+        let (captured, backend) = self.capture_impl(target, interactive, true, wait).await?;
+        match captured {
+            CapturedFrame::Pixels(frame) => Ok(PixelCapture { frame, backend }),
             CapturedFrame::Png(_) => Err(AgentShellError::Capture(
                 "capture_pixels: portal Screenshot PNG not decoded to pixels".into(),
             )),
@@ -332,7 +357,7 @@ impl CaptureDispatcher {
         interactive: bool,
         require_pixels: bool,
         wait: std::time::Duration,
-    ) -> Result<CapturedFrame> {
+    ) -> Result<(CapturedFrame, ActiveBackend)> {
         capture_with_budget(
             end_to_end_budget(interactive, wait),
             self.capture_portal_then_fallback(target, interactive, require_pixels, wait),
@@ -351,7 +376,7 @@ impl CaptureDispatcher {
         interactive: bool,
         require_pixels: bool,
         wait: std::time::Duration,
-    ) -> Result<CapturedFrame> {
+    ) -> Result<(CapturedFrame, ActiveBackend)> {
         let portal = capture_with_budget(
             end_to_end_budget(interactive, wait),
             // portal 段的异步状态机随功能组合增长；装箱后不进入调用方的
@@ -360,7 +385,7 @@ impl CaptureDispatcher {
         )
         .await;
         match portal {
-            Ok(frame) => Ok(frame),
+            Ok(captured) => Ok(captured),
             Err(e) => {
                 tracing::warn!("portal capture unavailable: {e}");
                 match portal_fallback(self.wayland_session, self.x11_present, Some(&e)) {
@@ -396,7 +421,7 @@ impl CaptureDispatcher {
         interactive: bool,
         require_pixels: bool,
         wait: std::time::Duration,
-    ) -> Result<CapturedFrame> {
+    ) -> Result<(CapturedFrame, ActiveBackend)> {
         let segment_deadline = tokio::time::Instant::now() + end_to_end_budget(interactive, wait);
 
         // 交互级要留出的最小可执行窗口。段预算只有 `wait` 加一级静默探测，若
@@ -458,7 +483,7 @@ impl CaptureDispatcher {
             match self.screenshot_silent(require_pixels, silent_budget).await {
                 PortalAttempt::Captured(frame) => {
                     self.set_active(Some(ActiveBackend::ScreenshotPortal));
-                    return Ok(frame);
+                    return Ok((frame, ActiveBackend::ScreenshotPortal));
                 }
                 PortalAttempt::AwaitingConfirmation(cause) => {
                     // 门户已受理请求并在等确认，确认预算内没有等到结果：不能
@@ -502,7 +527,7 @@ impl CaptureDispatcher {
                 match frame {
                     Ok(Ok(frame)) => {
                         self.set_active(Some(ActiveBackend::ScreenCast));
-                        return Ok(CapturedFrame::Pixels(frame));
+                        return Ok((CapturedFrame::Pixels(frame), ActiveBackend::ScreenCast));
                     }
                     Ok(Err(e)) => tracing::warn!("screencast frame failed, degrade: {e}"),
                     Err(_) => {
@@ -573,7 +598,7 @@ impl CaptureDispatcher {
                     match portal_screenshot_result(path, require_pixels) {
                         Some(frame) => {
                             self.set_active(Some(ActiveBackend::ScreenshotPortal));
-                            return Ok(frame);
+                            return Ok((frame, ActiveBackend::ScreenshotPortal));
                         }
                         None => {
                             tracing::warn!(
@@ -659,7 +684,7 @@ impl CaptureDispatcher {
     /// 不再复核 `x11_present`（决策与最终错误由纯函数集中，可单测）。全黑帧
     /// （XWayland root 无合成器内容）保留并告警——上层据 [`Self::probe`] /
     /// doctor 报告降级链真实状态。
-    async fn capture_x11(&self) -> Result<CapturedFrame> {
+    async fn capture_x11(&self) -> Result<(CapturedFrame, ActiveBackend)> {
         let cap = X11Capture::connect().map_err(|e| {
             tracing::warn!("x11 capture unavailable: {e}");
             // 失败即清 active——否则先前记录的 stale 后端会残留，
@@ -680,7 +705,7 @@ impl CaptureDispatcher {
             );
         }
         self.set_active(Some(ActiveBackend::X11));
-        Ok(CapturedFrame::Pixels(frame))
+        Ok((CapturedFrame::Pixels(frame), ActiveBackend::X11))
     }
 
     /// 摘下某个会话：只有槽里仍是它自己时才清空。
@@ -1111,9 +1136,9 @@ fn row_has_non_black(data: &[u8], color_type: png::ColorType) -> bool {
 /// 与 [`CaptureDispatcher::capture_portal`] / 端到端截止解耦，测试不依赖真实
 /// portal/X11（Radian 审查 #3）。超时后的去向（降级 x11 或快速失败）由调用方
 /// 的 [`portal_fallback`] 决策。
-async fn capture_with_budget<F>(budget: std::time::Duration, fut: F) -> Result<CapturedFrame>
+async fn capture_with_budget<F, T>(budget: std::time::Duration, fut: F) -> Result<T>
 where
-    F: Future<Output = Result<CapturedFrame>>,
+    F: Future<Output = Result<T>>,
 {
     match tokio::time::timeout(budget, fut).await {
         Ok(res) => res,

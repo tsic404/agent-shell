@@ -47,6 +47,7 @@ async-trait.workspace = true
 futures.workspace = true
 libc.workspace = true
 reis = { version = "0.7", default-features = false }
+png = "0.18.1"
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
@@ -261,12 +262,12 @@ name = "TC-capture-02"
 path = "TC-capture-02.rs"
 
 [[test]]
-name = "TC-capture-03"
-path = "TC-capture-03.rs"
+name = "area-capture-crops-exact-region"
+path = "area_capture_crops_exact_region.rs"
 
 [[test]]
-name = "TC-capture-04"
-path = "TC-capture-04.rs"
+name = "output-encoding-follows-backend"
+path = "output_encoding_follows_backend.rs"
 
 [[test]]
 name = "TC-capture-05"

@@ -8,7 +8,7 @@
 //! 剥离），但直捕仍需要 X11 十进制窗口 id——原生 Wayland `{uuid}` 无对应
 //! X11 id。
 
-use agent_shell_capture::{CaptureDispatcher, CapturedFrame, PixelFormat};
+use agent_shell_capture::{ActiveBackend, CaptureDispatcher, CapturedFrame, Frame, PixelFormat};
 use agent_shell_core::error::AgentShellError;
 use agent_shell_rpc::{CaptureResult, RpcErrorCode};
 
@@ -36,6 +36,45 @@ fn capture_route(window: Option<&str>, area: Option<[i32; 4]>) -> CaptureRoute {
     } else {
         CaptureRoute::Full
     }
+}
+
+/// 区域捕获源抽象：真实实现为 [`CaptureDispatcher`]，测试可用受控实现验证
+/// 并发下帧与后端的归属。
+#[async_trait::async_trait]
+trait AreaCaptureSource: Send + Sync {
+    async fn capture_pixels_with_backend(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<agent_shell_capture::PixelCapture, AgentShellError>;
+}
+
+#[async_trait::async_trait]
+impl AreaCaptureSource for CaptureDispatcher {
+    async fn capture_pixels_with_backend(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<agent_shell_capture::PixelCapture, AgentShellError> {
+        self.capture_pixels_with_backend_wait(
+            agent_shell_capture::CaptureTarget::Monitor,
+            true,
+            wait,
+        )
+        .await
+    }
+}
+
+/// 捕获区域帧并按**本次操作**携带的后端编码；不读取跨请求共享的活动后端。
+async fn capture_and_write_area<S: AreaCaptureSource + ?Sized>(
+    source: &S,
+    area: Option<[i32; 4]>,
+    path: &str,
+    wait: std::time::Duration,
+) -> Result<CaptureResult, (RpcErrorCode, String)> {
+    let captured = source
+        .capture_pixels_with_backend(wait)
+        .await
+        .map_err(map_capture_err)?;
+    write_area_frame(&captured.frame, area, captured.backend, path)
 }
 
 /// 截图并落盘。`window` 为窗口目标（`id:`/`{uuid}` 形式均可，解析后须为
@@ -67,12 +106,9 @@ pub async fn capture_to_file(
         }
         CaptureRoute::Area => {
             // 区域裁剪需原始像素帧：静默 Screenshot 的 PNG 由 capture 模块
-            // 解码为像素帧，与 ScreenCast / X11 同属像素链。
-            let frame = capture
-                .capture_pixels_with_wait(agent_shell_capture::CaptureTarget::Monitor, true, wait)
-                .await
-                .map_err(map_capture_err)?;
-            write_frame_to_ppm(&frame, area, path)
+            // 解码为像素帧，与 ScreenCast / X11 同属像素链；后端随本次捕获
+            // 结果一起返回，避免并发请求改写共享 active 后错配编码。
+            capture_and_write_area(capture, area, path, wait).await
         }
         CaptureRoute::Full => {
             // 全链降级：静默 Screenshot → ScreenCast → X11 根窗口。
@@ -130,17 +166,24 @@ fn map_capture_err(e: AgentShellError) -> (RpcErrorCode, String) {
         other => (RpcErrorCode::BackendError, other.to_string()),
     }
 }
-/// 原始像素帧写为 PPM (P6)，带可选区域裁剪。
+/// 区域路径按本次捕获结果的后端选编码：portal Screenshot 写 PNG，屏幕流/X11 写 PPM。
 ///
-/// 行基址按 stride 跳过行尾 padding；负坐标先拒绝（`as usize` 回绕会
-/// 越界 panic，违反 dispatch 永不 panic 契约），W/H 夹取到捕获边界。
-fn write_frame_to_ppm(
-    frame: &agent_shell_capture::Frame,
+/// 编码与输出路径扩展名无关（C-061/AC-43）：捕获后端决定魔数。
+fn write_area_frame(
+    frame: &Frame,
     area: Option<[i32; 4]>,
+    backend: ActiveBackend,
     path: &str,
 ) -> Result<CaptureResult, (RpcErrorCode, String)> {
+    match backend {
+        ActiveBackend::ScreenshotPortal => write_frame_to_png(frame, area, path),
+        _ => write_frame_to_ppm(frame, area, path),
+    }
+}
+
+/// 校验区域并夹取到帧边界。
+fn crop_spec(frame: &Frame, area: Option<[i32; 4]>) -> Result<CropSpec, (RpcErrorCode, String)> {
     let (fw, fh) = (frame.width as i32, frame.height as i32);
-    let stride = frame.stride;
     let [ax, ay, aw_raw, ah_raw] = area.unwrap_or([0, 0, fw, fh]);
     if ax < 0 || ay < 0 || aw_raw < 0 || ah_raw < 0 {
         return Err((
@@ -157,12 +200,39 @@ fn write_frame_to_ppm(
             "area outside capture bounds".into(),
         ));
     }
+    Ok(CropSpec {
+        ax: ax as usize,
+        ay: ay as usize,
+        aw: aw as usize,
+        ah: ah as usize,
+        stride: frame.stride,
+        bpp: frame.format.bytes_per_pixel(),
+        format: frame.format,
+    })
+}
 
-    // bpp 与通道序按 Frame.format 解析（审查项 #1/#2）：X11 depth 16/8
-    // 帧为 2/1 字节像素，PipeWire 可能协商 RGBA——硬编码会像素错位或红蓝反转。
-    let bpp = frame.format.bytes_per_pixel();
-    let mut ppm = Vec::with_capacity((aw * ah * 3) as usize);
-    ppm.extend_from_slice(format!("P6\n{aw} {ah}\n255\n").as_bytes());
+/// 裁剪后的几何与访问参数。
+struct CropSpec {
+    ax: usize,
+    ay: usize,
+    aw: usize,
+    ah: usize,
+    stride: usize,
+    bpp: usize,
+    format: PixelFormat,
+}
+
+/// 按行基址提取裁剪后的紧凑 RGB8 数据，追加到 `out`。
+///
+/// bpp 与通道序按 `Frame.format` 解析（审查项 #1/#2）：X11 depth 16/8
+/// 帧为 2/1 字节像素，PipeWire 可能协商 RGBA——硬编码会像素错位或红蓝反转。
+fn extract_rgb(
+    frame: &Frame,
+    spec: &CropSpec,
+    mut out: Vec<u8>,
+) -> Result<Vec<u8>, (RpcErrorCode, String)> {
+    out.reserve(spec.aw * spec.ah * 3);
+    let data = &frame.data;
 
     /// 从行内第 col 个像素提取 (R, G, B)；越界返回 None（防御 stride 异常帧）。
     fn pixel_rgb(data: &[u8], base: usize, format: PixelFormat) -> Option<(u8, u8, u8)> {
@@ -197,13 +267,13 @@ fn write_frame_to_ppm(
         }
     }
 
-    for row in 0..ah as usize {
-        let row_base = (ay as usize + row) * stride + ax as usize * bpp;
-        for col in 0..aw as usize {
-            match pixel_rgb(&frame.data, row_base + col * bpp, frame.format) {
+    for row in 0..spec.ah {
+        let row_base = (spec.ay + row) * spec.stride + spec.ax * spec.bpp;
+        for col in 0..spec.aw {
+            match pixel_rgb(data, row_base + col * spec.bpp, spec.format) {
                 Some((r, g, b)) => {
                     // 5/6 位通道线性放大到 8 位。
-                    let (r, g, b) = if frame.format == PixelFormat::Rgb565 {
+                    let (r, g, b) = if spec.format == PixelFormat::Rgb565 {
                         (
                             (r << 3) | (r >> 2),
                             (g << 2) | (g >> 4),
@@ -212,27 +282,73 @@ fn write_frame_to_ppm(
                     } else {
                         (r, g, b)
                     };
-                    ppm.push(r);
-                    ppm.push(g);
-                    ppm.push(b);
+                    out.push(r);
+                    out.push(g);
+                    out.push(b);
                 }
                 None => {
                     return Err((
                         RpcErrorCode::BackendError,
                         format!(
-                            "frame pixel out of bounds: row {row} col {col} (stride {stride}, bpp {bpp})"
+                            "frame pixel out of bounds: row {row} col {col} (stride {}, bpp {})",
+                            spec.stride, spec.bpp
                         ),
                     ));
                 }
             }
         }
     }
+    Ok(out)
+}
+
+/// 原始像素帧写为 PPM (P6)，带可选区域裁剪。
+///
+/// 行基址按 stride 跳过行尾 padding；负坐标先拒绝（`as usize` 回绕会
+/// 越界 panic，违反 dispatch 永不 panic 契约），W/H 夹取到捕获边界。
+fn write_frame_to_ppm(
+    frame: &Frame,
+    area: Option<[i32; 4]>,
+    path: &str,
+) -> Result<CaptureResult, (RpcErrorCode, String)> {
+    let spec = crop_spec(frame, area)?;
+    let header = format!("P6\n{} {}\n255\n", spec.aw, spec.ah);
+    let mut ppm = Vec::with_capacity(header.len() + spec.aw * spec.ah * 3);
+    ppm.extend_from_slice(header.as_bytes());
+    let ppm = extract_rgb(frame, &spec, ppm)?;
     write_file(path, &ppm)?;
     Ok(CaptureResult {
-        width: aw as u32,
-        height: ah as u32,
+        width: spec.aw as u32,
+        height: spec.ah as u32,
         path: path.to_string(),
     })
+}
+
+/// 裁剪后的 RGB8 像素帧写为 PNG（扩展名无关，C-061/AC-43）。
+fn write_frame_to_png(
+    frame: &Frame,
+    area: Option<[i32; 4]>,
+    path: &str,
+) -> Result<CaptureResult, (RpcErrorCode, String)> {
+    let spec = crop_spec(frame, area)?;
+    let rgb = extract_rgb(frame, &spec, Vec::new())?;
+    let mut bytes = Vec::with_capacity(rgb.len() + 64);
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, spec.aw as u32, spec.ah as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(png_encode_error)?;
+        writer.write_image_data(&rgb).map_err(png_encode_error)?;
+    }
+    write_file(path, &bytes)?;
+    Ok(CaptureResult {
+        width: spec.aw as u32,
+        height: spec.ah as u32,
+        path: path.to_string(),
+    })
+}
+
+fn png_encode_error(e: png::EncodingError) -> (RpcErrorCode, String) {
+    (RpcErrorCode::BackendError, format!("encode png: {e}"))
 }
 
 /// portal Screenshot 落盘的 PNG 复制到目标路径并读回尺寸。
@@ -528,6 +644,176 @@ mod tests {
         let body = std::fs::read(&path).unwrap();
         assert_eq!(&body[..11], b"P6\n1 1\n255\n");
         assert_eq!(&body[11..], &[100, 110, 120], "crop must emit pixel (1,1)");
+    }
+
+    /// 2×2 RGBA 帧：四个像素互不相同，用于区域裁剪断言。
+    fn crop_fixture_frame() -> agent_shell_capture::Frame {
+        let mut data = Vec::new();
+        data.extend_from_slice(&[10, 20, 30, 255, 40, 50, 60, 255]);
+        data.extend_from_slice(&[70, 80, 90, 255, 100, 110, 120, 255]);
+        agent_shell_capture::Frame {
+            data,
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Rgba,
+        }
+    }
+
+    /// portal Screenshot 选中的区域裁剪必须写 PNG，扩展名无关（C-061/AC-43）。
+    #[test]
+    fn area_crop_writes_png_when_portal_screenshot_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        // `.out` 既不是 .png 也不是 .ppm：编码由选中后端决定，不由扩展名决定。
+        let path = dir.path().join("area.out");
+        let r = write_area_frame(
+            &crop_fixture_frame(),
+            Some([1, 1, 1, 1]),
+            ActiveBackend::ScreenshotPortal,
+            &path.to_string_lossy(),
+        )
+        .expect("write");
+        assert_eq!((r.width, r.height), (1, 1));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &bytes[..8],
+            &[137, 80, 78, 71, 13, 10, 26, 10],
+            "portal Screenshot area output must be PNG"
+        );
+        let decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+        let mut reader = decoder.read_info().expect("png info");
+        let buf_size = reader.output_buffer_size().expect("png buffer size");
+        let mut buf = vec![0u8; buf_size];
+        let info = reader.next_frame(&mut buf).expect("png frame");
+        assert_eq!((info.width, info.height), (1, 1));
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(
+            &buf[..info.buffer_size()],
+            &[100, 110, 120],
+            "cropped pixel (1,1) must be encoded unchanged"
+        );
+    }
+
+    /// ScreenCast / X11 像素链的区域裁剪保持 PPM(P6)，扩展名无关。
+    #[test]
+    fn area_crop_stays_ppm_for_screencast_and_x11() {
+        for selected in [ActiveBackend::ScreenCast, ActiveBackend::X11] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("area.png");
+            let r = write_area_frame(
+                &crop_fixture_frame(),
+                Some([1, 1, 1, 1]),
+                selected,
+                &path.to_string_lossy(),
+            )
+            .expect("write");
+            assert_eq!((r.width, r.height), (1, 1));
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                bytes.starts_with(b"P6\n1 1\n255\n"),
+                "screencast/x11 area must stay PPM even with a .png name: {:?}",
+                &bytes[..12]
+            );
+            assert_eq!(&bytes[11..], &[100, 110, 120]);
+        }
+    }
+
+    /// 多线程并发：两个区域请求的真实后端不同，逐帧断言魔数与自身后端一致。
+    ///
+    /// 测试源在捕获期间让共享活动后端被改写为 ScreenshotPortal：若实现还
+    /// 在 `await` 后读共享 `selected_backend()`，ScreenCast 帧会被错写成 PNG。
+    struct ConcurrentAreaProbe {
+        own: ActiveBackend,
+        shared_backend: std::sync::Arc<std::sync::Mutex<Option<ActiveBackend>>>,
+        barrier: std::sync::Arc<tokio::sync::Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl AreaCaptureSource for ConcurrentAreaProbe {
+        async fn capture_pixels_with_backend(
+            &self,
+            _wait: std::time::Duration,
+        ) -> Result<agent_shell_capture::PixelCapture, AgentShellError> {
+            self.barrier.wait().await;
+            {
+                let mut active = self.shared_backend.lock().unwrap();
+                *active = Some(ActiveBackend::ScreenshotPortal);
+            }
+            self.barrier.wait().await;
+            Ok(agent_shell_capture::PixelCapture {
+                frame: crop_fixture_frame(),
+                backend: self.own,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_area_captures_pair_each_frame_with_its_own_backend() {
+        let shared_backend = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let dir = tempfile::tempdir().unwrap();
+        let screenshot_path = dir.path().join("screenshot.out");
+        let screencast_path = dir.path().join("screencast.out");
+        let screenshot_output = screenshot_path.to_string_lossy().into_owned();
+        let screencast_output = screencast_path.to_string_lossy().into_owned();
+        let screenshot_task = tokio::spawn({
+            let probe = ConcurrentAreaProbe {
+                own: ActiveBackend::ScreenshotPortal,
+                shared_backend: std::sync::Arc::clone(&shared_backend),
+                barrier: std::sync::Arc::clone(&barrier),
+            };
+            async move {
+                capture_and_write_area(
+                    &probe,
+                    Some([1, 1, 1, 1]),
+                    &screenshot_output,
+                    std::time::Duration::ZERO,
+                )
+                .await
+            }
+        });
+        let screencast_task = tokio::spawn({
+            let probe = ConcurrentAreaProbe {
+                own: ActiveBackend::ScreenCast,
+                shared_backend: std::sync::Arc::clone(&shared_backend),
+                barrier: std::sync::Arc::clone(&barrier),
+            };
+            async move {
+                capture_and_write_area(
+                    &probe,
+                    Some([1, 1, 1, 1]),
+                    &screencast_output,
+                    std::time::Duration::ZERO,
+                )
+                .await
+            }
+        });
+        screenshot_task
+            .await
+            .expect("join screenshot task")
+            .expect("screenshot area write");
+        screencast_task
+            .await
+            .expect("join screencast task")
+            .expect("screencast area write");
+
+        let png_bytes = std::fs::read(&screenshot_path).unwrap();
+        assert_eq!(
+            &png_bytes[..8],
+            &[137, 80, 78, 71, 13, 10, 26, 10],
+            "ScreenshotPortal frame must stay PNG even when shared active was rewritten"
+        );
+        let ppm_bytes = std::fs::read(&screencast_path).unwrap();
+        assert!(
+            ppm_bytes.starts_with(b"P6\n1 1\n255\n"),
+            "ScreenCast frame must stay PPM(P6), not follow another request's backend: {:?}",
+            &ppm_bytes[..ppm_bytes.len().min(12)]
+        );
+        assert_eq!(
+            *shared_backend.lock().unwrap(),
+            Some(ActiveBackend::ScreenshotPortal),
+            "probe must exercise a rewritten shared active backend"
+        );
     }
 
     /// PNG 落盘路径：读源尺寸 → 复制到目标 → 清理源文件。
