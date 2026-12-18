@@ -15,7 +15,7 @@
 //! X server 才能让 `x11_present=true`，无图形 CI 不可建立执行面；判据归属为
 //! `modules/capture/src/lib.rs` 的纯函数单测与真机验收。
 
-use acceptance::portal::serve_screenshot_portal;
+use acceptance::portal::{serve_permission_store, serve_screenshot_portal, PermissionStoreMock};
 use acceptance::{sample_png, Fixture, PortalBehaviour, PrivateBus, ScreenshotMock};
 use agent_shell_rpc::{method, DoctorResult};
 use serde_json::Value;
@@ -35,10 +35,14 @@ async fn capture_doctor_row_covers_bound_and_annotation_branches() {
     let bus = PrivateBus::start();
     let mock = ScreenshotMock::new(portal_dir.path().to_path_buf(), sample_png());
     let _portal = serve_screenshot_portal(&bus, mock.clone()).await;
+    // 静默探测只在权限库对调用方身份显式返回 yes 时发出；夹具总线没有
+    // 宿主 cgroup 对应的桌面会话，显式固定空身份并授权，验证绑定态。
+    let _permissions = serve_permission_store(&bus, PermissionStoreMock::new("", &["yes"])).await;
 
     // 1) 绑定态：非交互探测得到有效帧 → 选中后端。
     let mut bound =
         Fixture::start_with_env(&[("DBUS_SESSION_BUS_ADDRESS", bus.address().to_string())]).await;
+    bound.set_capture_caller_app_id(Some(""));
     let row = capture_row(bound.call_ok(method::DOCTOR, None).await);
     assert!(
         row.starts_with("✓ 截图捕获") && row.contains("（选中 portal-screenshot）"),
@@ -52,6 +56,7 @@ async fn capture_doctor_row_covers_bound_and_annotation_branches() {
         ("WAYLAND_DISPLAY", "wayland-acceptance".to_string()),
     ])
     .await;
+    wayland.set_capture_caller_app_id(Some(""));
     let row = capture_row(wayland.call_ok(method::DOCTOR, None).await);
     assert!(
         row.starts_with("⚠ 截图捕获")
@@ -62,6 +67,7 @@ async fn capture_doctor_row_covers_bound_and_annotation_branches() {
     // 3) 原生非 Wayland 未授权：portal 候选存在但静默探测未就绪。
     let mut x11_session =
         Fixture::start_with_env(&[("DBUS_SESSION_BUS_ADDRESS", bus.address().to_string())]).await;
+    x11_session.set_capture_caller_app_id(Some(""));
     let row = capture_row(x11_session.call_ok(method::DOCTOR, None).await);
     assert!(
         row.starts_with("⚠ 截图捕获") && row.contains("非交互探测未就绪，需 portal 交互授权"),

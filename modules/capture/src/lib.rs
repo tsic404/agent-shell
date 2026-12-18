@@ -232,6 +232,16 @@ impl CaptureDispatcher {
         }
     }
 
+    /// 验收夹具：固定门户调用方身份，绕过宿主 cgroup 解析（仅 debug 构建）。
+    ///
+    /// 生产路径始终按宿主 cgroup 与门户进程环境解析；CI 容器的 cgroup 无法
+    /// 稳定复现桌面会话身份，需要验证「已授权静默探测」分支的验收用例可据此
+    /// 注入与权限库条目一致的身份。
+    #[cfg(debug_assertions)]
+    pub fn set_acceptance_caller_app_id(&mut self, app_id: Option<&str>) {
+        self.screenshot.set_acceptance_caller_app_id(app_id);
+    }
+
     /// 窗口直捕（X11-only；portal 无法定位 native window id）。
     /// 连接经 `OnceCell` 惰性建立并复用。
     ///
@@ -468,7 +478,11 @@ impl CaptureDispatcher {
         // 看不到任何可确认的界面。
         let silent_screencast = self.silent_screencast_available().await;
         let mut confirmation_cause: Option<AgentShellError> = None;
-        if !interactive || silent_screencast {
+        // 权限库未授予静默截图权限时，门户前端的 interactive=false 会弹权限
+        // 请求框并持有该 Request 的互斥量：既阻塞用户，又会在下一次会话总线
+        // 对端断开时锁死门户主循环。此时跳过 L1，交互调用者仍会到 L3 发可
+        // 显示、可确认的 interactive=true 请求。
+        if (!interactive || silent_screencast) && self.screenshot.silent_request_safe().await {
             let silent_deadline = if silent_screencast {
                 (tokio::time::Instant::now() + PORTAL_SILENT_PROBE_BUDGET)
                     .min(pre_interactive_deadline)
@@ -822,19 +836,28 @@ impl CaptureDispatcher {
         // 那一个。探测只判可用性、不留产物：门户落盘的全屏截图（可能含敏感画面）
         // 在此立即删除，否则每次 doctor 都会在用户图片目录累积一份。
         // 探测不等待确认界面：1s 内没有 Response 即视为非交互不可用。
-        let probe_budget = ScreenshotBudget {
-            call: PORTAL_SILENT_PROBE_BUDGET,
-            deadline: tokio::time::Instant::now() + PORTAL_SILENT_PROBE_BUDGET,
-            attempts: 1,
-        };
-        if let PortalAttempt::Captured(frame) = self.screenshot_silent(false, probe_budget).await {
-            if let CapturedFrame::Png(path) = &frame {
-                if let Err(e) = std::fs::remove_file(path) {
-                    tracing::debug!("probe screenshot cleanup failed {}: {e}", path.display());
+        if self.screenshot.silent_request_safe().await {
+            let probe_budget = ScreenshotBudget {
+                call: PORTAL_SILENT_PROBE_BUDGET,
+                deadline: tokio::time::Instant::now() + PORTAL_SILENT_PROBE_BUDGET,
+                attempts: 1,
+            };
+            if let PortalAttempt::Captured(frame) =
+                self.screenshot_silent(false, probe_budget).await
+            {
+                if let CapturedFrame::Png(path) = &frame {
+                    if let Err(e) = std::fs::remove_file(path) {
+                        tracing::debug!("probe screenshot cleanup failed {}: {e}", path.display());
+                    }
                 }
+                self.set_active(Some(ActiveBackend::ScreenshotPortal));
+                return Some(ActiveBackend::ScreenshotPortal);
             }
-            self.set_active(Some(ActiveBackend::ScreenshotPortal));
-            return Some(ActiveBackend::ScreenshotPortal);
+        } else {
+            tracing::debug!(
+                "probe: skipping silent screenshot because the portal screenshot permission \
+                 is not granted (a silent request would raise the permission dialog)"
+            );
         }
 
         // L2: ScreenCast 静默恢复（无 token 会弹窗，跳过）。feature 关闭时编译期排除。
@@ -2204,23 +2227,24 @@ mod tests {
     }
 
     use crate::test_support::{
-        encode_png, sample_png, serve_screenshot_portal, PrivateBus, ScreenshotMock, ShotBehavior,
+        encode_png, sample_png, serve_permission_store, serve_screenshot_portal,
+        PermissionStoreMock, PrivateBus, ScreenshotMock, ShotBehavior,
     };
     #[cfg(feature = "portal-screencast")]
     use crate::test_support::{serve_screencast_portal, ScreenCastMock};
 
     #[allow(clippy::too_many_arguments)]
-    fn test_dispatcher(
+    fn assemble_test_dispatcher(
         conn: zbus::Connection,
+        screenshot: ScreenshotPortal,
         screencast_ok: bool,
         screenshot_ok: bool,
         x11_present: bool,
         wayland_session: bool,
         token_store: Option<std::sync::Arc<dyn TokenStore>>,
     ) -> CaptureDispatcher {
-        let screenshot = ScreenshotPortal::with_connection(conn.clone());
         #[cfg(not(feature = "portal-screencast"))]
-        let _ = token_store;
+        let _ = (conn, token_store);
         CaptureDispatcher {
             #[cfg(feature = "portal-screencast")]
             conn,
@@ -2238,6 +2262,54 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn test_dispatcher(
+        conn: zbus::Connection,
+        screencast_ok: bool,
+        screenshot_ok: bool,
+        x11_present: bool,
+        wayland_session: bool,
+        token_store: Option<std::sync::Arc<dyn TokenStore>>,
+    ) -> CaptureDispatcher {
+        let screenshot = ScreenshotPortal::with_test_app_id(conn.clone(), Some(CALLER_APP_ID));
+        assemble_test_dispatcher(
+            conn,
+            screenshot,
+            screencast_ok,
+            screenshot_ok,
+            x11_present,
+            wayland_session,
+            token_store,
+        )
+    }
+
+    /// 给默认测试调用方授予静默截图权限（权限库 `yes`）。
+    async fn grant_silent_screenshot(bus: &PrivateBus) -> zbus::Connection {
+        serve_permission_store(bus, PermissionStoreMock::new(CALLER_APP_ID, &["yes"])).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_dispatcher_with_caller_app_id(
+        conn: zbus::Connection,
+        caller_app_id: Option<&str>,
+        screencast_ok: bool,
+        screenshot_ok: bool,
+        x11_present: bool,
+        wayland_session: bool,
+        token_store: Option<std::sync::Arc<dyn TokenStore>>,
+    ) -> CaptureDispatcher {
+        let screenshot = ScreenshotPortal::with_test_app_id(conn.clone(), caller_app_id);
+        assemble_test_dispatcher(
+            conn,
+            screenshot,
+            screencast_ok,
+            screenshot_ok,
+            x11_present,
+            wayland_session,
+            token_store,
+        )
+    }
+
     fn files_in(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir)
             .expect("read dir")
@@ -2253,6 +2325,7 @@ mod tests {
         let png = sample_png();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
         let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         let captured = d
@@ -2268,6 +2341,690 @@ mod tests {
         assert_eq!(mock.calls(), 1);
     }
 
+    const CALLER_APP_ID: &str = "org.kde.konsole";
+
+    /// 权限库未授予调用方身份静默截图：probe 不发会弹权限框的静默请求，直接判未绑定。
+    #[tokio::test]
+    async fn silent_probe_skips_request_when_permission_would_prompt() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions =
+            serve_permission_store(&bus, PermissionStoreMock::new(CALLER_APP_ID, &["ask"])).await;
+        let d = test_dispatcher_with_caller_app_id(
+            bus.connect().await,
+            Some(CALLER_APP_ID),
+            false,
+            true,
+            false,
+            false,
+            None,
+        );
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+        assert_eq!(
+            mock.calls(),
+            0,
+            "probe must not send a silent request that raises the permission dialog"
+        );
+    }
+
+    /// 权限库已授予调用方身份静默截图：probe 仍发静默请求并校验产物，保持绑定态。
+    #[tokio::test]
+    async fn silent_probe_runs_when_permission_is_granted() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[
+                (CALLER_APP_ID, &["yes"]),
+                ("org.example.other", &["ask"]),
+                ("", &["ask"]),
+            ]),
+        )
+        .await;
+        let d = test_dispatcher_with_caller_app_id(
+            bus.connect().await,
+            Some(CALLER_APP_ID),
+            false,
+            true,
+            false,
+            false,
+            None,
+        );
+
+        assert_eq!(d.probe().await, Some(ActiveBackend::ScreenshotPortal));
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(files_in(dir.path()), 0, "probe must not leave screenshots");
+    }
+
+    /// 权限只授予其他 app ID（和空身份）：当前调用方不得借用它们的静默授权。
+    #[tokio::test]
+    async fn silent_probe_skips_request_when_permission_belongs_to_other_identity() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[("org.example.other", &["yes"]), ("", &["yes"])]),
+        )
+        .await;
+        let d = test_dispatcher_with_caller_app_id(
+            bus.connect().await,
+            Some(CALLER_APP_ID),
+            false,
+            true,
+            false,
+            false,
+            None,
+        );
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+        assert_eq!(
+            mock.calls(),
+            0,
+            "another app ID's permission must not allow this caller's silent request"
+        );
+    }
+
+    /// 无法可靠确认调用身份时，即使权限库给空身份 yes 也不能借用。
+    #[tokio::test]
+    async fn silent_probe_skips_request_when_caller_identity_is_unknown() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions =
+            serve_permission_store(&bus, PermissionStoreMock::new("", &["yes"])).await;
+        let d = test_dispatcher_with_caller_app_id(
+            bus.connect().await,
+            None,
+            false,
+            true,
+            false,
+            false,
+            None,
+        );
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+        assert_eq!(
+            mock.calls(),
+            0,
+            "an unconfirmed caller identity must not borrow the empty app ID permission"
+        );
+    }
+
+    #[cfg(feature = "portal-screencast")]
+    async fn assert_interactive_skips_silent_probe(
+        caller_app_id: Option<&str>,
+        entries: &[(&str, &[&str])],
+    ) {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        mock.set_behavior(ShotBehavior::Hang);
+        mock.set_interactive_behavior(ShotBehavior::Success);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions =
+            serve_permission_store(&bus, PermissionStoreMock::with_entries(entries)).await;
+        let store = std::sync::Arc::new(InMemoryTokenStore {
+            token: Mutex::new(Some("restore-token".into())),
+        });
+        let d = test_dispatcher_with_caller_app_id(
+            bus.connect().await,
+            caller_app_id,
+            false,
+            true,
+            false,
+            true,
+            Some(store as std::sync::Arc<dyn TokenStore>),
+        );
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, true)
+            .await
+            .expect("interactive capture must still request confirmation");
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 1, "only the interactive request may be sent");
+        assert_eq!(mock.interactive_calls(), 1);
+    }
+
+    /// 有恢复令牌走静默 ScreenCast 的交互调用者：调用方权限未授予（另有其他
+    /// 身份获准）时跳过静默 Screenshot 探测，仍发出可显示、可确认的交互请求。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn interactive_capture_skips_silent_probe_when_permission_would_prompt() {
+        assert_interactive_skips_silent_probe(
+            Some(CALLER_APP_ID),
+            &[("org.example.other", &["yes"]), (CALLER_APP_ID, &["ask"])],
+        )
+        .await;
+    }
+
+    /// 身份无法确认时同样不借用空身份授权，且不妨碍走到交互请求。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn interactive_capture_skips_silent_probe_when_caller_identity_is_unknown() {
+        assert_interactive_skips_silent_probe(None, &[("", &["yes"])]).await;
+    }
+
+    /// 前端在线但权限库服务不在场：不能证明静默请求不会触发 Access 权限框，
+    /// doctor 不得发静默请求。
+    #[tokio::test]
+    async fn silent_probe_skips_request_when_permission_store_is_absent() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+        assert_eq!(
+            mock.calls(),
+            0,
+            "a missing permission store must not be treated as silent capability"
+        );
+    }
+
+    /// L1（非交互截图）在权限库缺失时同样跳过静默请求。
+    #[tokio::test]
+    async fn silent_capture_skips_request_when_permission_store_is_absent() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
+
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("no portal backend can be confirmed without a permission store");
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        assert_eq!(mock.calls(), 0);
+        assert_eq!(d.selected_backend(), None);
+    }
+
+    /// 前端在线、权限库缺席且有恢复令牌时，交互路径仍发 interactive=true
+    /// 请求并产出图像。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn interactive_capture_skips_silent_probe_when_permission_store_is_absent() {
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        mock.set_behavior(ShotBehavior::Hang);
+        mock.set_interactive_behavior(ShotBehavior::Success);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let store = std::sync::Arc::new(InMemoryTokenStore {
+            token: Mutex::new(Some("restore-token".into())),
+        });
+        let d = test_dispatcher_with_caller_app_id(
+            bus.connect().await,
+            Some(CALLER_APP_ID),
+            false,
+            true,
+            false,
+            true,
+            Some(store as std::sync::Arc<dyn TokenStore>),
+        );
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, true)
+            .await
+            .expect("interactive capture must still reach the confirmation request");
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 1, "only the interactive request may be sent");
+        assert_eq!(mock.interactive_calls(), 1);
+    }
+
+    const HOST_APP_CGROUP: &str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole-4242.scope\n";
+
+    fn write_host_executable(dir: &std::path::Path, name: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_host_desktop(apps: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(apps).unwrap();
+        std::fs::write(apps.join("org.kde.konsole.desktop"), body).unwrap();
+    }
+
+    fn host_dispatcher(
+        conn: zbus::Connection,
+        apps: &std::path::Path,
+        bin: &std::path::Path,
+    ) -> CaptureDispatcher {
+        let env = crate::portal_screenshot::PortalHostEnvironment::for_test(
+            vec![apps.to_path_buf()],
+            Some(bin.to_str().expect("utf-8 test bin")),
+        );
+        let screenshot =
+            ScreenshotPortal::with_test_host_identity(conn.clone(), HOST_APP_CGROUP, env);
+        assemble_test_dispatcher(conn, screenshot, false, true, false, false, None)
+    }
+
+    /// 门户拒绝的桌面条目（GIO 拒绝 `Hidden=true` → 门户按空身份查询）不得
+    /// 触发 doctor 或 L1 的静默请求，即使旧 app ID 的权限为 yes。
+    #[tokio::test]
+    async fn portal_rejected_desktop_entry_never_sends_silent_request() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\nHidden=true\n",
+        );
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[(CALLER_APP_ID, &["yes"]), ("", &["ask"])]),
+        )
+        .await;
+        let d = host_dispatcher(bus.connect().await, &apps, &bin);
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("rejected desktop entry cannot authorize a silent capture");
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        assert_eq!(
+            mock.calls(),
+            0,
+            "the old app id's yes must not be read for a portal-rejected entry"
+        );
+    }
+
+    /// GLib 拒绝的本地化键（`Name [en]`）使门户条目不可确认：doctor/L1 不得
+    /// 借旧 app ID 的 `yes` 发静默请求，交互路径仍出图。
+    #[tokio::test]
+    async fn locale_key_with_space_never_sends_silent_request() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nName [en]=Konsole\nExec=true\n",
+        );
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[(CALLER_APP_ID, &["yes"]), ("", &["ask"])]),
+        )
+        .await;
+        let d = host_dispatcher(bus.connect().await, &apps, &bin);
+        mock.set_interactive_behavior(ShotBehavior::Success);
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(d.selected_backend(), None);
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("a GKeyFile-rejected entry cannot authorize a silent capture");
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        assert_eq!(
+            mock.calls(),
+            0,
+            "the old app id's yes must not be read for a GKeyFile-rejected entry"
+        );
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, true)
+            .await
+            .expect("interactive capture must still produce an image");
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert_eq!(mock.calls(), 1, "only the interactive request may be sent");
+        assert_eq!(mock.interactive_calls(), 1);
+    }
+
+    /// 用户目录隐藏条目遮住系统目录同名条目时，同样不得发出静默请求。
+    #[tokio::test]
+    async fn masked_desktop_entry_never_sends_silent_request() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let user_apps = dir.path().join("user-applications");
+        let system_apps = dir.path().join("system-applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &user_apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\nHidden=true\n",
+        );
+        write_host_desktop(
+            &system_apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\n",
+        );
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions =
+            serve_permission_store(&bus, PermissionStoreMock::new(CALLER_APP_ID, &["yes"])).await;
+        let env = crate::portal_screenshot::PortalHostEnvironment::for_test(
+            vec![user_apps, system_apps],
+            Some(bin.to_str().expect("utf-8 test bin")),
+        );
+        let conn = bus.connect().await;
+        let screenshot =
+            ScreenshotPortal::with_test_host_identity(conn.clone(), HOST_APP_CGROUP, env);
+        let d = assemble_test_dispatcher(conn, screenshot, false, true, false, false, None);
+
+        assert_eq!(d.probe().await, None);
+        assert_eq!(mock.calls(), 0);
+    }
+
+    /// 门户确认的桌面条目 + 权限库 `yes`：doctor 仍绑定 portal-screenshot，
+    /// 获准的静默探测仍清理产物；静默捕获照常出图。
+    #[tokio::test]
+    async fn confirmed_desktop_entry_binds_and_cleans_silent_probe() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\n",
+        );
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[(CALLER_APP_ID, &["yes"]), ("", &["ask"])]),
+        )
+        .await;
+        let d = host_dispatcher(bus.connect().await, &apps, &bin);
+
+        assert_eq!(d.probe().await, Some(ActiveBackend::ScreenshotPortal));
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "png"))
+                .count(),
+            0,
+            "probe must delete the granted screenshot artifact"
+        );
+
+        let captured = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect("granted silent capture succeeds");
+        assert!(matches!(captured, CapturedFrame::Png(_)));
+        assert_eq!(mock.calls(), 2);
+    }
+
+    /// 慢目录扫描不能拖住 doctor 或 L1：身份查询在 500ms 预算内放弃时
+    /// 不发静默请求，调用方立即落回未确认。
+    #[tokio::test]
+    async fn slow_desktop_lookup_skips_silent_request_within_budget() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\n",
+        );
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[(CALLER_APP_ID, &["yes"]), ("", &["ask"])]),
+        )
+        .await;
+        let d = host_dispatcher(bus.connect().await, &apps, &bin);
+        let _slow = crate::portal_screenshot::scan_delay::delay_scan_of(
+            apps.clone(),
+            std::time::Duration::from_millis(1800),
+        );
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            d.probe().await,
+            None,
+            "a timed-out identity lookup must not bind a backend"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "doctor must not wait for a slow desktop scan: {elapsed:?}"
+        );
+        assert_eq!(
+            mock.calls(),
+            0,
+            "a timed-out identity lookup must not request a silent screenshot"
+        );
+
+        let started = std::time::Instant::now();
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("a timed-out identity lookup cannot authorize silent capture");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "L1 silent capture must not wait for a slow desktop scan: {elapsed:?}"
+        );
+        assert_eq!(mock.calls(), 0);
+    }
+
+    /// 一个扫描卡在不响应取消的阻塞读里时：后续 doctor/L1 立即退回且不再提交
+    /// 扫描（配额直到阻塞操作真正返回才释放）；读操作恢复后获准探测重新绑定并
+    /// 清理产物。
+    #[tokio::test]
+    async fn blocked_desktop_scan_skips_follow_up_requests_until_scan_returns() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\n",
+        );
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[(CALLER_APP_ID, &["yes"]), ("", &["ask"])]),
+        )
+        .await;
+        let d = host_dispatcher(bus.connect().await, &apps, &bin);
+        let gate = crate::portal_screenshot::scan_gate::hold_scan_of(apps.clone());
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            d.probe().await,
+            None,
+            "a scan stuck before returning must not bind a backend"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1200),
+            "doctor must return within budget while the scan is blocked: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            gate.wait_until_entered(std::time::Duration::from_secs(2))
+                .await
+        );
+        assert_eq!(gate.entered(), 1);
+        assert_eq!(gate.exited(), 0);
+        assert_eq!(mock.calls(), 0);
+
+        let started = std::time::Instant::now();
+        let err = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect_err("a busy scan slot cannot authorize silent capture");
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "a follow-up L1 must skip immediately instead of waiting for the slot: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            gate.entered(),
+            1,
+            "a follow-up L1 must not submit another blocking scan"
+        );
+        assert_eq!(mock.calls(), 0);
+
+        let started = std::time::Instant::now();
+        assert_eq!(
+            d.probe().await,
+            None,
+            "a follow-up doctor probe must skip while the scan slot is busy"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(300),
+            "a follow-up doctor probe must skip immediately: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            gate.entered(),
+            1,
+            "a follow-up doctor probe must not submit another blocking scan"
+        );
+        assert_eq!(mock.calls(), 0);
+
+        gate.release();
+        assert!(
+            gate.wait_until_exited(std::time::Duration::from_secs(2))
+                .await,
+            "the blocked scan must finish after the read returns"
+        );
+        assert!(
+            crate::portal_screenshot::wait_for_identity_scan_idle(std::time::Duration::from_secs(
+                2
+            ))
+            .await,
+            "the scan slot must be released after the blocking read returns"
+        );
+
+        assert_eq!(d.probe().await, Some(ActiveBackend::ScreenshotPortal));
+        assert_eq!(mock.calls(), 1);
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "png"))
+                .count(),
+            0,
+            "probe must delete the granted screenshot artifact"
+        );
+        let captured = d
+            .capture(CaptureTarget::Monitor, false)
+            .await
+            .expect("granted silent capture succeeds after the scan returns");
+        assert!(matches!(captured, CapturedFrame::Png(_)));
+        assert_eq!(mock.calls(), 2);
+    }
+
+    /// 交互路径先做 L1 身份探测；慢目录超时后仍应在预算内进入可显示、
+    /// 可确认的交互请求并产出图像。
+    #[cfg(feature = "portal-screencast")]
+    #[tokio::test]
+    async fn interactive_capture_reaches_confirmation_after_slow_desktop_lookup() {
+        let _scan = crate::portal_screenshot::scan_gate::host_scan_test_exclusive().await;
+        let bus = PrivateBus::start();
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("applications");
+        let bin = dir.path().join("bin");
+        write_host_executable(&bin, "true");
+        write_host_desktop(
+            &apps,
+            "[Desktop Entry]\nType=Application\nName=Konsole\nExec=true\n",
+        );
+        let png = sample_png();
+        let mock = ScreenshotMock::new(dir.path().to_path_buf(), png.clone());
+        mock.set_behavior(ShotBehavior::Hang);
+        mock.set_interactive_behavior(ShotBehavior::Success);
+        let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = serve_permission_store(
+            &bus,
+            PermissionStoreMock::with_entries(&[(CALLER_APP_ID, &["yes"]), ("", &["ask"])]),
+        )
+        .await;
+        let store = std::sync::Arc::new(InMemoryTokenStore {
+            token: Mutex::new(Some("restore-token".into())),
+        });
+        let env = crate::portal_screenshot::PortalHostEnvironment::for_test(
+            vec![apps.clone()],
+            Some(bin.to_str().expect("utf-8 test bin")),
+        );
+        let conn = bus.connect().await;
+        let screenshot =
+            ScreenshotPortal::with_test_host_identity(conn.clone(), HOST_APP_CGROUP, env);
+        let d = assemble_test_dispatcher(
+            conn,
+            screenshot,
+            false,
+            true,
+            false,
+            true,
+            Some(store as std::sync::Arc<dyn TokenStore>),
+        );
+        let _slow = crate::portal_screenshot::scan_delay::delay_scan_of(
+            apps.clone(),
+            std::time::Duration::from_millis(1800),
+        );
+
+        let started = std::time::Instant::now();
+        let captured = d
+            .capture(CaptureTarget::Monitor, true)
+            .await
+            .expect("interactive capture must still reach the confirmation request");
+        let elapsed = started.elapsed();
+        match captured {
+            CapturedFrame::Png(path) => assert_eq!(std::fs::read(path).unwrap(), png),
+            other => panic!("expected Png, got {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "slow desktop lookup must fall back to interactive confirmation in budget: {elapsed:?}"
+        );
+        assert_eq!(mock.calls(), 1, "only the interactive request may be sent");
+        assert_eq!(mock.interactive_calls(), 1);
+    }
+
     /// 区域裁剪要求像素：静默 PNG 被解码为 RGBA 帧并删除门户源文件。
     #[tokio::test]
     async fn capture_pixels_decodes_silent_png_and_removes_portal_file() {
@@ -2275,6 +3032,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
         let _server = serve_screenshot_portal(&bus, mock).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         let frame = d
@@ -2295,6 +3053,7 @@ mod tests {
         let black = encode_png(1, 1, &[0, 0, 0, 255]);
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), black);
         let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         let err = d
@@ -2320,6 +3079,7 @@ mod tests {
         jpeg.extend(std::iter::repeat_n(0x11, 128));
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), jpeg);
         let _server = serve_screenshot_portal(&bus, mock).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         assert!(d.capture(CaptureTarget::Monitor, false).await.is_err());
@@ -2333,6 +3093,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
         let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         assert_eq!(d.probe().await, Some(ActiveBackend::ScreenshotPortal));
@@ -2349,6 +3110,7 @@ mod tests {
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
         mock.set_behavior(ShotBehavior::Cancel);
         let _server = serve_screenshot_portal(&bus, mock).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         assert_eq!(d.probe().await, None);
@@ -2702,6 +3464,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
         let _server = serve_screenshot_portal(&bus, mock).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
         let line = doctor_line(Some(&d)).await;
         assert!(line.starts_with("✓ 截图捕获"), "{line}");
@@ -2716,6 +3479,7 @@ mod tests {
         let mock = ScreenshotMock::new(dir.path().to_path_buf(), sample_png());
         mock.set_behavior(ShotBehavior::HangWithLateFile);
         let _server = serve_screenshot_portal(&bus, mock.clone()).await;
+        let _permissions = grant_silent_screenshot(&bus).await;
         let d = test_dispatcher(bus.connect().await, false, true, false, false, None);
 
         let started = std::time::Instant::now();

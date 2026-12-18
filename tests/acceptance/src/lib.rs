@@ -130,6 +130,20 @@ impl Fixture {
             .set_token("screencast", token.to_string(), 2)
     }
 
+    /// 验收夹具：固定 capture 组件的门户调用方身份（仅 debug 构建）。
+    ///
+    /// 门禁会按宿主 cgroup 解析调用方身份；CI 容器无法稳定复现桌面会话
+    /// 身份，需要验证「已授权静默探测」分支的用例注入与权限库条目一致的
+    /// 身份。必须在任何请求之前调用。
+    #[cfg(debug_assertions)]
+    pub fn set_capture_caller_app_id(&mut self, app_id: Option<&str>) {
+        if let Some(capture) = self.daemon.capture.as_mut() {
+            let capture = std::sync::Arc::get_mut(capture)
+                .expect("capture dispatcher must not be shared before the test uses it");
+            capture.set_acceptance_caller_app_id(app_id);
+        }
+    }
+
     /// 注入输入候选链（夹具用）。
     ///
     /// 生产输入装配依赖本机环境探测（portal / ydotool / `/dev/uinput` / 原生

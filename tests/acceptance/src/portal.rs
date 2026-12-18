@@ -19,6 +19,8 @@ pub const PORTAL_SERVICE: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 pub const SCREENSHOT_IFACE: &str = "org.freedesktop.portal.Screenshot";
 pub const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+pub const PERMISSION_STORE_SERVICE: &str = "org.freedesktop.impl.portal.PermissionStore";
+const PERMISSION_STORE_PATH: &str = "/org/freedesktop/impl/portal/PermissionStore";
 
 /// 一次 portal Screenshot 调用的行为。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -699,6 +701,67 @@ async fn emit_response(
 pub async fn serve_screenshot_portal(bus: &PrivateBus, mock: ScreenshotMock) -> zbus::Connection {
     let server = bus.serve(PORTAL_PATH, mock).await;
     claim(&server, PORTAL_SERVICE).await;
+    server
+}
+
+/// portal PermissionStore mock：按 app ID 返回 `screenshot` 权限。
+///
+/// 真实 xdg-desktop-portal 前端对非交互 Screenshot 请求先查权限库；夹具
+/// 需要授权静默探测时在同一私有 bus 上提供该服务，未提供即视为权限未确认。
+pub struct PermissionStoreMock {
+    permissions: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl PermissionStoreMock {
+    pub fn new(app_id: &str, permissions: &[&str]) -> Self {
+        Self::with_entries(&[(app_id, permissions)])
+    }
+
+    pub fn with_entries(entries: &[(&str, &[&str])]) -> Self {
+        let permissions = entries
+            .iter()
+            .map(|(app_id, perms)| {
+                (
+                    (*app_id).to_owned(),
+                    perms.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        Self {
+            permissions: Mutex::new(permissions),
+        }
+    }
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.PermissionStore")]
+impl PermissionStoreMock {
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        2
+    }
+
+    fn get_permission(
+        &self,
+        _table: String,
+        _id: String,
+        app_id: String,
+    ) -> zbus::fdo::Result<Vec<String>> {
+        self.permissions
+            .lock()
+            .expect("permission store mock")
+            .get(&app_id)
+            .cloned()
+            .ok_or_else(|| zbus::fdo::Error::UnknownObject("No entry for screenshot".into()))
+    }
+}
+
+/// 在私有 bus 上启动权限库 mock。
+pub async fn serve_permission_store(
+    bus: &PrivateBus,
+    mock: PermissionStoreMock,
+) -> zbus::Connection {
+    let server = bus.serve(PERMISSION_STORE_PATH, mock).await;
+    claim(&server, PERMISSION_STORE_SERVICE).await;
     server
 }
 
