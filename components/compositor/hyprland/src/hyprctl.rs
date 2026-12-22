@@ -67,7 +67,11 @@ impl Hyprctl {
 
     /// 测试注入路径构造（socket 探测单测用）。
     #[cfg(test)]
-    fn with_paths(socket_path: PathBuf, event_socket_path: PathBuf, his: String) -> Self {
+    pub(crate) fn with_paths(
+        socket_path: PathBuf,
+        event_socket_path: PathBuf,
+        his: String,
+    ) -> Self {
         Self {
             socket_path,
             event_socket_path,

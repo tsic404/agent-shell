@@ -85,8 +85,11 @@ impl HyprlandCompositor {
 
     /// 基于既有显示服务器装配（子类叠加路径）。
     pub fn connect_with(ds: WaylandDisplayServer) -> Result<Self> {
+        Self::assemble(ds, Hyprctl::new()?)
+    }
+
+    fn assemble(ds: WaylandDisplayServer, hyprctl: Hyprctl) -> Result<Self> {
         let base = WlrWaylandCompositor::connect_with(ds)?;
-        let hyprctl = Hyprctl::new()?;
         // 私有协议探测失败不阻断装配——hyprctl 是完整后备通道。
         let bindings = match HyprlandBindings::probe(base.display_server()) {
             Ok(b) => Some(b),
@@ -144,6 +147,11 @@ impl HyprlandCompositor {
     /// `clients -j` 快照解析为 [`WindowInfo`] 并整体校准缓存。
     async fn refresh_cache_from_clients(&self) -> Result<Vec<WindowInfo>> {
         let v = self.hyprctl.clients().await?;
+        if v.as_array().is_none() {
+            return Err(AgentShellError::BackendUnavailable(
+                "hyprctl clients -j: expected JSON array".into(),
+            ));
+        }
         let windows = parse_clients(&v);
         self.window_cache.replace_all(windows.clone());
         Ok(windows)
@@ -481,6 +489,17 @@ impl CompositorComponent for HyprlandCompositor {
             .into_iter()
             .find(|w| w.id == *id)
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
+    }
+
+    /// 原始 `clients -j` 枚举是否仍含目标地址。
+    ///
+    /// 不读事件缓存：缓存可能尚未收到 closed 事件而仍含目标，也不知道未订阅
+    /// 时的漏项。`clients -j` 才是权威原始枚举，顺带校准缓存，避免确认缺席
+    /// 后单窗查询仍命中旧缓存。
+    async fn window_presence(&self, id: &WindowId) -> Result<Option<bool>> {
+        let windows = self.refresh_cache_from_clients().await?;
+        let target = id.native_id.trim_start_matches("0x");
+        Ok(Some(windows.iter().any(|w| w.id.native_id == target)))
     }
 
     /// 工作区列表：ext-workspace 聚合归 T3b，先走 workspaces -j。
@@ -1104,5 +1123,206 @@ mod tests {
         );
         drop(recorded);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 可变 clients 列表的假 hyprctl：`closewindow` 把目标地址移出列表，
+    /// 可切换成非数组响应模拟坏载荷。
+    struct MutableHyprctl {
+        socket_path: std::path::PathBuf,
+        event_socket_path: std::path::PathBuf,
+        clients: Arc<StdMutex<Vec<Value>>>,
+        requests: Arc<StdMutex<Vec<String>>>,
+        malformed_clients: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MutableHyprctl {
+        fn start(clients: Vec<Value>) -> Self {
+            static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = std::env::temp_dir().join(format!(
+                "agent-shell-hypr-presence-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let dir = base.join("hypr").join("presence");
+            std::fs::create_dir_all(&dir).expect("create instance dir");
+            let socket_path = dir.join(".socket.sock");
+            let event_socket_path = dir.join(".socket2.sock");
+            let clients = Arc::new(StdMutex::new(clients));
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let malformed_clients = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind fake hyprctl");
+            let shared_clients = Arc::clone(&clients);
+            let recorded = Arc::clone(&requests);
+            let malformed = Arc::clone(&malformed_clients);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut command = String::new();
+                    if tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut command)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    recorded.lock().unwrap().push(command.clone());
+                    let reply = if command.starts_with("clients -j") {
+                        if malformed.load(std::sync::atomic::Ordering::SeqCst) {
+                            "{}".to_string()
+                        } else {
+                            serde_json::to_string(&*shared_clients.lock().unwrap())
+                                .expect("serialize clients")
+                        }
+                    } else if let Some(addr) =
+                        command.strip_prefix("dispatch closewindow address:0x")
+                    {
+                        shared_clients.lock().unwrap().retain(|c| {
+                            c.get("address")
+                                .and_then(Value::as_str)
+                                .map(|a| a.trim_start_matches("0x") != addr)
+                                .unwrap_or(true)
+                        });
+                        "ok".to_string()
+                    } else {
+                        "ok".to_string()
+                    };
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, reply.as_bytes())
+                        .await
+                        .ok();
+                }
+            });
+            let events =
+                tokio::net::UnixListener::bind(&event_socket_path).expect("bind fake event socket");
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((stream, _)) = events.accept().await {
+                    held.push(stream);
+                }
+            });
+            Self {
+                socket_path,
+                event_socket_path,
+                clients,
+                requests,
+                malformed_clients,
+            }
+        }
+
+        fn compositor(&self) -> HyprlandCompositor {
+            let conn = wayland_client::Connection::from_socket(spawn_bare_wayland_socket())
+                .expect("client connection");
+            let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+            let hyprctl = Hyprctl::with_paths(
+                self.socket_path.clone(),
+                self.event_socket_path.clone(),
+                "presence".into(),
+            );
+            HyprlandCompositor::assemble(ds, hyprctl).expect("assemble compositor")
+        }
+    }
+
+    fn hypr_client(address: &str) -> Value {
+        json!({
+            "address": address,
+            "title": "Terminal",
+            "class": "foot",
+            "at": [10, 20],
+            "size": [800, 600],
+            "workspace": {"id": 1, "name": "one"},
+            "monitor": 0,
+            "fullscreen": 0,
+            "mapped": true
+        })
+    }
+
+    fn hypr_id(native: &str) -> WindowId {
+        WindowId {
+            native_id: native.to_string(),
+            de_type: DesktopEnvironment::Hyprland,
+        }
+    }
+
+    #[tokio::test]
+    async fn close_landing_removes_target_from_presence_list_and_info() {
+        let fake = MutableHyprctl::start(vec![hypr_client("0xabc123")]);
+        let comp = fake.compositor();
+        let target = hypr_id("abc123");
+
+        assert_eq!(
+            comp.window_presence(&target).await.expect("presence"),
+            Some(true)
+        );
+        assert_eq!(comp.list_windows().await.expect("list").len(), 1);
+
+        comp.close_window(&target).await.expect("close");
+        assert!(
+            fake.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c == "dispatch closewindow address:0xabc123"),
+            "close must dispatch closewindow for the target"
+        );
+        assert_eq!(
+            comp.window_presence(&target).await.expect("presence"),
+            Some(false),
+            "closed window is absent from raw clients"
+        );
+        assert!(
+            comp.list_windows().await.expect("list").is_empty(),
+            "list must not contain the closed target"
+        );
+        assert!(
+            matches!(
+                comp.get_window_info(&target).await,
+                Err(AgentShellError::WindowNotFound(_))
+            ),
+            "info must not contain the closed target"
+        );
+    }
+
+    #[tokio::test]
+    async fn presence_uses_raw_clients_and_rejects_projection_omission_and_bad_payload() {
+        let fake = MutableHyprctl::start(vec![hypr_client("0xabc123")]);
+        let comp = fake.compositor();
+        let target = hypr_id("abc123");
+
+        // 缓存为空（未列过窗口）时 presence 仍读原始 clients，不把冷缓存当缺席。
+        assert_eq!(comp.window_cache().len(), 0);
+        assert_eq!(
+            comp.window_presence(&target).await.expect("presence"),
+            Some(true),
+            "cold cache must not turn a present window into absence"
+        );
+
+        // 缓存仍含目标但原始枚举已无它：presence 必须报缺席。
+        assert_eq!(comp.list_windows().await.expect("list").len(), 1);
+        fake.clients.lock().unwrap().clear();
+        assert_eq!(
+            comp.window_presence(&target).await.expect("presence"),
+            Some(false),
+            "stale cache must not keep a closed window present"
+        );
+
+        // 坏载荷不是「空列表」：必须报错而不是确认缺席。
+        fake.clients.lock().unwrap().push(hypr_client("0xabc123"));
+        fake.malformed_clients
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            comp.window_presence(&target).await.is_err(),
+            "malformed clients response must not confirm absence"
+        );
+
+        // 原始枚举读取失败同样不得确认缺席。
+        fake.malformed_clients
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_file(&fake.socket_path);
+        assert!(
+            comp.window_presence(&target).await.is_err(),
+            "hyprctl read failure must not confirm absence"
+        );
     }
 }

@@ -155,6 +155,15 @@ pub trait CompositorComponent: DesktopComponent {
     /// 查询单个窗口信息。
     async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo>;
 
+    /// 原始窗口枚举是否仍包含目标，不依赖逐窗属性投影。
+    ///
+    /// 关闭确认必须区分「窗口真的不在」与「详情读取失败导致列表漏项」：
+    /// `Ok(Some(true/false))` 是权威原始枚举的结论；`Ok(None)` 表示后端
+    /// 没有独立于 `list_windows` 的原始枚举，调用方不得据此判定窗口缺席。
+    async fn window_presence(&self, _id: &WindowId) -> Result<Option<bool>> {
+        Ok(None)
+    }
+
     /// 列出工作区。
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>>;
 

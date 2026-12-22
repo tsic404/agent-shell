@@ -408,9 +408,14 @@ fn gnome_47_plus_unavailable_error(
     eval_error: &MutterError,
     recovery: &str,
 ) -> MutterError {
+    let recovery = if recovery.is_empty() {
+        String::new()
+    } else {
+        format!("; {recovery}")
+    };
     MutterError::Extension(format!(
         "Shell Extension path unavailable: {extension_error}; \
-         Eval fallback unavailable on GNOME 47+: {eval_error}; {recovery}"
+         Eval fallback unavailable on GNOME 47+: {eval_error}{recovery}"
     ))
 }
 
@@ -606,6 +611,21 @@ impl CompositorComponent for MutterCompositor {
             .ok_or_else(|| {
                 agent_shell_core::error::AgentShellError::WindowNotFound(id.native_id.clone())
             })
+    }
+
+    /// 原始窗口标识枚举是否仍包含目标（Eval 与 Extension 各自直读 actor id）。
+    ///
+    /// 只有原始枚举明确不含目标才是权威缺席；逐窗详情投影失败不再把仍存在
+    /// 的窗口误报成 `NotFound`。
+    async fn window_presence(
+        &self,
+        id: &agent_shell_core::types::WindowId,
+    ) -> agent_shell_core::error::Result<Option<bool>> {
+        let present = match &self.path {
+            GnomePath::Eval(e) => e.window_presence(&id.native_id).await?,
+            GnomePath::Extension(x) => x.window_presence(&id.native_id).await?,
+        };
+        Ok(Some(present))
     }
 
     /// 工作区列表：按当前路径分派。GNOME 工作区以 0 基序号为原生标识
@@ -811,6 +831,9 @@ mod tests {
     struct FakeShell {
         version: String,
         eval_succeeds: bool,
+        windows_payload: String,
+        ids_payload: String,
+        ids_fail: bool,
     }
 
     #[zbus::interface(name = "org.gnome.Shell")]
@@ -818,6 +841,19 @@ mod tests {
         fn eval(&self, script: String) -> (bool, String) {
             if !self.eval_succeeds {
                 return (false, "shell-side failure: Eval unavailable".to_string());
+            }
+            if script == GnomeEvalBridge::LIST_WINDOW_IDS_JS {
+                if self.ids_fail {
+                    return (
+                        false,
+                        "shell-side failure: id enumeration failed".to_string(),
+                    );
+                }
+                return (
+                    true,
+                    serde_json::to_string(&self.ids_payload)
+                        .expect("encode window ids Eval result"),
+                );
             }
             if script.contains("workspace_manager") {
                 return (
@@ -830,8 +866,7 @@ mod tests {
             if script.contains("get_window_actors") && script.contains("hasFocus") {
                 return (
                     true,
-                    serde_json::to_string(GNOME_LIST_WINDOWS_PAYLOAD)
-                        .expect("encode shell Eval result"),
+                    serde_json::to_string(&self.windows_payload).expect("encode shell Eval result"),
                 );
             }
             // 聚焦脚本返回 'true'/'false' 字符串（窗口是否找到）。
@@ -860,6 +895,25 @@ mod tests {
         version: &str,
         eval_succeeds: bool,
     ) -> zbus::Connection {
+        spawn_fake_shell_config(
+            bus,
+            version,
+            eval_succeeds,
+            GNOME_LIST_WINDOWS_PAYLOAD,
+            "[52877633]",
+            false,
+        )
+        .await
+    }
+
+    async fn spawn_fake_shell_config(
+        bus: &TestBus,
+        version: &str,
+        eval_succeeds: bool,
+        windows_payload: &str,
+        ids_payload: &str,
+        ids_fail: bool,
+    ) -> zbus::Connection {
         let conn = bus.connect().await;
         conn.object_server()
             .at(
@@ -867,6 +921,9 @@ mod tests {
                 FakeShell {
                     version: version.to_string(),
                     eval_succeeds,
+                    windows_payload: windows_payload.to_string(),
+                    ids_payload: ids_payload.to_string(),
+                    ids_fail,
                 },
             )
             .await
@@ -886,12 +943,16 @@ mod tests {
     /// mock `org.gnome.Shell.AgentShell`：ListWindows 原样返回固定载荷。
     struct FakeAgentShell {
         payload: String,
+        ids_payload: String,
     }
 
     #[zbus::interface(name = "org.gnome.Shell.AgentShell")]
     impl FakeAgentShell {
         fn list_windows(&self) -> String {
             self.payload.clone()
+        }
+        fn list_window_ids(&self) -> String {
+            self.ids_payload.clone()
         }
         fn list_workspaces(&self) -> String {
             GNOME_LIST_WORKSPACES_PAYLOAD.to_string()
@@ -907,16 +968,136 @@ mod tests {
     }
 
     async fn spawn_fake_agent_shell(bus: &TestBus, payload: &str) -> zbus::Connection {
+        spawn_fake_agent_shell_with_ids(bus, payload, "[52877633]").await
+    }
+
+    async fn spawn_fake_agent_shell_with_ids(
+        bus: &TestBus,
+        payload: &str,
+        ids_payload: &str,
+    ) -> zbus::Connection {
         let conn = bus.connect().await;
         conn.object_server()
             .at(
                 "/org/gnome/Shell/AgentShell",
                 FakeAgentShell {
                     payload: payload.to_string(),
+                    ids_payload: ids_payload.to_string(),
                 },
             )
             .await
             .expect("register org.gnome.Shell.AgentShell");
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from("org.gnome.Shell.AgentShell".to_string())
+            .expect("valid bus name");
+        conn.request_name(name)
+            .await
+            .expect("claim org.gnome.Shell.AgentShell");
+        conn
+    }
+
+    /// 旧版扩展：仍声明同一 D-Bus 接口并可执行 `CloseWindow`，但没有
+    /// `ListWindowIds`（升级 daemon 不会替换已装载的扩展代码）。
+    struct LegacyAgentShell {
+        close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.gnome.Shell.AgentShell")]
+    impl LegacyAgentShell {
+        fn list_windows(&self) -> String {
+            GNOME_LIST_WINDOWS_PAYLOAD.to_string()
+        }
+        fn list_workspaces(&self) -> String {
+            GNOME_LIST_WORKSPACES_PAYLOAD.to_string()
+        }
+        fn get_active_window(&self) -> String {
+            String::new()
+        }
+        fn focus_window(&self, _window_id: u32) {}
+        fn move_window(&self, _window_id: u32, _x: i32, _y: i32) {}
+        fn close_window(&self, _window_id: u32) {
+            self.close_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn minimize_window(&self, _window_id: u32, _minimize: bool) {}
+        fn maximize_window(&self, _window_id: u32, _maximize: bool) {}
+    }
+
+    async fn spawn_legacy_agent_shell(
+        bus: &TestBus,
+        close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> zbus::Connection {
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(
+                "/org/gnome/Shell/AgentShell",
+                LegacyAgentShell { close_calls },
+            )
+            .await
+            .expect("register legacy org.gnome.Shell.AgentShell");
+        use zbus::names::WellKnownName;
+        let name = WellKnownName::try_from("org.gnome.Shell.AgentShell".to_string())
+            .expect("valid bus name");
+        conn.request_name(name)
+            .await
+            .expect("claim org.gnome.Shell.AgentShell");
+        conn
+    }
+
+    /// 更新并重载后的扩展：声明 `ListWindowIds`，`CloseWindow` 真实移除目标。
+    struct RecoveredAgentShell {
+        window_ids: std::sync::Mutex<Vec<u32>>,
+        close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "org.gnome.Shell.AgentShell")]
+    impl RecoveredAgentShell {
+        fn list_windows(&self) -> String {
+            if self.window_ids.lock().unwrap().contains(&52877633) {
+                GNOME_LIST_WINDOWS_PAYLOAD.to_string()
+            } else {
+                "[]".to_string()
+            }
+        }
+        fn list_window_ids(&self) -> String {
+            serde_json::to_string(&*self.window_ids.lock().unwrap()).expect("encode window ids")
+        }
+        fn list_workspaces(&self) -> String {
+            GNOME_LIST_WORKSPACES_PAYLOAD.to_string()
+        }
+        fn get_active_window(&self) -> String {
+            String::new()
+        }
+        fn focus_window(&self, _window_id: u32) {}
+        fn move_window(&self, _window_id: u32, _x: i32, _y: i32) {}
+        fn close_window(&self, window_id: u32) {
+            self.close_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.window_ids
+                .lock()
+                .unwrap()
+                .retain(|id| *id != window_id);
+        }
+        fn minimize_window(&self, _window_id: u32, _minimize: bool) {}
+        fn maximize_window(&self, _window_id: u32, _maximize: bool) {}
+    }
+
+    async fn spawn_recovered_agent_shell(
+        bus: &TestBus,
+        window_ids: Vec<u32>,
+        close_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> zbus::Connection {
+        let conn = bus.connect().await;
+        conn.object_server()
+            .at(
+                "/org/gnome/Shell/AgentShell",
+                RecoveredAgentShell {
+                    window_ids: std::sync::Mutex::new(window_ids),
+                    close_calls,
+                },
+            )
+            .await
+            .expect("register recovered org.gnome.Shell.AgentShell");
         use zbus::names::WellKnownName;
         let name = WellKnownName::try_from("org.gnome.Shell.AgentShell".to_string())
             .expect("valid bus name");
@@ -966,6 +1147,260 @@ mod tests {
         );
         assert_eq!(window.window_type, WindowType::Normal);
         assert!(!window.keep_above);
+    }
+
+    /// Eval 路径：正常关闭后原始 id 枚举明确不含目标 → `Some(false)`（可确认关闭）。
+    #[tokio::test]
+    async fn eval_window_presence_reports_authoritative_absence_after_close() {
+        use agent_shell_core::types::{DesktopEnvironment, WindowId};
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_config(&bus, "45.2", true, "[]", "[]", false).await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Eval);
+        let id = WindowId {
+            native_id: "52877633".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert_eq!(
+            comp.window_presence(&id).await.expect("eval presence"),
+            Some(false)
+        );
+    }
+
+    /// Eval 路径：原始 id 仍含目标但详情投影漏项 → `Some(true)`；原始枚举
+    /// 读取失败 → 错误（均不得被当作缺席确认关闭）。
+    #[tokio::test]
+    async fn eval_window_presence_rejects_projection_omission_and_read_failure() {
+        use agent_shell_core::types::{DesktopEnvironment, WindowId};
+        let id = WindowId {
+            native_id: "52877633".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_config(
+            &bus,
+            "45.2",
+            true,
+            r#"[{"title":"entry without id"}]"#,
+            "[52877633]",
+            false,
+        )
+        .await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Eval);
+        assert!(
+            comp.list_windows().await.is_err(),
+            "detail projection must fail"
+        );
+        assert_eq!(
+            comp.window_presence(&id)
+                .await
+                .expect("raw id still present"),
+            Some(true)
+        );
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_config(
+            &bus,
+            "45.2",
+            true,
+            GNOME_LIST_WINDOWS_PAYLOAD,
+            "[52877633]",
+            true,
+        )
+        .await;
+        let comp = build(&bus, None).await;
+        assert!(
+            comp.window_presence(&id).await.is_err(),
+            "raw enumeration failure must not confirm absence"
+        );
+    }
+
+    /// Extension 路径：正常关闭后原始 id 枚举明确不含目标 → `Some(false)`。
+    #[tokio::test]
+    async fn extension_window_presence_reports_authoritative_absence_after_close() {
+        use agent_shell_core::types::{DesktopEnvironment, WindowId};
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_version(&bus, "51.1", true).await;
+        let _agent = spawn_fake_agent_shell_with_ids(&bus, "[]", "[]").await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Extension);
+        let id = WindowId {
+            native_id: "52877633".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert_eq!(
+            comp.window_presence(&id).await.expect("extension presence"),
+            Some(false)
+        );
+    }
+
+    /// Extension 路径：原始 id 仍含目标但详情投影漏项 → `Some(true)`；
+    /// 原始枚举载荷损坏 → 错误（均不得被当作缺席确认关闭）。
+    #[tokio::test]
+    async fn extension_window_presence_rejects_projection_omission_and_read_failure() {
+        use agent_shell_core::types::{DesktopEnvironment, WindowId};
+        let id = WindowId {
+            native_id: "52877633".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_version(&bus, "51.1", true).await;
+        let _agent = spawn_fake_agent_shell_with_ids(
+            &bus,
+            r#"[{"title":"entry without id"}]"#,
+            "[52877633]",
+        )
+        .await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Extension);
+        assert!(comp.list_windows().await.expect("list").is_empty());
+        assert_eq!(
+            comp.window_presence(&id)
+                .await
+                .expect("raw id still present"),
+            Some(true)
+        );
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_version(&bus, "51.1", true).await;
+        let _agent = spawn_fake_agent_shell_with_ids(&bus, "[]", "not-json").await;
+        let comp = build(&bus, None).await;
+        assert!(
+            comp.window_presence(&id).await.is_err(),
+            "malformed raw enumeration must not confirm absence"
+        );
+    }
+
+    /// 旧版扩展已装载且未声明 `ListWindowIds`：仍可装配并用 `ListWindows`
+    /// 完成列表与单窗查询；依赖 `ListWindowIds` 的关闭在发出 `CloseWindow`
+    /// 之前拒绝，并透出更新与重载路径。
+    #[tokio::test]
+    async fn legacy_extension_keeps_reads_and_rejects_close_before_send() {
+        use agent_shell_core::error::AgentShellError;
+        use agent_shell_core::types::{DesktopEnvironment, Rect, WindowId};
+
+        let bus = TestBus::start().await;
+        // GNOME 47+ 默认没有可回退的 Eval。
+        let _shell = spawn_fake_shell_version(&bus, "51.1", false).await;
+        let close_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _legacy = spawn_legacy_agent_shell(&bus, std::sync::Arc::clone(&close_calls)).await;
+
+        let conn = bus.connect().await;
+        let comp = MutterCompositor::with_connection(conn)
+            .await
+            .expect("a loaded legacy extension still serves ListWindows operations");
+        assert_eq!(comp.path_kind(), GnomePathKind::Extension);
+        let id = WindowId {
+            native_id: "52877633".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+
+        let windows = comp
+            .list_windows()
+            .await
+            .expect("list must keep working through ListWindows");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id.native_id, "52877633");
+        let info = comp
+            .get_window_info(&id)
+            .await
+            .expect("info must keep working through ListWindows");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 290,
+                y: 156,
+                width: 700,
+                height: 520,
+            }
+        );
+        let presence_err = comp
+            .window_presence(&id)
+            .await
+            .expect_err("raw id enumeration is unavailable on the legacy extension");
+        assert!(
+            presence_err
+                .to_string()
+                .contains("agent-shell extension install"),
+            "presence must surface the actionable update path: {presence_err}"
+        );
+
+        let err = comp
+            .close_window(&id)
+            .await
+            .expect_err("close requires ListWindowIds to confirm absence");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("ListWindowIds"), "{message}");
+        assert!(
+            message.contains("agent-shell extension install"),
+            "update path must be executable: {message}"
+        );
+        assert!(
+            message.contains("log out and back in"),
+            "reload path must be executable: {message}"
+        );
+        assert!(
+            !message.contains("not registered"),
+            "outdated extension is loaded, not missing: {message}"
+        );
+        assert_eq!(
+            close_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "close must be rejected before any CloseWindow is issued"
+        );
+    }
+
+    /// 更新扩展文件并重载进入新会话后，关闭实际执行并由原始 id 枚举确认。
+    #[tokio::test]
+    async fn reloaded_extension_with_list_window_ids_confirms_actual_close() {
+        use agent_shell_core::error::AgentShellError;
+        use agent_shell_core::types::{DesktopEnvironment, WindowId};
+
+        let bus = TestBus::start().await;
+        let _shell = spawn_fake_shell_version(&bus, "51.1", false).await;
+        let close_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _recovered =
+            spawn_recovered_agent_shell(&bus, vec![52877633], std::sync::Arc::clone(&close_calls))
+                .await;
+        let comp = build(&bus, None).await;
+        assert_eq!(comp.path_kind(), GnomePathKind::Extension);
+        let id = WindowId {
+            native_id: "52877633".into(),
+            de_type: DesktopEnvironment::GNOME,
+        };
+        assert_eq!(
+            comp.window_presence(&id)
+                .await
+                .expect("present before close"),
+            Some(true)
+        );
+
+        comp.close_window(&id)
+            .await
+            .expect("extension close executes");
+        assert_eq!(
+            close_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the recovered extension path must actually issue CloseWindow"
+        );
+        assert_eq!(
+            comp.window_presence(&id)
+                .await
+                .expect("raw enumeration after close"),
+            Some(false),
+            "ListWindowIds must confirm the window actually disappeared"
+        );
+        assert!(matches!(
+            comp.get_window_info(&id).await,
+            Err(AgentShellError::WindowNotFound(_))
+        ));
     }
 
     /// GNOME <47：工作区列表按 Eval 分派并解析；切换仍如实报未实现，

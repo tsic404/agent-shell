@@ -6,6 +6,7 @@
 //! WindowOpened / WindowClosed / ActiveWindowChanged，info 为单窗 JSON。
 
 use std::future::Future;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_shell_core::fallback::DBUS_CALL_TIMEOUT;
@@ -14,6 +15,26 @@ use zbus::{Connection, MessageStream};
 
 use crate::error::{MutterError, Result, AGENTSHELL_IFACE, AGENTSHELL_PATH};
 use crate::eval::parse;
+
+/// 当前 daemon 依赖的扩展方法。旧版扩展虽然仍声明同一接口，却没有这些
+/// 方法；装配期只记录缺失项，由依赖它们的操作在发出调用前拒绝，避免
+/// `list`/`info` 这类只依赖 `ListWindows` 的能力被一起停用。
+const REQUIRED_EXTENSION_METHODS: &[&str] = &["ListWindowIds"];
+
+/// introspect XML 是否声明了指定方法（兼容单/双引号属性写法）。
+fn declares_method(xml: &str, method: &str) -> bool {
+    xml.contains(&format!("<method name=\"{method}\""))
+        || xml.contains(&format!("<method name='{method}'"))
+}
+
+/// introspect XML 中缺失的必需方法（空表示当前扩展与 daemon 兼容）。
+pub(crate) fn missing_extension_methods(xml: &str) -> Vec<&'static str> {
+    REQUIRED_EXTENSION_METHODS
+        .iter()
+        .copied()
+        .filter(|method| !declares_method(xml, method))
+        .collect()
+}
 
 /// org.gnome.Shell.AgentShell proxy（extension.js 注册的接口）。
 #[zbus::proxy(
@@ -24,6 +45,9 @@ use crate::eval::parse;
 trait AgentShell {
     /// 全部窗口 JSON 数组字符串。
     fn list_windows(&self) -> zbus::Result<String>;
+
+    /// 全部窗口原生标识 JSON 数组字符串（不经逐窗详情投影）。
+    fn list_window_ids(&self) -> zbus::Result<String>;
 
     /// 全部工作区 JSON 数组字符串。
     fn list_workspaces(&self) -> zbus::Result<String>;
@@ -65,12 +89,16 @@ pub const EXTENSION_METADATA: &str = include_str!("metadata.json");
 /// 的安装提示。
 pub struct ExtensionRunner {
     conn: Connection,
+    missing_methods: Mutex<Vec<&'static str>>,
 }
 
 impl ExtensionRunner {
     /// 建桥：复用既有 session bus 连接。
     pub fn new(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            missing_methods: Mutex::new(Vec::new()),
+        }
     }
 
     /// 方法调用失败：只描述通道/调用事实，不预设安装动作。
@@ -127,13 +155,30 @@ impl ExtensionRunner {
                 )))
             }
         };
-        if xml.contains(AGENTSHELL_IFACE) {
-            Ok(())
-        } else {
-            Err(MutterError::Extension(format!(
+        if !xml.contains(AGENTSHELL_IFACE) {
+            return Err(MutterError::Extension(format!(
                 "{AGENTSHELL_PATH} present but {AGENTSHELL_IFACE} not advertised"
-            )))
+            )));
         }
+        *self
+            .missing_methods
+            .lock()
+            .expect("extension methods lock poisoned") = missing_extension_methods(&xml);
+        Ok(())
+    }
+
+    /// 在发出依赖某项扩展方法的调用前检查装配期探测结果。
+    fn require_method(&self, method: &'static str) -> Result<()> {
+        let missing = self
+            .missing_methods
+            .lock()
+            .expect("extension methods lock poisoned");
+        if !missing.contains(&method) {
+            return Ok(());
+        }
+        Err(MutterError::ExtensionOutdated(
+            crate::install::outdated_extension_recovery(missing.as_slice()),
+        ))
     }
 
     async fn proxy(&self) -> Result<AgentShellProxy<'_>> {
@@ -160,6 +205,22 @@ impl ExtensionRunner {
             .enumerate()
             .filter_map(|(i, w)| parse::window(w, i as u32))
             .collect())
+    }
+
+    /// 原始窗口标识枚举是否仍包含目标。
+    pub async fn window_presence(&self, native_id: &str) -> Result<bool> {
+        self.require_method("ListWindowIds")?;
+        let proxy = self.proxy().await?;
+        let raw =
+            Self::bounded(DBUS_CALL_TIMEOUT, "ListWindowIds", proxy.list_window_ids()).await?;
+        let v: Value = serde_json::from_str(&raw).map_err(|e| {
+            MutterError::Extension(format!("ListWindowIds returned invalid JSON: {e}"))
+        })?;
+        let arr = v.as_array().ok_or_else(|| {
+            MutterError::Extension("ListWindowIds payload is not a JSON array".into())
+        })?;
+        crate::eval::GnomeEvalBridge::raw_window_ids_contain(arr, native_id)
+            .map_err(|e| MutterError::Extension(e.to_string()))
     }
 
     /// 列出全部工作区（扩展 `ListWorkspaces` 载荷）。
@@ -204,6 +265,9 @@ impl ExtensionRunner {
 
     pub async fn close_window(&self, native_id: &str) -> Result<()> {
         let id = parse_u32(native_id)?;
+        // 关闭确认依赖 ListWindowIds 证明目标确实消失；旧版扩展缺该方法时
+        // 必须在发出 CloseWindow 前拒绝，不能先产生副作用再报无法确认。
+        self.require_method("ListWindowIds")?;
         let proxy = self.proxy().await?;
         Self::bounded(DBUS_CALL_TIMEOUT, "CloseWindow", proxy.close_window(id)).await
     }
@@ -419,6 +483,7 @@ mod tests {
         // issue 验收 XML 的全部 method + signal 必须齐备——缺一个即验收失败。
         for needle in [
             "ListWindows",
+            "ListWindowIds",
             "ListWorkspaces",
             "GetActiveWindow",
             "FocusWindow",
@@ -436,6 +501,29 @@ mod tests {
                 "EXTENSION_JS missing `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn probe_requires_declared_list_window_ids_method() {
+        let legacy = r#"<node><interface name="org.gnome.Shell.AgentShell">
+            <method name="ListWindows"><arg type="s" direction="out"/></method>
+            <method name="CloseWindow"><arg type="u" name="window_id" direction="in"/></method>
+        </interface></node>"#;
+        assert_eq!(
+            missing_extension_methods(legacy),
+            vec!["ListWindowIds"],
+            "a legacy extension must be identified as missing the raw id enumeration"
+        );
+
+        let current = r#"<node><interface name="org.gnome.Shell.AgentShell">
+            <method name="ListWindows"><arg type="s" direction="out"/></method>
+            <method name="ListWindowIds"><arg type="s" direction="out"/></method>
+            <method name="CloseWindow"><arg type="u" name="window_id" direction="in"/></method>
+        </interface></node>"#;
+        assert!(
+            missing_extension_methods(current).is_empty(),
+            "the current extension declares every required method"
+        );
     }
 
     #[test]

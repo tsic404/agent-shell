@@ -389,6 +389,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "wayland-client",
 ]
 
 [[package]]
@@ -409,6 +410,7 @@ dependencies = [
  "agent-shell-displayserver-wayland",
  "async-trait",
  "parking_lot",
+ "tokio",
  "tracing",
  "wayland-client",
  "wayland-protocols",

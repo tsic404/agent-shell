@@ -36,7 +36,13 @@ pub struct X11Compositor {
     display: Arc<X11DisplayServer>,
     /// CLI 保底（xdotool/wmctrl；`None` 表示两者均未安装）。
     cmd: Option<X11Commands>,
+    /// 同一 X11 通道的在途阻塞任务上限：x11rb 同步 `reply()` 无法从外部取消，
+    /// 超时返回后任务仍在占线程；固定槽位限制在途与积压，耗尽时直接拒绝。
+    blocking_permits: Arc<tokio::sync::Semaphore>,
 }
+
+/// 同一 X11 通道允许同时在途的阻塞任务数（与 KWin X11 通道同口径）。
+const X11_BLOCKING_LIMIT: usize = 4;
 
 impl std::fmt::Debug for X11Compositor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,7 +66,11 @@ impl X11Compositor {
         let display = Arc::new(X11DisplayServer::connect()?);
         let cmd = X11Commands::new();
         let cmd = if cmd.is_usable() { Some(cmd) } else { None };
-        Ok(Self { display, cmd })
+        Ok(Self {
+            display,
+            cmd,
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(X11_BLOCKING_LIMIT)),
+        })
     }
 
     /// 基于既有连接初始化（测试与多会话场景用）。
@@ -70,6 +80,7 @@ impl X11Compositor {
         Self {
             display: Arc::new(display),
             cmd,
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(X11_BLOCKING_LIMIT)),
         }
     }
 
@@ -147,19 +158,47 @@ impl X11Compositor {
 
     // ───────────────────────── 内部辅助 ─────────────────────────
 
+    /// 把同步 X11 读取移出 tokio worker，避免对端不答时占住 worker 与 daemon
+    /// 状态锁。槽位由阻塞任务自身持有到返回，调用方超时不会释放槽位；槽位
+    /// 耗尽时直接拒绝，不形成无界积压。
+    async fn blocking<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<X11DisplayServer>) -> Result<T> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.blocking_permits)
+            .try_acquire_owned()
+            .map_err(|_| {
+                AgentShellError::BackendUnavailable(format!(
+                    "X11 blocking channel already has {X11_BLOCKING_LIMIT} tasks in flight; \
+                     refusing to queue another"
+                ))
+            })?;
+        let display = Arc::clone(&self.display);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(display)
+        })
+        .await
+        .map_err(|e| AgentShellError::Other(format!("x11 blocking task join: {e}").into()))?
+    }
+
     /// 解析单个窗口的完整 [`WindowInfo`]。
-    fn build_window_info(&self, window: u32, stacking_order: u32) -> Result<WindowInfo> {
-        let title = self.display.get_window_name(window)?;
-        let app_id = self
-            .display
+    fn build_window_info(
+        display: &X11DisplayServer,
+        window: u32,
+        stacking_order: u32,
+    ) -> Result<WindowInfo> {
+        let title = display.get_window_name(window)?;
+        let app_id = display
             .get_wm_class(window)?
             .unwrap_or_else(|| title.clone());
-        let pid = self.display.get_window_pid(window)?.unwrap_or(0);
-        let geometry = self.display.get_window_geometry(window)?;
-        let desktop = self.display.get_window_desktop(window)?;
-        let states_atoms = self.display.get_window_states(window)?;
-        let states = states_from_atoms(&states_atoms, self.display.atoms());
-        let window_type = ewmh::window_type(&self.display, window).unwrap_or(WindowType::Normal);
+        let pid = display.get_window_pid(window)?.unwrap_or(0);
+        let geometry = display.get_window_geometry(window)?;
+        let desktop = display.get_window_desktop(window)?;
+        let states_atoms = display.get_window_states(window)?;
+        let states = states_from_atoms(&states_atoms, display.atoms());
+        let window_type = ewmh::window_type(display, window).unwrap_or(WindowType::Normal);
 
         let workspace_id = desktop.and_then(|d| {
             if d == 0xFFFF_FFFF {
@@ -189,7 +228,7 @@ impl X11Compositor {
             desktop_file: None,
             window_type,
             icon_geometry: None,
-            keep_above: states_atoms.contains(&self.display.atoms()._NET_WM_STATE_ABOVE),
+            keep_above: states_atoms.contains(&display.atoms()._NET_WM_STATE_ABOVE),
         })
     }
 
@@ -281,39 +320,49 @@ impl CompositorComponent for X11Compositor {
     }
 
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-        let stacking = self.display.get_client_list_stacking()?;
-        // 若 _NET_CLIENT_LIST_STACKING 缺失（非 EWMH WM），回退 _NET_CLIENT_LIST。
-        let windows = if stacking.is_empty() {
-            self.display.get_client_list()?
-        } else {
-            stacking
-        };
-        // stacking order：从底到顶，索引越大越靠上。
-        windows
-            .iter()
-            .enumerate()
-            .map(|(i, &w)| self.build_window_info(w, i as u32))
-            .collect()
+        self.blocking(|display| {
+            let stacking = display.get_client_list_stacking()?;
+            // 若 _NET_CLIENT_LIST_STACKING 缺失（非 EWMH WM），回退 _NET_CLIENT_LIST。
+            let windows = if stacking.is_empty() {
+                display.get_client_list()?
+            } else {
+                stacking
+            };
+            // stacking order：从底到顶，索引越大越靠上。
+            windows
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| Self::build_window_info(&display, w, i as u32))
+                .collect()
+        })
+        .await
+    }
+
+    /// 原始 EWMH 客户列表是否仍含目标窗口。
+    ///
+    /// X11 的逐窗属性投影可能失败或漏项，只有 EWMH 原始列表能权威回答缺席；
+    /// 读取失败与非法窗口标识都上抛，不能据此确认关闭。
+    async fn window_presence(&self, id: &WindowId) -> Result<Option<bool>> {
+        let window = Self::parse_window_id(id)?;
+        self.blocking(move |display| display.client_list_presence(window))
+            .await
     }
 
     async fn get_active_window(&self) -> Result<Option<WindowInfo>> {
-        let active = self.display.get_active_window()?;
-        match active {
-            Some(w) => Ok(Some(self.build_window_info(w, 0)?)),
+        self.blocking(|display| match display.get_active_window()? {
+            Some(w) => Ok(Some(Self::build_window_info(&display, w, 0)?)),
             None => Ok(None),
-        }
+        })
+        .await
     }
 
     async fn focus_window(&self, id: &WindowId) -> Result<()> {
         let window = Self::parse_window_id(id)?;
         // 原生 EWMH `_NET_ACTIVE_WINDOW` + 回读确认。确认轮询是同步 sleep，
         // 走 spawn_blocking 避免阻塞 tokio worker（§19 审查项）。
-        let display = Arc::clone(&self.display);
-        let r = tokio::task::spawn_blocking(move || display.activate_window_confirmed(window))
-            .await
-            .map_err(|e| {
-                AgentShellError::Other(format!("x11 focus blocking task join: {e}").into())
-            })?;
+        let r = self
+            .blocking(move |display| display.activate_window_confirmed(window))
+            .await;
         match r {
             Ok(()) => Ok(()),
             // WM 忽略/拒收（Timeout）是本 PR 要暴露的错误——CLI 兜底同样是无
@@ -378,12 +427,9 @@ impl CompositorComponent for X11Compositor {
         let window = Self::parse_window_id(id)?;
         // EWMH 无 unminimize 消息：清除 HIDDEN（回读确认 HIDDEN 已移除）+ 激活。
         // 确认轮询是同步 sleep，走 spawn_blocking 避免阻塞 tokio worker（§19 审查项）。
-        let display = Arc::clone(&self.display);
-        let r = tokio::task::spawn_blocking(move || display.unminimize_window(window))
-            .await
-            .map_err(|e| {
-                AgentShellError::Other(format!("x11 unminimize blocking task join: {e}").into())
-            })?;
+        let r = self
+            .blocking(move |display| display.unminimize_window(window))
+            .await;
         match r {
             Ok(()) => Ok(()),
             // WM 忽略 HIDDEN 移除（Timeout）是真实失败——CLI 兜底同样无回读，
@@ -433,33 +479,37 @@ impl CompositorComponent for X11Compositor {
 
     async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
         let window = Self::parse_window_id(id)?;
-        self.build_window_info(window, 0)
+        self.blocking(move |display| Self::build_window_info(&display, window, 0))
+            .await
     }
 
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        let count = self.display.get_number_of_desktops()?;
-        let current = self.display.get_current_desktop().unwrap_or(0);
-        let names = ewmh::desktop_names(&self.display).unwrap_or_default();
+        self.blocking(|display| {
+            let count = display.get_number_of_desktops()?;
+            let current = display.get_current_desktop().unwrap_or(0);
+            let names = ewmh::desktop_names(&display).unwrap_or_default();
 
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let name = names
-                .get(i as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("Desktop {}", i + 1));
-            out.push(WorkspaceInfo {
-                id: WorkspaceId {
-                    native_id: i.to_string(),
-                    de_type: DesktopEnvironment::X11Generic,
-                },
-                name,
-                number: i + 1,
-                is_active: i == current,
-                monitor_ids: Vec::new(),
-                window_ids: Vec::new(),
-            });
-        }
-        Ok(out)
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let name = names
+                    .get(i as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Desktop {}", i + 1));
+                out.push(WorkspaceInfo {
+                    id: WorkspaceId {
+                        native_id: i.to_string(),
+                        de_type: DesktopEnvironment::X11Generic,
+                    },
+                    name,
+                    number: i + 1,
+                    is_active: i == current,
+                    monitor_ids: Vec::new(),
+                    window_ids: Vec::new(),
+                });
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn activate_workspace(&self, id: &WorkspaceId) -> Result<()> {
@@ -491,19 +541,22 @@ impl CompositorComponent for X11Compositor {
 
     async fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
         // X11 无合成器级 monitor 语义；用 RandR 主输出几何作为单 monitor。
-        let geo = self.display.primary_output_geometry()?;
-        Ok(vec![MonitorInfo {
-            id: MonitorId {
-                native_id: "primary".to_string(),
-                de_type: DesktopEnvironment::X11Generic,
-            },
-            name: "PRIMARY".to_string(),
-            geometry: geo,
-            physical_geometry: geo, // X11 物理坐标 == 逻辑坐标（scale=1）
-            scale: 1.0,
-            is_primary: true,
-            workspace_id: None,
-        }])
+        self.blocking(|display| {
+            let geo = display.primary_output_geometry()?;
+            Ok(vec![MonitorInfo {
+                id: MonitorId {
+                    native_id: "primary".to_string(),
+                    de_type: DesktopEnvironment::X11Generic,
+                },
+                name: "PRIMARY".to_string(),
+                geometry: geo,
+                physical_geometry: geo, // X11 物理坐标 == 逻辑坐标（scale=1）
+                scale: 1.0,
+                is_primary: true,
+                workspace_id: None,
+            }])
+        })
+        .await
     }
 
     async fn subscribe(&self) -> Result<Box<dyn EventStream>> {
@@ -518,6 +571,7 @@ impl CompositorComponent for X11Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_shell_displayserver_x11::client_list_presence;
 
     #[test]
     fn parse_window_id_hex() {
@@ -660,6 +714,32 @@ mod tests {
                 WindowState::FullScreen
             ]
         );
+    }
+
+    #[test]
+    fn client_list_presence_prefers_stacking_and_falls_back_to_client_list() {
+        // stacking 非空：只看 stacking，不混入 _NET_CLIENT_LIST 的旧项。
+        assert_eq!(
+            client_list_presence(Some(&[7, 9]), Some(&[8]), 9),
+            Some(true)
+        );
+        assert_eq!(
+            client_list_presence(Some(&[7, 9]), Some(&[8]), 8),
+            Some(false)
+        );
+        // stacking 缺失/为空：回退存在的 _NET_CLIENT_LIST。
+        assert_eq!(client_list_presence(None, Some(&[8, 9]), 8), Some(true));
+        assert_eq!(
+            client_list_presence(Some(&[]), Some(&[8, 9]), 8),
+            Some(true)
+        );
+        assert_eq!(client_list_presence(None, Some(&[8, 9]), 10), Some(false));
+        // 两个属性都缺失：没有原始枚举，不得判缺席。
+        assert_eq!(client_list_presence(None, None, 8), None);
+        // 有效空表仍可判缺席（只存在一个空属性也算）。
+        assert_eq!(client_list_presence(Some(&[]), None, 8), Some(false));
+        assert_eq!(client_list_presence(None, Some(&[]), 8), Some(false));
+        assert_eq!(client_list_presence(Some(&[]), Some(&[]), 8), Some(false));
     }
 }
 
@@ -1246,6 +1326,594 @@ mod live_ewmh_tests {
             atoms._NET_CURRENT_DESKTOP,
             atoms._NET_DESKTOP_NAMES,
         ] {
+            delete_prop(conn, root, property);
+        }
+        conn.flush().expect("flush");
+        display.sync().expect("sync");
+    }
+
+    #[tokio::test]
+    async fn live_presence_uses_raw_ewmh_lists_and_ignores_projection_omission() {
+        let Some(fixture) = PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let display = fixture.connect();
+        let compositor = X11Compositor::with_display_server(display);
+        let display = compositor.display_server();
+        let conn = display.connection();
+        let root = display.root_window();
+        let atoms = display.atoms();
+
+        let win1 = create_window(conn, root, 0, 0, 100, 100);
+        let win2 = create_window(conn, root, 200, 0, 100, 100);
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[win1, win2],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[win1, win2],
+        );
+
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win1))
+                .await
+                .expect("presence win1"),
+            Some(true)
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("presence win2"),
+            Some(true)
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(0xdead_beef))
+                .await
+                .expect("absent presence"),
+            Some(false)
+        );
+
+        // 投影漏项反例：原始列表仍含目标，但目标窗口已销毁使逐窗属性/几何
+        // 读取失败；此时不能把投影失败当成缺席。
+        conn.destroy_window(win1).expect("destroy win1");
+        conn.flush().expect("flush");
+        assert!(
+            compositor.list_windows().await.is_err(),
+            "detail projection must fail for the destroyed window"
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win1))
+                .await
+                .expect("presence with failed projection"),
+            Some(true),
+            "a projection omission is not authoritative absence"
+        );
+
+        // 关窗落地：WM 把目标移出原始列表 → 权威缺席，立即 list/info 不含目标。
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[win2],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[win2],
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win1))
+                .await
+                .expect("absent after close"),
+            Some(false)
+        );
+        let wins = compositor.list_windows().await.expect("list after close");
+        assert!(
+            wins.iter().all(|w| w.id.native_id != id_of(win1).native_id),
+            "list must not contain the closed target: {wins:?}"
+        );
+        assert!(
+            compositor.get_window_info(&id_of(win1)).await.is_err(),
+            "info must not read back a destroyed target"
+        );
+
+        // stacking 缺失时 presence 回退 _NET_CLIENT_LIST。
+        delete_prop(conn, root, atoms._NET_CLIENT_LIST_STACKING);
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("fallback presence"),
+            Some(true)
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win1))
+                .await
+                .expect("fallback absence"),
+            Some(false)
+        );
+
+        // 两个 EWMH 属性都缺失：没有原始枚举，返回未知；目标仍存活也不能
+        // 被当成缺席。
+        delete_prop(conn, root, atoms._NET_CLIENT_LIST);
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("missing enumeration is unknown"),
+            None,
+            "missing EWMH properties must not confirm absence"
+        );
+
+        // 有效空表（属性存在但列表为空）仍可权威判缺席。
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[],
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("valid empty client list"),
+            Some(false)
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[],
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("valid empty stacking"),
+            Some(false)
+        );
+
+        // 属性存在但类型不符：X11 返回实际类型与空数据，不能当作有效空表。
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::CARDINAL.into(),
+            &[7],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::CARDINAL.into(),
+            &[7],
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("wrong-type enumeration is unknown"),
+            None,
+            "wrong-type EWMH properties must not confirm absence"
+        );
+        // stacking 缺失、回退属性类型不符时也不能当成有效空表。
+        delete_prop(conn, root, atoms._NET_CLIENT_LIST_STACKING);
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("wrong-type fallback is unknown"),
+            None,
+            "wrong-type fallback property must not confirm absence"
+        );
+        // 属性存在但格式不是 32（如 8 位）：同样按枚举不可用处理。
+        set8(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[0, 0, 0, 0],
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("wrong-format enumeration is unknown"),
+            None,
+            "wrong-format EWMH property must not confirm absence"
+        );
+        // 恢复有效空表（合法枚举）仍判缺席。
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[],
+        );
+        assert_eq!(
+            compositor
+                .window_presence(&id_of(win2))
+                .await
+                .expect("valid empty after invalid"),
+            Some(false)
+        );
+
+        // 非法窗口标识是读取错误，不是缺席。
+        assert!(
+            compositor
+                .window_presence(&WindowId {
+                    native_id: "not-hex".into(),
+                    de_type: DesktopEnvironment::X11Generic,
+                })
+                .await
+                .is_err(),
+            "invalid window id must not confirm absence"
+        );
+
+        conn.destroy_window(win2).expect("destroy win2");
+        for property in [atoms._NET_CLIENT_LIST, atoms._NET_CLIENT_LIST_STACKING] {
+            delete_prop(conn, root, property);
+        }
+        conn.flush().expect("flush");
+        display.sync().expect("sync");
+    }
+
+    #[tokio::test]
+    async fn close_request_through_wm_updates_raw_lists_and_hides_target() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use x11rb::protocol::Event;
+
+        let Some(fixture) = PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let display = fixture.connect();
+        let compositor = X11Compositor::with_display_server(display);
+        let display = compositor.display_server();
+        let conn = display.connection();
+        let root = display.root_window();
+        let atoms = display.atoms();
+
+        let win = create_window(conn, root, 0, 0, 100, 100);
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[win],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[win],
+        );
+        let target = id_of(win);
+        assert_eq!(
+            compositor
+                .window_presence(&target)
+                .await
+                .expect("warm presence"),
+            Some(true)
+        );
+
+        let wm_display = fixture.connect();
+        let close_atom = wm_display.atoms()._NET_CLOSE_WINDOW;
+        let client_list_atom = wm_display.atoms()._NET_CLIENT_LIST;
+        let stacking_atom = wm_display.atoms()._NET_CLIENT_LIST_STACKING;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let wm_thread = std::thread::spawn(move || {
+            let wm_conn = wm_display.connection();
+            let wm_root = wm_display.root_window();
+            wm_conn
+                .change_window_attributes(
+                    wm_root,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_REDIRECT),
+                )
+                .expect("select SUBSTRUCTURE_REDIRECT");
+            wm_conn.flush().expect("flush wm setup");
+            ready_tx.send(()).expect("signal wm ready");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(Event::ClientMessage(message)) =
+                    wm_conn.poll_for_event().expect("poll wm events")
+                {
+                    if message.type_ == close_atom {
+                        assert_eq!(message.window, win, "close request target");
+                        wm_conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                wm_root,
+                                stacking_atom,
+                                AtomEnum::WINDOW,
+                                &[],
+                            )
+                            .expect("clear stacking list");
+                        wm_conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                wm_root,
+                                client_list_atom,
+                                AtomEnum::WINDOW,
+                                &[],
+                            )
+                            .expect("clear client list");
+                        wm_conn.destroy_window(win).expect("destroy closed window");
+                        wm_conn.flush().expect("flush close landing");
+                        wm_conn.sync().expect("sync close landing");
+                        done_tx.send(()).expect("signal wm applied close");
+                        return;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for _NET_CLOSE_WINDOW"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wm ready");
+        compositor
+            .close_window(&target)
+            .await
+            .expect("close_window sends _NET_CLOSE_WINDOW");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wm applied close");
+        wm_thread.join().expect("wm thread");
+
+        assert_eq!(
+            compositor
+                .window_presence(&target)
+                .await
+                .expect("presence after close"),
+            Some(false)
+        );
+        assert!(
+            compositor
+                .list_windows()
+                .await
+                .expect("list after close")
+                .is_empty(),
+            "closed target must leave the raw EWMH list"
+        );
+        assert!(
+            compositor.get_window_info(&target).await.is_err(),
+            "info must not read back the closed target"
+        );
+
+        for property in [atoms._NET_CLIENT_LIST, atoms._NET_CLIENT_LIST_STACKING] {
+            delete_prop(conn, root, property);
+        }
+        conn.flush().expect("flush");
+        display.sync().expect("sync");
+    }
+
+    #[tokio::test]
+    async fn suspended_x11_presence_does_not_block_worker_and_recovers() {
+        use std::future::Future as _;
+        use std::task::{Context, Wake, Waker};
+        use std::time::{Duration, Instant};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let Some(fixture) = PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let fixture = Arc::new(fixture);
+        let display = fixture.connect();
+        let compositor = X11Compositor::with_display_server(display);
+        let display = compositor.display_server();
+        let conn = display.connection();
+        let root = display.root_window();
+        let atoms = display.atoms();
+
+        let win = create_window(conn, root, 0, 0, 100, 100);
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[win],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[win],
+        );
+        let target = id_of(win);
+        assert_eq!(
+            compositor
+                .window_presence(&target)
+                .await
+                .expect("warm presence"),
+            Some(true)
+        );
+        compositor
+            .close_window(&target)
+            .await
+            .expect("close request sent");
+
+        let resume_fixture = Arc::clone(&fixture);
+        let resume = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            resume_fixture.resume();
+        });
+        fixture.suspend();
+
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut presence = std::pin::pin!(compositor.window_presence(&target));
+        let started = Instant::now();
+        let first_poll = presence.as_mut().poll(&mut cx);
+        let poll_elapsed = started.elapsed();
+        fixture.resume();
+        resume.join().expect("resume Xvfb");
+
+        assert!(
+            first_poll.is_pending(),
+            "window_presence must offload the blocking X11 read"
+        );
+        assert!(
+            poll_elapsed < Duration::from_millis(120),
+            "polling window_presence must not block the worker, elapsed {poll_elapsed:?}"
+        );
+
+        let recovered = tokio::time::timeout(Duration::from_secs(3), presence)
+            .await
+            .expect("presence after resume must return")
+            .expect("presence after resume");
+        assert_eq!(recovered, Some(true));
+
+        conn.destroy_window(win).expect("destroy window");
+        for property in [atoms._NET_CLIENT_LIST, atoms._NET_CLIENT_LIST_STACKING] {
+            delete_prop(conn, root, property);
+        }
+        conn.flush().expect("flush");
+        display.sync().expect("sync");
+    }
+
+    /// X server 持续不答时连续超时不能累计阻塞任务：同一 X11 通道只放行固定
+    /// 数量在途任务，槽位由阻塞任务自身持有到返回；其余请求立即拒绝而不是
+    /// 排队。恢复后旧任务结束并释放槽位，冷查询必须继续成功。
+    #[tokio::test]
+    async fn repeated_x11_query_timeouts_bound_in_flight_work_and_recover() {
+        use std::time::{Duration, Instant};
+
+        let Some(fixture) = PrivateDisplay::start() else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let fixture = Arc::new(fixture);
+        let display = fixture.connect();
+        let compositor = X11Compositor::with_display_server(display);
+        let display = compositor.display_server();
+        let conn = display.connection();
+        let root = display.root_window();
+        let atoms = display.atoms();
+
+        let win = create_window(conn, root, 0, 0, 100, 100);
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[win],
+        );
+        set32(
+            conn,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[win],
+        );
+        assert_eq!(compositor.list_windows().await.expect("warm list").len(), 1);
+
+        fixture.suspend();
+        let attempts = X11_BLOCKING_LIMIT + 8;
+        let mut stalled = 0usize;
+        let mut rejected = 0usize;
+        let mut unexpected = Vec::new();
+        let started = Instant::now();
+        for _ in 0..attempts {
+            match tokio::time::timeout(Duration::from_millis(60), compositor.list_windows()).await {
+                Err(_) => stalled += 1,
+                Ok(Err(AgentShellError::BackendUnavailable(message))) => {
+                    assert!(
+                        message.contains("X11 blocking channel"),
+                        "over-limit request must fail fast with the channel bound: {message}"
+                    );
+                    rejected += 1;
+                }
+                Ok(other) => unexpected.push(format!("{other:?}")),
+            }
+        }
+        let elapsed = started.elapsed();
+        fixture.resume();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut recovered = None;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), compositor.list_windows()).await
+            {
+                Ok(Ok(wins)) => {
+                    recovered = Some(wins.len());
+                    break;
+                }
+                Ok(Err(AgentShellError::BackendUnavailable(_))) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(Err(other)) => unexpected.push(format!("recovery: {other}")),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+
+        assert!(
+            unexpected.is_empty(),
+            "only bounded in-flight tasks may stall; others must reject fast: {unexpected:?}"
+        );
+        assert_eq!(
+            stalled, X11_BLOCKING_LIMIT,
+            "repeated timeouts must not accumulate beyond the in-flight bound"
+        );
+        assert_eq!(
+            rejected,
+            attempts - X11_BLOCKING_LIMIT,
+            "over-limit requests must be refused instead of queued"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "refusing over-limit work must be immediate, elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            recovered,
+            Some(1),
+            "after the X server recovers, cold list must succeed"
+        );
+
+        conn.destroy_window(win).expect("destroy window");
+        for property in [atoms._NET_CLIENT_LIST, atoms._NET_CLIENT_LIST_STACKING] {
             delete_prop(conn, root, property);
         }
         conn.flush().expect("flush");

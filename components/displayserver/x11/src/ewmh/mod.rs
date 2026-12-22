@@ -3,7 +3,7 @@
 //! 对应设计文档 §1 `ewmh.rs`：x11rb `atom_manager!` 展开产物 + EWMH 常量表。
 
 /// EWMH 原子集合（x11rb `atom_manager!` 批量 intern）。
-pub use server::EwmhAtoms;
+pub use server::{client_list_presence, EwmhAtoms};
 
 pub mod moveresize_flags {
     /// `_NET_MOVERESIZE_WINDOW` 静态标志位（ICCCM/EWMH 规定：置 1 的位表示对应字段有效）。

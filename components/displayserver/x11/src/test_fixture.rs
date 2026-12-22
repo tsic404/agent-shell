@@ -83,6 +83,30 @@ impl PrivateDisplay {
         &self.name
     }
 
+    /// 暂停 X server 进程，模拟同步 `reply()` 长时间得不到响应。
+    pub fn suspend(&self) {
+        // SAFETY: self.pid 来自本夹具拉起的子进程，SIGSTOP 不涉及内存安全。
+        let rc = unsafe { libc::kill(self.pid as i32, libc::SIGSTOP) };
+        assert_eq!(
+            rc,
+            0,
+            "SIGSTOP private Xvfb: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    /// 恢复被 [`Self::suspend`] 暂停的 X server。
+    pub fn resume(&self) {
+        // SAFETY: 同 suspend；只向本夹具拥有的子进程发送 SIGCONT。
+        let rc = unsafe { libc::kill(self.pid as i32, libc::SIGCONT) };
+        assert_eq!(
+            rc,
+            0,
+            "SIGCONT private Xvfb: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
     /// 连接本显示。刚启动的 Xvfb 可能短暂 reset 新连接（CI 上已观测到
     /// `Connection reset by peer`），按预算重试；超时即报错，不退回宿主显示。
     pub fn connect(&self) -> X11DisplayServer {

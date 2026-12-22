@@ -8,14 +8,14 @@
 //!   当前以 TTL 短缓存近似——如实标注 `from_cache` 语义）
 
 use agent_shell_a11y::{A11yOps, AtSpiComponent};
-use agent_shell_backend_dde::{CompositorKind, DdeCompositor};
+use agent_shell_backend_dde::{Compositor, CompositorKind, DdeCompositor};
 use agent_shell_capture::CaptureDispatcher;
 use agent_shell_compositor_kwin::KWinCompositor;
 use agent_shell_compositor_mutter::{GnomePathKind, MutterCompositor};
 use agent_shell_core::component::{
     BackendCapabilities, CompositorComponent, DesktopComponent, SystemComponent,
 };
-use agent_shell_core::types::{WindowInfo, WorkspaceInfo};
+use agent_shell_core::types::{Rect, WindowInfo, WindowState, WorkspaceInfo};
 use agent_shell_power::{BrightnessController, BrightnessOps};
 use event::{EventHub, EventRing};
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ struct AcceptanceCompositor {
     raw_source: std::sync::Mutex<Option<Box<dyn event::RawSource>>>,
     /// 原始事件源被管线取走的次数（订阅装配的观测点）。
     raw_source_taken: std::sync::atomic::AtomicUsize,
+    /// 回读坐标与 move 请求是否同属一个坐标空间（模拟 KWin 5 / X11 不可比路径）。
+    move_readback_is_comparable: std::sync::atomic::AtomicBool,
 }
 
 /// daemon 持有的合成器后端。KDE 会话装 KWin，DDE 会话装 DdeCompositor，
@@ -167,6 +169,30 @@ impl CompositorBackend {
         }
     }
 
+    /// 后端回读的窗口坐标是否与 move 请求同属根坐标空间。
+    ///
+    /// KWin 5 Scripting（写 frameGeometry、读 geometry）与 X11 EWMH（装饰
+    /// 尺寸与请求坐标口径可能不同，回读以根坐标外框衡量位移）不具备可比
+    /// 基准，不能拿请求坐标直接判定位移是否落地；这些分支要求观测到位置
+    /// 确有变化后仍回填实际回读结果。
+    fn move_readback_is_comparable(&self) -> bool {
+        match self {
+            Self::Kwin(c) => {
+                c.session_kind() == agent_shell_compositor_kwin::SessionKind::Wayland
+                    && c.kwin_version().is_v6()
+            }
+            Self::Dde(c) => match &c.compositor {
+                Compositor::DeepinKwin(kwin) => kwin.kwin_version().is_v6(),
+                Compositor::X11(_) | Compositor::Treeland { .. } => false,
+            },
+            Self::Mutter(_) => true,
+            #[cfg(debug_assertions)]
+            Self::Acceptance(c) => c
+                .move_readback_is_comparable
+                .load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
     /// 取原始事件源（§18.2），区分三态：
     /// - KWin 会话：事件脚本启动成功 → [`RawSourceOutcome::Ready`]；失败
     ///   （/Scripting 未就绪、一次性队列已被占用）→ [`RawSourceOutcome::Failed`]。
@@ -258,6 +284,24 @@ const CACHE_TTL: Duration = Duration::from_secs(2);
 /// 窗口写操作预算：单条命令默认上限，后端挂死时按超时失败而非扣住串行化槽位。
 const WINDOW_OP_BUDGET: Duration = agent_shell_core::fallback::DEFAULT_COMMAND_TIMEOUT;
 
+/// 冷窗口查询预算：低于 C-154 的单命令 5s，给 RPC 往返留出余量。后端不回复时
+/// 按预算返回错误而不无限占住 daemon 状态锁；已提交的阻塞读取继续由后端的
+/// 在途槽位限制，恢复后槽位释放、查询继续可读。
+const WINDOW_QUERY_BUDGET: Duration = Duration::from_millis(4000);
+
+/// 写后回读确认窗口：以 C-154 的窗口列表缓存 TTL（2s）为上限，覆盖合成器
+/// 若干帧内落地几何/状态以及应用异步处理关闭请求所需的等待；同时给单条
+/// 命令 5s 预算留出写前校验与后端写的时间。
+const WINDOW_WRITE_CONFIRM_WINDOW: Duration = CACHE_TTL;
+/// 写后回读轮询间隔：一帧（60Hz ≈ 16ms）的若干倍，避免无谓的紧密轮询。
+const WINDOW_WRITE_CONFIRM_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 刷新收敛探针总预算：真实刷新可能要对多个未过期写后覆盖层逐条做单窗
+/// 实时回读。查询在 daemon 状态锁内执行，逐条串行等待会按覆盖层数量叠加
+/// 并挡住宿位；整轮探针共用一个截止时间，到点未完成的按未知保守处理，
+/// 保留已完成的快照而不是等挂死的详情读取。
+const WINDOW_REFRESH_PROBE_BUDGET: Duration = Duration::from_secs(1);
+
 /// `input.send` 命令预算：低于 C-154 的单命令 5s，给 RPC 往返留余量。
 ///
 /// 覆盖 `click --at` 的 move+click 两次注入与 portal/EIS 会话建立——任何一次
@@ -338,8 +382,12 @@ impl AssemblyRetry {
 /// daemon 会话状态。
 pub struct Daemon {
     compositor: Option<std::sync::Arc<CompositorBackend>>,
+    /// 最近一次真实后端快照（查询差分的基线）。
     cache: Vec<WindowInfo>,
     cached_at: Option<Instant>,
+    /// 写后确认结果覆盖层：只覆盖目标窗口，TTL 从确认时刻起算，
+    /// 不刷新真实快照的 `cached_at`。
+    window_writes: Vec<WindowWrite>,
     /// 空闲退出时限（§22.2：默认 30min，可配置）。
     pub idle_timeout: Duration,
     /// capture 组件（三级降级链；None = 全后端探测失败，TTY 场景）。
@@ -405,6 +453,12 @@ pub struct Daemon {
     pub subscriptions: Vec<event::EventSubscription>,
     /// 窗口写操作预算（默认取单命令上限；测试可缩短以覆盖超时分支）。
     pub window_op_budget: Duration,
+    /// 冷窗口查询预算（默认取 [`WINDOW_QUERY_BUDGET`]；测试可缩短）。
+    pub window_query_budget: Duration,
+    /// 写后回读确认窗口（默认取 [`WINDOW_WRITE_CONFIRM_WINDOW`]；测试可缩短）。
+    pub window_write_confirm_window: Duration,
+    /// 刷新收敛探针总预算（默认取 [`WINDOW_REFRESH_PROBE_BUDGET`]；测试可缩短）。
+    pub window_refresh_probe_budget: Duration,
     /// 输入注入命令预算（默认取 [`INPUT_COMMAND_BUDGET`]；测试可缩短）。
     pub input_budget: Duration,
     /// 无障碍查询命令预算（默认取 [`A11Y_QUERY_BUDGET`]；测试可缩短）。
@@ -480,6 +534,7 @@ impl Daemon {
                 .map(std::sync::Arc::new),
             cache: Vec::new(),
             cached_at: None,
+            window_writes: Vec::new(),
             idle_timeout,
             portal_sessions,
             ime_session: crate::ime_session::ImeSession::new(),
@@ -508,6 +563,9 @@ impl Daemon {
             ring: EventRing::default(),
             subscriptions: Vec::new(),
             window_op_budget: WINDOW_OP_BUDGET,
+            window_query_budget: WINDOW_QUERY_BUDGET,
+            window_write_confirm_window: WINDOW_WRITE_CONFIRM_WINDOW,
+            window_refresh_probe_budget: WINDOW_REFRESH_PROBE_BUDGET,
             input_budget: INPUT_COMMAND_BUDGET,
             a11y_query_budget: A11Y_QUERY_BUDGET,
             a11y_action_budget: A11Y_ACTION_BUDGET,
@@ -566,6 +624,7 @@ impl Daemon {
                 doctor_lines: std::sync::Mutex::new(Vec::new()),
                 raw_source: std::sync::Mutex::new(None),
                 raw_source_taken: std::sync::atomic::AtomicUsize::new(0),
+                move_readback_is_comparable: std::sync::atomic::AtomicBool::new(true),
             }));
             return;
         }
@@ -679,6 +738,7 @@ impl Daemon {
         self.compositor_retry.stop();
         self.cache.clear();
         self.cached_at = None;
+        self.window_writes.clear();
     }
 
     /// 事件回放（`events replay`）：先刷新窗口缓存，再按过滤器快照 ring。
@@ -715,23 +775,54 @@ impl Daemon {
     pub async fn list_windows(
         &mut self,
     ) -> Result<(Vec<WindowInfo>, bool), (agent_shell_rpc::RpcErrorCode, String)> {
-        if let Some(at) = self.cached_at {
-            if at.elapsed() < CACHE_TTL {
-                return Ok((self.cache.clone(), true));
+        let now = Instant::now();
+        self.prune_window_writes(now);
+        if self.cache_is_warm_at(now) {
+            return Ok((self.effective_windows(now), true));
+        }
+        let budget = self.window_query_budget;
+        let comp = self.require_compositor()?;
+        let wins = match tokio::time::timeout(budget, comp.list_windows()).await {
+            Ok(result) => {
+                result.map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))?
+            }
+            Err(_) => {
+                return Err((
+                    agent_shell_rpc::RpcErrorCode::BackendError,
+                    format!(
+                        "windows.list did not complete within {budget:?}: \
+                         the compositor backend is not responding"
+                    ),
+                ))
+            }
+        };
+        let refreshed_at = Instant::now();
+        self.replace_window_cache(wins, refreshed_at).await;
+        Ok((self.effective_windows(Instant::now()), false))
+    }
+
+    /// 用一次后端快照替换窗口缓存，并在事件管线未启动时发布查询差分。
+    ///
+    /// 管线激活后（`event_pipeline_started`）窗口事件由 EventNormalizer
+    /// 持续推送（raw → 归一化 → hub+ring），此处差分不再发布——否则同一
+    /// 窗口变化会被两条路径重复发布。差分仅作无管线（TTY / DDE Treeland /
+    /// Mutter 未接线）时的兜底数据源。
+    async fn replace_window_cache(&mut self, mut wins: Vec<WindowInfo>, now: Instant) {
+        let writes = std::mem::take(&mut self.window_writes);
+        let mut surviving: Vec<WindowWrite> = Vec::with_capacity(writes.len());
+        let probe_deadline = Instant::now() + self.window_refresh_probe_budget;
+        for write in writes {
+            if now.saturating_duration_since(write.confirmed_at) >= CACHE_TTL {
+                continue;
+            }
+            if self
+                .reconcile_write_with_refresh(&mut wins, &write, probe_deadline)
+                .await
+            {
+                surviving.push(write);
             }
         }
-        let wins = self
-            .require_compositor()?
-            .list_windows()
-            .await
-            .map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))?;
-        // 窗口差异事件（查询驱动轮询差分）：把 list_windows 的刷新接回
-        // `ring` 与 `hub.publish`，使订阅者能收到事件、replay 有真实数据。
-        // 管线激活后（`event_pipeline_started`）窗口事件由 EventNormalizer
-        // 持续推送（raw → 归一化 → hub+ring），此处差分不再发布——否则同一
-        // 窗口变化会被两条路径重复发布。差分仅作无管线（TTY / DDE Treeland /
-        // Mutter 未接线）时的兜底数据源。
-        let now = Instant::now();
+
         if !self.event_pipeline_started {
             let source_kind = self.event_source_kind();
             let opened = wins
@@ -763,7 +854,102 @@ impl Daemon {
         }
         self.cache = wins;
         self.cached_at = Some(now);
-        Ok((self.cache.clone(), false))
+        self.window_writes = surviving;
+    }
+
+    /// 用刷新之后的一次单窗实时回读收敛写后覆盖层。
+    ///
+    /// 只有**证实滞后**——实时回读明确等于写后值、而刷新列表仍保留写前
+    /// 值或缺目标——才允许覆盖层压住刷新观察。刷新值等于写前值时，单凭
+    /// 值无法区分「后端列表滞后」与「外部把窗口移回写前位置」；实时回读
+    /// 仍等于写后值才说明列表滞后并保留覆盖层，等于写前值或另一个值则
+    /// 说明是更新的外部状态，以实时回读为准并丢弃覆盖层。
+    ///
+    /// 实时回读超时、详情失败或无法判断（`Present(None) | Unknown`）属于
+    /// **无法确认**：以刷新观察为准，丢弃覆盖层，不用写后值盖住较新的
+    /// 刷新结果，也不把刷新已缺的目标补回读回视图。刷新缺少目标时只有
+    /// 实时回读明确看到写后值才补回；明确缺席则按关闭处理。
+    ///
+    /// 缺席结论只来自后端原始枚举（`window_presence`）的明确否定；详情
+    /// 漏项、读取失败与总预算耗尽都按未知保守处理，保留已完成的快照与
+    /// 写后结果，不删除条目也不制造关闭差分。
+    ///
+    /// 返回 `true` 表示写后结果仍成立、覆盖层保留。
+    async fn reconcile_write_with_refresh(
+        &self,
+        wins: &mut Vec<WindowInfo>,
+        write: &WindowWrite,
+        probe_deadline: Instant,
+    ) -> bool {
+        let pos = wins.iter().position(|w| w.id.native_id == write.native_id);
+        match write.fields {
+            WindowWriteFields::Closed => match pos {
+                None => true,
+                Some(idx) => match self.live_window_probe(write, probe_deadline).await {
+                    LiveProbe::Absent => {
+                        wins.remove(idx);
+                        true
+                    }
+                    LiveProbe::Present(_) | LiveProbe::Unknown => false,
+                },
+            },
+            WindowWriteFields::Geometry | WindowWriteFields::States => {
+                let Some(after) = write.after.as_deref() else {
+                    return false;
+                };
+                match pos {
+                    Some(idx) => {
+                        if write.controls_match(&wins[idx], after) {
+                            return false;
+                        }
+                        if !write.controls_match(&wins[idx], &write.before) {
+                            // 外部更新值（既非写前也非写后）→ 以刷新为准。
+                            return false;
+                        }
+                        match self.live_window_probe(write, probe_deadline).await {
+                            LiveProbe::Present(Some(info)) => {
+                                let lagging = write.controls_match(&info, after);
+                                patch_controlled_fields(&mut wins[idx], write.fields, &info);
+                                lagging
+                            }
+                            LiveProbe::Absent => {
+                                wins.remove(idx);
+                                false
+                            }
+                            LiveProbe::Present(None) | LiveProbe::Unknown => {
+                                // 无法确认列表滞后：刷新观察优先，覆盖层丢弃。
+                                false
+                            }
+                        }
+                    }
+                    None => match self.live_window_probe(write, probe_deadline).await {
+                        LiveProbe::Present(Some(info)) => {
+                            let confirmed = write.controls_match(&info, after);
+                            wins.push(*info);
+                            confirmed
+                        }
+                        LiveProbe::Present(None) | LiveProbe::Unknown | LiveProbe::Absent => false,
+                    },
+                }
+            }
+        }
+    }
+
+    /// 刷新之后对单个目标做一次实时回读，用于区分滞后与外部变更。
+    ///
+    /// 探针共用整轮刷新的总截止时间：到点未返回的按未知处理，不据此判缺席。
+    async fn live_window_probe(&self, write: &WindowWrite, deadline: Instant) -> LiveProbe {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return LiveProbe::Unknown;
+        }
+        let Some(comp) = self.compositor.as_ref().map(|c| c.as_dyn()) else {
+            return LiveProbe::Unknown;
+        };
+        match tokio::time::timeout(remaining, probe_window_state(comp, &write.before.id)).await {
+            Ok(probe) => probe,
+            Err(_) => LiveProbe::Unknown,
+        }
     }
 
     /// 单窗查询（复用窗口列表缓存）。
@@ -782,12 +968,13 @@ impl Daemon {
             })
     }
 
-    /// 窗口写操作（写操作直通持久化连接，不经缓存）。
+    /// 窗口写操作（写直通后端，确认实际结果后写入读回覆盖层）。
     ///
     /// 整个操作受单命令预算约束：后端挂死时按超时失败，不把 daemon 的请求
-    /// 串行化槽位一起扣住。
+    /// 串行化槽位一起扣住。预算覆盖写前校验、后端写与写后回读确认；
+    /// 预算外只更新内存覆盖层，不等待事件投递。
     pub async fn window_op(
-        &self,
+        &mut self,
         native_id: &str,
         op: agent_shell_rpc::WindowOpKind,
         x: i32,
@@ -795,33 +982,40 @@ impl Daemon {
         w: i32,
         h: i32,
     ) -> Result<(), (agent_shell_rpc::RpcErrorCode, String)> {
-        match tokio::time::timeout(
+        let request = WindowWriteRequest {
+            op,
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        let outcome = match tokio::time::timeout(
             self.window_op_budget,
-            self.window_op_inner(native_id, op, x, y, w, h),
+            self.window_op_inner(native_id, request),
         )
         .await
         {
-            Ok(result) => result,
-            Err(_) => Err((
-                agent_shell_rpc::RpcErrorCode::BackendError,
-                format!(
-                    "window operation {op:?} did not complete within {:?}: \
-                     the compositor backend is not responding",
-                    self.window_op_budget
-                ),
-            )),
-        }
+            Ok(result) => result?,
+            Err(_) => {
+                return Err((
+                    agent_shell_rpc::RpcErrorCode::BackendError,
+                    format!(
+                        "window operation {op:?} did not complete within {:?}: \
+                         the compositor backend is not responding",
+                        self.window_op_budget
+                    ),
+                ))
+            }
+        };
+        self.record_window_write(native_id, op, outcome);
+        Ok(())
     }
 
     async fn window_op_inner(
         &self,
         native_id: &str,
-        op: agent_shell_rpc::WindowOpKind,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-    ) -> Result<(), (agent_shell_rpc::RpcErrorCode, String)> {
+        request: WindowWriteRequest,
+    ) -> Result<WindowWriteOutcome, (agent_shell_rpc::RpcErrorCode, String)> {
         use agent_shell_rpc::WindowOpKind as K;
         let comp = self.require_compositor()?;
         let de_type = self
@@ -833,26 +1027,266 @@ impl Daemon {
             native_id: native_id.to_string(),
             de_type,
         };
-        // 写前校验目标存在（避免协议通道乐观发送吞掉无效 uuid）。
-        let windows = comp
+        // 写前校验目标存在并取回写前基准（避免协议通道乐观发送吞掉无效 uuid）。
+        let before = comp
             .list_windows()
             .await
-            .map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))?;
-        if !windows.iter().any(|win| win.id.native_id == native_id) {
-            return Err((
-                agent_shell_rpc::RpcErrorCode::NotFound,
-                format!("window not found: {native_id:?}"),
-            ));
-        }
-        let r = match op {
+            .map_err(map_window_backend_error)?
+            .into_iter()
+            .find(|win| win.id.native_id == native_id)
+            .ok_or_else(|| {
+                (
+                    agent_shell_rpc::RpcErrorCode::NotFound,
+                    format!("window not found: {native_id:?}"),
+                )
+            })?;
+        let r = match request.op {
             K::Focus => comp.focus_window(&id).await,
-            K::Move => comp.move_window(&id, x, y).await,
-            K::Resize => comp.resize_window(&id, w, h).await,
+            K::Move => comp.move_window(&id, request.x, request.y).await,
+            K::Resize => comp.resize_window(&id, request.width, request.height).await,
             K::Minimize => comp.minimize_window(&id).await,
             K::Restore => comp.unminimize_window(&id).await,
             K::Close => comp.close_window(&id).await,
         };
-        r.map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))
+        r.map_err(map_window_backend_error)?;
+        match request.op {
+            K::Focus => Ok(WindowWriteOutcome::Unchanged),
+            K::Close => self.confirm_window_closed(comp, &id, before).await,
+            _ => {
+                let verify_move = self
+                    .compositor
+                    .as_ref()
+                    .is_some_and(|backend| backend.move_readback_is_comparable());
+                self.confirm_window_write(comp, &id, before, request, verify_move)
+                    .await
+            }
+        }
+    }
+
+    /// 写后回读确认（C-040）：不把发送确认当落地，只回填实际观测到的结果。
+    ///
+    /// 合成器对几何/状态的落地是异步的（下一帧 commit、下一次布局），
+    /// 请求成功应答不代表状态已变。在确认窗口内轮询单窗实际状态，达到请求
+    /// 语义才返回确认结果；窗口内未生效与回读失败分别报错，后端报错或预算
+    /// 超时仍先于覆盖层记录返回。
+    async fn confirm_window_write(
+        &self,
+        comp: &dyn CompositorComponent,
+        id: &agent_shell_core::types::WindowId,
+        before: WindowInfo,
+        request: WindowWriteRequest,
+        verify_move: bool,
+    ) -> Result<WindowWriteOutcome, (agent_shell_rpc::RpcErrorCode, String)> {
+        let window = self.window_write_confirm_window;
+        let started = Instant::now();
+        let mut last: Option<WindowInfo> = None;
+        let mut last_err: Option<String> = None;
+        loop {
+            match comp.get_window_info(id).await {
+                Ok(info) => {
+                    if window_write_confirmed(&before, &info, request, verify_move) {
+                        return Ok(WindowWriteOutcome::Confirmed {
+                            before: Box::new(before),
+                            after: Box::new(info),
+                        });
+                    }
+                    last = Some(info);
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= window {
+                break;
+            }
+            tokio::time::sleep(WINDOW_WRITE_CONFIRM_INTERVAL.min(window - elapsed)).await;
+        }
+        let message = match (last, last_err) {
+            (Some(info), _) => format!(
+                "window operation {:?} on {:?} was acknowledged but did not take effect within {:?}: \
+                 requested x={} y={} width={} height={}, observed geometry {:?} states {:?}",
+                request.op,
+                id.native_id,
+                window,
+                request.x,
+                request.y,
+                request.width,
+                request.height,
+                window_rect(&info),
+                info.states
+            ),
+            (None, Some(err)) => format!(
+                "window operation {:?} on {:?} was acknowledged but could not be confirmed \
+                 within {:?}: readback failed: {err}",
+                request.op, id.native_id, window
+            ),
+            (None, None) => format!(
+                "window operation {:?} on {:?} was acknowledged but could not be confirmed \
+                 within {:?}: no readback was available",
+                request.op, id.native_id, window
+            ),
+        };
+        Err((agent_shell_rpc::RpcErrorCode::BackendError, message))
+    }
+
+    /// 关闭写后确认（C-040）：后端应答只是「关闭请求已发送」——应用可能
+    /// 仍在处理，窗口也仍在列表里。只有回读观测到目标确实消失才提交隐藏
+    /// 覆盖层；仍在、或回读失败都如实报错，不伪造 `NotFound`。
+    async fn confirm_window_closed(
+        &self,
+        comp: &dyn CompositorComponent,
+        id: &agent_shell_core::types::WindowId,
+        before: WindowInfo,
+    ) -> Result<WindowWriteOutcome, (agent_shell_rpc::RpcErrorCode, String)> {
+        let window = self.window_write_confirm_window;
+        let started = Instant::now();
+        let mut observed_present = false;
+        let mut last_err: Option<String> = None;
+        loop {
+            match self.window_close_state(comp, id).await {
+                WindowCloseState::Absent => {
+                    return Ok(WindowWriteOutcome::Closed {
+                        before: Box::new(before),
+                    });
+                }
+                WindowCloseState::Present => observed_present = true,
+                WindowCloseState::Unknown(err) => last_err = Some(err),
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= window {
+                break;
+            }
+            tokio::time::sleep(WINDOW_WRITE_CONFIRM_INTERVAL.min(window - elapsed)).await;
+        }
+        let message = if observed_present {
+            format!(
+                "window operation Close on {:?} was acknowledged but did not take effect \
+                 within {:?}: the window is still present after the close request",
+                id.native_id, window
+            )
+        } else if let Some(err) = last_err {
+            format!(
+                "window operation Close on {:?} was acknowledged but could not be confirmed \
+                 within {:?}: readback failed: {err}",
+                id.native_id, window
+            )
+        } else {
+            format!(
+                "window operation Close on {:?} was acknowledged but could not be confirmed \
+                 within {:?}: no readback was available",
+                id.native_id, window
+            )
+        };
+        Err((agent_shell_rpc::RpcErrorCode::BackendError, message))
+    }
+
+    /// 判断关闭目标当前是否仍在：区分真实缺席、仍存在与无法确认。
+    ///
+    /// 原始枚举（`window_presence`）优先于逐窗详情投影：X11 上详情读取
+    /// 失败会让目标从投影列表漏掉，不能据此认定关闭成功。没有独立原始
+    /// 枚举的后端按单窗读取与列表结果判断；两个通道都失败时如实报告
+    /// 无法确认，不猜测缺席。
+    async fn window_close_state(
+        &self,
+        comp: &dyn CompositorComponent,
+        id: &agent_shell_core::types::WindowId,
+    ) -> WindowCloseState {
+        let presence_unknown = match window_presence_state(comp, id).await {
+            WindowPresence::Present => return WindowCloseState::Present,
+            WindowPresence::Absent => return WindowCloseState::Absent,
+            WindowPresence::Unknown(reason) => reason,
+        };
+        match comp.get_window_info(id).await {
+            Ok(_) => WindowCloseState::Present,
+            Err(detail_err) => match comp.list_windows().await {
+                Ok(windows) if windows.iter().any(|w| w.id.native_id == id.native_id) => {
+                    WindowCloseState::Present
+                }
+                Ok(_) => WindowCloseState::Unknown(format!(
+                    "{presence_unknown}; detail readback failed: {detail_err}"
+                )),
+                Err(list_err) => WindowCloseState::Unknown(format!(
+                    "{presence_unknown}; detail readback failed: {detail_err}; \
+                     list readback failed: {list_err}"
+                )),
+            },
+        }
+    }
+
+    /// 记录一次已确认的写结果；`Unchanged`（focus）不改覆盖层。
+    fn record_window_write(
+        &mut self,
+        native_id: &str,
+        op: agent_shell_rpc::WindowOpKind,
+        outcome: WindowWriteOutcome,
+    ) {
+        use agent_shell_rpc::WindowOpKind as K;
+        let now = Instant::now();
+        self.prune_window_writes(now);
+        let (fields, before, after) = match outcome {
+            WindowWriteOutcome::Unchanged => return,
+            WindowWriteOutcome::Closed { before } => (WindowWriteFields::Closed, before, None),
+            WindowWriteOutcome::Confirmed { before, after } => {
+                let fields = match op {
+                    K::Move | K::Resize => WindowWriteFields::Geometry,
+                    K::Minimize | K::Restore => WindowWriteFields::States,
+                    K::Close | K::Focus => return,
+                };
+                (fields, before, Some(after))
+            }
+        };
+        if fields == WindowWriteFields::Closed {
+            self.window_writes
+                .retain(|write| write.native_id != native_id);
+        } else {
+            self.window_writes
+                .retain(|write| !(write.native_id == native_id && write.fields == fields));
+        }
+        self.window_writes.push(WindowWrite {
+            native_id: native_id.to_string(),
+            fields,
+            before,
+            after,
+            confirmed_at: now,
+        });
+    }
+
+    fn prune_window_writes(&mut self, now: Instant) {
+        self.window_writes
+            .retain(|write| now.saturating_duration_since(write.confirmed_at) < CACHE_TTL);
+    }
+
+    /// 真实快照叠加未过期的写后结果，得到对外可读回的窗口视图。
+    ///
+    /// 快照本身始终是已观测的后端列表；写后结果只在自身 TTL 内叠加到读回
+    /// 视图，不进入缓存、事件差分或快照 TTL。刷新时无法确认的覆盖层已被
+    /// [`Self::reconcile_write_with_refresh`] 丢弃，所以刷新观察到的缺项或
+    /// 更新值不会被旧写后值盖住；仍在覆盖层里的写结果来自尚未刷新的热
+    /// 缓存，或来自已证实滞后的刷新。
+    fn effective_windows(&self, now: Instant) -> Vec<WindowInfo> {
+        let mut wins = self.cache.clone();
+        for write in &self.window_writes {
+            if now.saturating_duration_since(write.confirmed_at) >= CACHE_TTL {
+                continue;
+            }
+            match write.fields {
+                WindowWriteFields::Closed => {
+                    wins.retain(|w| w.id.native_id != write.native_id);
+                }
+                WindowWriteFields::Geometry | WindowWriteFields::States => {
+                    let Some(after) = write.after.as_deref() else {
+                        continue;
+                    };
+                    if let Some(existing) =
+                        wins.iter_mut().find(|w| w.id.native_id == write.native_id)
+                    {
+                        patch_controlled_fields(existing, write.fields, after);
+                    } else {
+                        wins.push(after.clone());
+                    }
+                }
+            }
+        }
+        wins
     }
 
     /// doctor 输出行的异步版本：先补齐 `/Scripting` 探测证据再渲染
@@ -942,16 +1376,19 @@ impl Daemon {
             .unwrap_or(SESSION_UNAVAILABLE)
     }
 
-    /// 窗口缓存是否新鲜（TTL 内）。`daemon.status` 据此决定是否报告缓存条目数。
-    fn cache_is_warm(&self) -> bool {
-        self.cached_at.is_some_and(|at| at.elapsed() < CACHE_TTL)
+    /// 真实窗口快照是否新鲜（TTL 内）。`daemon.status` 据此决定是否报告缓存条目数。
+    fn cache_is_warm_at(&self, now: Instant) -> bool {
+        self.cached_at
+            .is_some_and(|at| now.saturating_duration_since(at) < CACHE_TTL)
     }
 
     /// daemon.status 报告的窗口缓存条目数：缓存新鲜时返回条目数；冷缓存
     /// （从未填充或 TTL 已过期，窗口走合成器实时查询）返回 None——调用方
     /// 省略该字段，避免把「无缓存」误读为「0 个窗口」。
     pub fn windows_cached(&self) -> Option<usize> {
-        self.cache_is_warm().then_some(self.cache.len())
+        let now = Instant::now();
+        self.cache_is_warm_at(now)
+            .then(|| self.effective_windows(now).len())
     }
 
     /// 当前事件订阅者数量。
@@ -1045,6 +1482,7 @@ impl Daemon {
             doctor_lines: std::sync::Mutex::new(Vec::new()),
             raw_source: std::sync::Mutex::new(None),
             raw_source_taken: std::sync::atomic::AtomicUsize::new(0),
+            move_readback_is_comparable: std::sync::atomic::AtomicBool::new(true),
         }));
     }
 
@@ -1077,6 +1515,7 @@ impl Daemon {
         self.pending_acceptance_compositor = Some((component, de_type, event_source));
         self.cache.clear();
         self.cached_at = None;
+        self.window_writes.clear();
     }
 
     /// 验收夹具：把输入槽固定为装配失败并结束按需重试（判定面是固定状态，
@@ -1131,6 +1570,15 @@ impl Daemon {
             *c.raw_source.lock().unwrap_or_else(|p| p.into_inner()) = source;
         }
     }
+
+    /// 验收夹具：模拟 KWin 5 / X11 这类回读坐标与 move 请求不同基准的后端。
+    #[cfg(debug_assertions)]
+    pub fn set_acceptance_move_readback_comparable(&self, comparable: bool) {
+        if let Some(CompositorBackend::Acceptance(c)) = self.compositor.as_deref() {
+            c.move_readback_is_comparable
+                .store(comparable, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 /// 用户输入 → 工作区：1 基 `number` 优先，`native_id` 次之，`name` 兜底。
@@ -1144,6 +1592,207 @@ fn resolve_workspace<'a>(list: &'a [WorkspaceInfo], ws: &str) -> Option<&'a Work
         .find(|w| w.number.to_string() == ws)
         .or_else(|| list.iter().find(|w| w.id.native_id == ws))
         .or_else(|| list.iter().find(|w| w.name == ws))
+}
+
+/// 写操作的请求参数（未使用的几何字段为 0）。
+#[derive(Clone, Copy)]
+struct WindowWriteRequest {
+    op: agent_shell_rpc::WindowOpKind,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// 一次已确认写操作的读回覆盖层条目。
+struct WindowWrite {
+    native_id: String,
+    /// 本次写操作可覆盖的字段：其余字段始终取真实刷新结果。
+    fields: WindowWriteFields,
+    /// 写前观测：用于识别真实刷新仍停留在写前值的滞后读。
+    before: Box<WindowInfo>,
+    /// 写后观测；`None` 表示已确认关闭。
+    after: Option<Box<WindowInfo>>,
+    /// 确认时间：覆盖层自己的 TTL 起点，不刷新真实快照的 `cached_at`。
+    confirmed_at: Instant,
+}
+
+/// 写操作可覆盖的窗口字段集合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowWriteFields {
+    /// 移动/缩放只覆盖几何（`geometry` 与已知时的 `frame_geometry`）。
+    Geometry,
+    /// 最小化/还原只覆盖 `states`。
+    States,
+    /// 关闭只影响目标是否从读回视图消失。
+    Closed,
+}
+
+impl WindowWrite {
+    /// `current` 在本次写控制的字段上是否与 `expected` 一致。
+    fn controls_match(&self, current: &WindowInfo, expected: &WindowInfo) -> bool {
+        match self.fields {
+            WindowWriteFields::Closed => false,
+            WindowWriteFields::Geometry => window_rect(current) == window_rect(expected),
+            WindowWriteFields::States => current.states == expected.states,
+        }
+    }
+}
+
+/// 后端原始枚举对目标存在性的结论。
+enum WindowPresence {
+    Present,
+    Absent,
+    Unknown(String),
+}
+
+/// 只有后端原始枚举明确回答「不在」才算权威缺席；`Ok(None)`（后端没有
+/// 独立于有损详情投影的原始枚举）与读取失败都只是未知。
+async fn window_presence_state(
+    comp: &dyn CompositorComponent,
+    id: &agent_shell_core::types::WindowId,
+) -> WindowPresence {
+    match comp.window_presence(id).await {
+        Ok(Some(true)) => WindowPresence::Present,
+        Ok(Some(false)) => WindowPresence::Absent,
+        Ok(None) => {
+            WindowPresence::Unknown("backend has no authoritative window enumeration".to_string())
+        }
+        Err(err) => WindowPresence::Unknown(format!("presence readback failed: {err}")),
+    }
+}
+
+/// 刷新之后的单窗实时回读结果。
+///
+/// `Present(None)` 表示原始枚举确认目标存在但详情读取失败；`Unknown`
+/// 表示无法确认存在、缺席或详情（含预算耗尽），不能据此判缺席。
+enum LiveProbe {
+    Present(Option<Box<WindowInfo>>),
+    Absent,
+    Unknown,
+}
+
+/// 刷新收敛的单窗探针：原始枚举优先判缺席，其余情况再读详情。
+async fn probe_window_state(
+    comp: &dyn CompositorComponent,
+    id: &agent_shell_core::types::WindowId,
+) -> LiveProbe {
+    match window_presence_state(comp, id).await {
+        WindowPresence::Absent => LiveProbe::Absent,
+        WindowPresence::Present => match comp.get_window_info(id).await {
+            Ok(info) => LiveProbe::Present(Some(Box::new(info))),
+            Err(_) => LiveProbe::Present(None),
+        },
+        WindowPresence::Unknown(_) => match comp.get_window_info(id).await {
+            Ok(info) => LiveProbe::Present(Some(Box::new(info))),
+            Err(_) => LiveProbe::Unknown,
+        },
+    }
+}
+
+/// 关闭确认时目标的当前状态（区分真实缺席与读取失败）。
+enum WindowCloseState {
+    Absent,
+    Present,
+    Unknown(String),
+}
+
+/// 写操作经后端确认后的结果。
+enum WindowWriteOutcome {
+    Confirmed {
+        before: Box<WindowInfo>,
+        after: Box<WindowInfo>,
+    },
+    Closed {
+        before: Box<WindowInfo>,
+    },
+    Unchanged,
+}
+
+/// 只把本次写控制的字段从 `source` 叠加到 `existing`，其余字段保留真实刷新值。
+fn patch_controlled_fields(
+    existing: &mut WindowInfo,
+    fields: WindowWriteFields,
+    source: &WindowInfo,
+) {
+    match fields {
+        WindowWriteFields::Geometry => patch_window_geometry(existing, source),
+        WindowWriteFields::States => existing.states = source.states.clone(),
+        WindowWriteFields::Closed => {}
+    }
+}
+
+/// 回读覆盖层只改本次写操作控制的字段，其余字段保持真实刷新的值。
+fn patch_window_geometry(existing: &mut WindowInfo, after: &WindowInfo) {
+    existing.geometry = after.geometry;
+    if after.frame_geometry != Rect::default() {
+        existing.frame_geometry = after.frame_geometry;
+    }
+}
+
+/// 合成器写路径错误 → RPC 错误码。
+///
+/// C-043：能力缺失（`NotImplemented`）与参数语义不满足（`NotSupported`）
+/// 必须与「已执行但未生效」「无法确认」区分，不得都折叠成泛化的后端错误。
+fn map_window_backend_error(
+    e: agent_shell_core::error::AgentShellError,
+) -> (agent_shell_rpc::RpcErrorCode, String) {
+    use agent_shell_core::error::AgentShellError;
+    use agent_shell_rpc::RpcErrorCode;
+    match e {
+        AgentShellError::WindowNotFound(msg) => (RpcErrorCode::NotFound, msg),
+        AgentShellError::BackendUnavailable(msg) => (RpcErrorCode::BackendUnavailable, msg),
+        AgentShellError::NotImplemented(msg) => (RpcErrorCode::BackendUnavailable, msg),
+        AgentShellError::NotSupported(msg) => (RpcErrorCode::InvalidParams, msg),
+        AgentShellError::Permission(msg) => (RpcErrorCode::Denied, msg),
+        other => (RpcErrorCode::BackendError, other.to_string()),
+    }
+}
+
+/// 写后回读是否已达到请求语义（C-040）。
+///
+/// 回读与请求同属根坐标空间时，移动要求命中目标坐标；坐标基准不可比
+/// （KWin 5 写 frameGeometry 读 geometry、X11 内容坐标相对 frame）时不能
+/// 拿请求坐标判等，但必须观测到位置相对写前确有变化才能证明写生效。
+/// 缩放允许合成器钳制——命中请求尺寸或相关维度确有变化即视为已生效，
+/// 回填值取实际观测；最小化/还原要求目标状态到位。
+fn window_write_confirmed(
+    before: &WindowInfo,
+    after: &WindowInfo,
+    request: WindowWriteRequest,
+    verify_move: bool,
+) -> bool {
+    use agent_shell_rpc::WindowOpKind as K;
+    match request.op {
+        K::Move => {
+            let base = window_rect(before);
+            let rect = window_rect(after);
+            if verify_move {
+                rect.x == request.x && rect.y == request.y
+            } else {
+                rect.x != base.x || rect.y != base.y
+            }
+        }
+        K::Resize => {
+            let rect = window_rect(after);
+            let base = window_rect(before);
+            (rect.width == request.width && rect.height == request.height)
+                || rect.width != base.width
+                || rect.height != base.height
+        }
+        K::Minimize => after.states.contains(&WindowState::Minimized),
+        K::Restore => !after.states.contains(&WindowState::Minimized),
+        K::Close | K::Focus => true,
+    }
+}
+
+/// 回读窗口屏幕矩形：`frame_geometry` 优先，未知（default 全零）回退 `geometry`。
+fn window_rect(info: &WindowInfo) -> Rect {
+    if info.frame_geometry != Rect::default() {
+        info.frame_geometry
+    } else {
+        info.geometry
+    }
 }
 
 /// 当前会话的 DE 归类（与 core 检测同口径）。
@@ -1372,6 +2021,7 @@ mod tests {
             compositor_retry: AssemblyRetry::new(0),
             cache: Vec::new(),
             cached_at: None,
+            window_writes: Vec::new(),
             idle_timeout: Duration::from_secs(1),
             capture: None,
             input: None,
@@ -1398,6 +2048,9 @@ mod tests {
             ring: EventRing::default(),
             subscriptions: Vec::new(),
             window_op_budget: WINDOW_OP_BUDGET,
+            window_query_budget: WINDOW_QUERY_BUDGET,
+            window_write_confirm_window: WINDOW_WRITE_CONFIRM_WINDOW,
+            window_refresh_probe_budget: WINDOW_REFRESH_PROBE_BUDGET,
             input_budget: INPUT_COMMAND_BUDGET,
             a11y_query_budget: A11Y_QUERY_BUDGET,
             a11y_action_budget: A11Y_ACTION_BUDGET,
@@ -1599,6 +2252,72 @@ mod tests {
         }
     }
 
+    /// 脚本化写行为：可模拟同步落地、异步延迟提交、静默 no-op、钳制与慢后端。
+    #[derive(Default)]
+    struct FakeWriteBehavior {
+        ignore_move: bool,
+        ignore_resize: bool,
+        ignore_minimize: bool,
+        defer_close: bool,
+        clamped_resize: Option<(i32, i32)>,
+        /// 移动落地耗时（按真实时钟推进，不按读取次数）；None = 同步落地。
+        move_land_after: Option<Duration>,
+        /// 模拟回读坐标与请求不同基准（KWin 5 / X11）时的偏移。
+        move_offset: (i32, i32),
+        /// X11 形态：移动只改根坐标外框，客户区相对窗框的偏移保持不变。
+        move_updates_frame_only: bool,
+        /// 关闭实际生效耗时（应用异步处理）；None = 同步移除。
+        close_land_after: Option<Duration>,
+        write_delay: Duration,
+        fail_writes: Option<FakeWriteFailure>,
+        /// 单窗回读通道报错（模拟回读失败）。
+        fail_readbacks: bool,
+        /// 已发出关闭请求（用于模拟关闭后的列表读回失败）。
+        close_issued: bool,
+        /// 关闭后目标详情投影失败（仍存在于原始枚举，但列表与单窗投影读不到）。
+        close_omits_detail_projection: bool,
+        /// 已从详情投影剔除的窗口（仍在原始枚举中）。
+        projection_failed_ids: Vec<String>,
+        /// 关闭后单窗与列表两个读取通道都失败。
+        close_readback_fails: bool,
+        /// 原始枚举读取失败（关闭确认无法判断是否缺席）。
+        presence_fails: bool,
+        /// 后端没有独立于有损详情投影的原始枚举（`window_presence` 返回 None）。
+        presence_unavailable: bool,
+        /// 关闭后原始枚举读取挂起（模拟对端保持连接却不回复）。
+        presence_hang: bool,
+        /// 列表读取挂起（模拟后端保持连接却持续不回复冷查询）。
+        list_hang: bool,
+        /// 单窗详情读取延迟（模拟多个慢探针累计到总预算）。
+        info_delay: Option<Duration>,
+        /// 单窗详情读取挂起（列表成功但刷新探针不返回）。
+        info_hang: bool,
+        /// 模拟列表投影滞后：`list_windows` 返回这份旧快照，`get_window_info` 仍读实时窗口。
+        stale_list: Option<Vec<WindowInfo>>,
+        pending_move: Option<PendingMove>,
+        pending_close: Option<PendingClose>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FakeWriteFailure {
+        Other,
+        NotImplemented,
+        NotSupported,
+    }
+
+    struct PendingMove {
+        native_id: String,
+        x: i32,
+        y: i32,
+        frame_only: bool,
+        due: Instant,
+    }
+
+    struct PendingClose {
+        native_id: String,
+        due: Instant,
+    }
+
     /// 可改窗口集 / 可观测写操作 / 可声明能力的离线合成器。
     struct FakeCompositor {
         windows: std::sync::Mutex<Vec<WindowInfo>>,
@@ -1607,6 +2326,9 @@ mod tests {
         lazy: &'static [&'static str],
         name: &'static str,
         operations: std::sync::Mutex<Vec<String>>,
+        behavior: std::sync::Mutex<FakeWriteBehavior>,
+        list_calls: std::sync::atomic::AtomicUsize,
+        info_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeCompositor {
@@ -1626,6 +2348,9 @@ mod tests {
                 lazy: &["window_events", "workspace_events"],
                 name: "fake-compositor",
                 operations: std::sync::Mutex::new(Vec::new()),
+                behavior: std::sync::Mutex::new(FakeWriteBehavior::default()),
+                list_calls: std::sync::atomic::AtomicUsize::new(0),
+                info_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -1635,6 +2360,89 @@ mod tests {
 
         fn replace_windows(&self, windows: Vec<WindowInfo>) {
             *self.windows.lock().unwrap() = windows;
+        }
+
+        fn set_behavior(&self, configure: impl FnOnce(&mut FakeWriteBehavior)) {
+            configure(&mut self.behavior.lock().unwrap());
+        }
+
+        fn write_timing(&self) -> (Duration, Option<FakeWriteFailure>) {
+            let behavior = self.behavior.lock().unwrap();
+            (behavior.write_delay, behavior.fail_writes)
+        }
+
+        /// 延迟落地：按真实时钟到期才更新快照（与读取次数无关）。
+        fn advance_pending_move(&self) {
+            let ready = {
+                let mut behavior = self.behavior.lock().unwrap();
+                let due = behavior
+                    .pending_move
+                    .as_ref()
+                    .is_some_and(|pending| Instant::now() >= pending.due);
+                if due {
+                    behavior.pending_move.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(PendingMove {
+                native_id,
+                x,
+                y,
+                frame_only,
+                ..
+            }) = ready
+            {
+                let mut windows = self.windows.lock().unwrap();
+                if let Some(win) = windows.iter_mut().find(|w| w.id.native_id == native_id) {
+                    apply_fake_move(win, x, y, frame_only);
+                }
+            }
+        }
+
+        fn advance_pending_close(&self) {
+            let ready = {
+                let mut behavior = self.behavior.lock().unwrap();
+                let due = behavior
+                    .pending_close
+                    .as_ref()
+                    .is_some_and(|pending| Instant::now() >= pending.due);
+                if due {
+                    behavior.pending_close.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(PendingClose { native_id, .. }) = ready {
+                self.windows
+                    .lock()
+                    .unwrap()
+                    .retain(|w| w.id.native_id != native_id);
+            }
+        }
+    }
+
+    fn fake_write_failure(failure: FakeWriteFailure) -> agent_shell_core::error::AgentShellError {
+        use agent_shell_core::error::AgentShellError;
+        match failure {
+            FakeWriteFailure::Other => AgentShellError::Other("simulated write failure".into()),
+            FakeWriteFailure::NotImplemented => {
+                AgentShellError::NotImplemented("simulated unsupported capability".into())
+            }
+            FakeWriteFailure::NotSupported => {
+                AgentShellError::NotSupported("simulated unsupported parameters".into())
+            }
+        }
+    }
+
+    fn apply_fake_move(win: &mut WindowInfo, x: i32, y: i32, frame_only: bool) {
+        if win.frame_geometry != agent_shell_core::types::Rect::default() {
+            win.frame_geometry.x = x;
+            win.frame_geometry.y = y;
+        }
+        if !frame_only {
+            win.geometry.x = x;
+            win.geometry.y = y;
         }
     }
 
@@ -1668,7 +2476,38 @@ mod tests {
         }
 
         async fn list_windows(&self) -> agent_shell_core::error::Result<Vec<WindowInfo>> {
-            Ok(self.windows.lock().unwrap().clone())
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.advance_pending_move();
+            self.advance_pending_close();
+            if self.behavior.lock().unwrap().list_hang {
+                return std::future::pending::<agent_shell_core::error::Result<Vec<WindowInfo>>>()
+                    .await;
+            }
+            let (list_readback_fails, stale_list, omitted) = {
+                let behavior = self.behavior.lock().unwrap();
+                (
+                    behavior.fail_readbacks && behavior.close_issued,
+                    behavior.stale_list.clone(),
+                    behavior.projection_failed_ids.clone(),
+                )
+            };
+            if list_readback_fails {
+                return Err(agent_shell_core::error::AgentShellError::Other(
+                    "simulated list readback failure".into(),
+                ));
+            }
+            if let Some(stale) = stale_list {
+                return Ok(stale);
+            }
+            Ok(self
+                .windows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| !omitted.contains(&w.id.native_id))
+                .cloned()
+                .collect())
         }
 
         async fn get_active_window(&self) -> agent_shell_core::error::Result<Option<WindowInfo>> {
@@ -1690,6 +2529,39 @@ mod tests {
             y: i32,
         ) -> agent_shell_core::error::Result<()> {
             self.record("move", &format!("{}@{x},{y}", id.native_id));
+            let (delay, fail) = self.write_timing();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(failure) = fail {
+                return Err(fake_write_failure(failure));
+            }
+            let (ignore, land_after, offset, frame_only) = {
+                let behavior = self.behavior.lock().unwrap();
+                (
+                    behavior.ignore_move,
+                    behavior.move_land_after,
+                    behavior.move_offset,
+                    behavior.move_updates_frame_only,
+                )
+            };
+            if ignore {
+                return Ok(());
+            }
+            if let Some(delay) = land_after {
+                self.behavior.lock().unwrap().pending_move = Some(PendingMove {
+                    native_id: id.native_id.clone(),
+                    x: x + offset.0,
+                    y: y + offset.1,
+                    frame_only,
+                    due: Instant::now() + delay,
+                });
+                return Ok(());
+            }
+            let mut windows = self.windows.lock().unwrap();
+            if let Some(win) = windows.iter_mut().find(|w| w.id.native_id == id.native_id) {
+                apply_fake_move(win, x + offset.0, y + offset.1, frame_only);
+            }
             Ok(())
         }
 
@@ -1700,6 +2572,30 @@ mod tests {
             h: i32,
         ) -> agent_shell_core::error::Result<()> {
             self.record("resize", &format!("{}@{w}x{h}", id.native_id));
+            let (delay, fail) = self.write_timing();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(failure) = fail {
+                return Err(fake_write_failure(failure));
+            }
+            let (ignore, clamped) = {
+                let behavior = self.behavior.lock().unwrap();
+                (behavior.ignore_resize, behavior.clamped_resize)
+            };
+            if ignore {
+                return Ok(());
+            }
+            let (width, height) = clamped.unwrap_or((w, h));
+            let mut windows = self.windows.lock().unwrap();
+            if let Some(win) = windows.iter_mut().find(|w| w.id.native_id == id.native_id) {
+                win.geometry.width = width;
+                win.geometry.height = height;
+                if win.frame_geometry != agent_shell_core::types::Rect::default() {
+                    win.frame_geometry.width = width;
+                    win.frame_geometry.height = height;
+                }
+            }
             Ok(())
         }
 
@@ -1708,6 +2604,23 @@ mod tests {
             id: &agent_shell_core::types::WindowId,
         ) -> agent_shell_core::error::Result<()> {
             self.record("minimize", &id.native_id);
+            let (delay, fail) = self.write_timing();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(failure) = fail {
+                return Err(fake_write_failure(failure));
+            }
+            if self.behavior.lock().unwrap().ignore_minimize {
+                return Ok(());
+            }
+            let mut windows = self.windows.lock().unwrap();
+            if let Some(win) = windows.iter_mut().find(|w| w.id.native_id == id.native_id) {
+                win.states.retain(|state| {
+                    *state != WindowState::Minimized && *state != WindowState::Normal
+                });
+                win.states.insert(0, WindowState::Minimized);
+            }
             Ok(())
         }
 
@@ -1716,6 +2629,23 @@ mod tests {
             id: &agent_shell_core::types::WindowId,
         ) -> agent_shell_core::error::Result<()> {
             self.record("restore", &id.native_id);
+            let (delay, fail) = self.write_timing();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(failure) = fail {
+                return Err(fake_write_failure(failure));
+            }
+            if self.behavior.lock().unwrap().ignore_minimize {
+                return Ok(());
+            }
+            let mut windows = self.windows.lock().unwrap();
+            if let Some(win) = windows.iter_mut().find(|w| w.id.native_id == id.native_id) {
+                win.states.retain(|state| *state != WindowState::Minimized);
+                if win.states.is_empty() {
+                    win.states.push(WindowState::Normal);
+                }
+            }
             Ok(())
         }
 
@@ -1732,6 +2662,42 @@ mod tests {
             id: &agent_shell_core::types::WindowId,
         ) -> agent_shell_core::error::Result<()> {
             self.record("close", &id.native_id);
+            {
+                let mut behavior = self.behavior.lock().unwrap();
+                behavior.close_issued = true;
+                if behavior.close_omits_detail_projection {
+                    behavior.projection_failed_ids.push(id.native_id.clone());
+                }
+                if behavior.close_readback_fails {
+                    behavior.fail_readbacks = true;
+                    behavior.presence_fails = true;
+                }
+            }
+            let (delay, fail) = self.write_timing();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(failure) = fail {
+                return Err(fake_write_failure(failure));
+            }
+            let (defer, land_after) = {
+                let behavior = self.behavior.lock().unwrap();
+                (behavior.defer_close, behavior.close_land_after)
+            };
+            if defer {
+                return Ok(());
+            }
+            if let Some(delay) = land_after {
+                self.behavior.lock().unwrap().pending_close = Some(PendingClose {
+                    native_id: id.native_id.clone(),
+                    due: Instant::now() + delay,
+                });
+                return Ok(());
+            }
+            self.windows
+                .lock()
+                .unwrap()
+                .retain(|w| w.id.native_id != id.native_id);
             Ok(())
         }
 
@@ -1751,6 +2717,35 @@ mod tests {
             &self,
             id: &agent_shell_core::types::WindowId,
         ) -> agent_shell_core::error::Result<WindowInfo> {
+            self.info_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.advance_pending_move();
+            self.advance_pending_close();
+            let (fail_readbacks, omitted, delay, hang) = {
+                let behavior = self.behavior.lock().unwrap();
+                (
+                    behavior.fail_readbacks,
+                    behavior.projection_failed_ids.contains(&id.native_id),
+                    behavior.info_delay,
+                    behavior.info_hang,
+                )
+            };
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            if hang {
+                return std::future::pending::<agent_shell_core::error::Result<WindowInfo>>().await;
+            }
+            if fail_readbacks {
+                return Err(agent_shell_core::error::AgentShellError::Other(
+                    "simulated readback failure".into(),
+                ));
+            }
+            if omitted {
+                return Err(agent_shell_core::error::AgentShellError::WindowNotFound(
+                    id.native_id.clone(),
+                ));
+            }
             self.windows
                 .lock()
                 .unwrap()
@@ -1760,6 +2755,33 @@ mod tests {
                 .ok_or_else(|| {
                     agent_shell_core::error::AgentShellError::WindowNotFound(id.native_id.clone())
                 })
+        }
+
+        async fn window_presence(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<Option<bool>> {
+            self.advance_pending_move();
+            self.advance_pending_close();
+            if self.behavior.lock().unwrap().presence_hang {
+                return std::future::pending::<agent_shell_core::error::Result<Option<bool>>>()
+                    .await;
+            }
+            if self.behavior.lock().unwrap().presence_fails {
+                return Err(agent_shell_core::error::AgentShellError::Other(
+                    "simulated presence readback failure".into(),
+                ));
+            }
+            if self.behavior.lock().unwrap().presence_unavailable {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.windows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.id.native_id == id.native_id),
+            ))
         }
 
         async fn list_workspaces(&self) -> agent_shell_core::error::Result<Vec<WorkspaceInfo>> {
@@ -1808,6 +2830,14 @@ mod tests {
             agent_shell_core::types::DesktopEnvironment::KDE,
             event::EventSource::X11Generic,
         );
+    }
+
+    fn drain_events(sub: &mut event::EventSubscription) -> Vec<event::DesktopEvent> {
+        let mut events = Vec::new();
+        while let Some(evt) = sub.try_recv() {
+            events.push(evt);
+        }
+        events
     }
 
     #[tokio::test]
@@ -1922,6 +2952,1924 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn window_writes_confirm_and_read_back_within_cache_ttl() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+
+        let (wins, from_cache) = d.list_windows().await.expect("warm list");
+        assert!(!from_cache, "first list must hit the backend");
+        assert_eq!(
+            wins[0].geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            }
+        );
+
+        d.window_op("w-1", WindowOpKind::Move, 100, 100, 0, 0)
+            .await
+            .expect("move");
+        let (wins, from_cache) = d.list_windows().await.expect("list after move");
+        assert!(from_cache, "write must leave the cache warm");
+        assert_eq!(
+            wins[0].geometry,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(
+            wins[0].frame_geometry,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 800,
+                height: 600
+            },
+            "confirmed geometry must be visible through both fields"
+        );
+        assert_eq!(
+            d.window_info("w-1")
+                .await
+                .expect("info after move")
+                .geometry
+                .x,
+            100
+        );
+
+        d.window_op("w-1", WindowOpKind::Resize, 0, 0, 640, 480)
+            .await
+            .expect("resize");
+        let (wins, from_cache) = d.list_windows().await.expect("list after resize");
+        assert!(from_cache);
+        assert_eq!(
+            wins[0].geometry,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 640,
+                height: 480
+            }
+        );
+        assert_eq!(
+            wins[0].frame_geometry,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 640,
+                height: 480
+            }
+        );
+
+        d.window_op("w-1", WindowOpKind::Minimize, 0, 0, 0, 0)
+            .await
+            .expect("minimize");
+        let info = d.window_info("w-1").await.expect("info after minimize");
+        assert!(info.states.contains(&WindowState::Minimized));
+        assert!(!info.states.contains(&WindowState::Normal));
+
+        d.window_op("w-1", WindowOpKind::Restore, 0, 0, 0, 0)
+            .await
+            .expect("restore");
+        let info = d.window_info("w-1").await.expect("info after restore");
+        assert!(!info.states.contains(&WindowState::Minimized));
+        assert!(info.states.contains(&WindowState::Normal));
+
+        // 聚焦没有可回填的缓存字段，也不得破坏已有的几何/状态。
+        d.window_op("w-1", WindowOpKind::Focus, 0, 0, 0, 0)
+            .await
+            .expect("focus");
+        let info = d.window_info("w-1").await.expect("info after focus");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 100,
+                y: 100,
+                width: 640,
+                height: 480
+            }
+        );
+        assert!(info.states.contains(&WindowState::Normal));
+    }
+
+    #[tokio::test]
+    async fn move_ack_without_displacement_is_rejected() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| behavior.ignore_move = true);
+        d.window_write_confirm_window = Duration::from_millis(150);
+        d.list_windows().await.expect("warm list");
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Move, 100, 100, 0, 0)
+            .await
+            .expect_err("acknowledged move without displacement must fail");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not take effect"), "{msg}");
+        assert!(msg.contains("x=100"), "{msg}");
+        assert!(
+            d.window_writes.is_empty(),
+            "failed confirmation must not record an overlay"
+        );
+
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("info after rejected move");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(info.frame_geometry, info.geometry);
+    }
+
+    #[tokio::test]
+    async fn resize_backfill_uses_observed_clamped_geometry() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| behavior.clamped_resize = Some((300, 200)));
+        d.list_windows().await.expect("warm list");
+
+        d.window_op("w-1", WindowOpKind::Resize, 0, 0, 100, 100)
+            .await
+            .expect("clamped resize is a valid success");
+
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("info after clamped resize");
+        assert_eq!(info.geometry.width, 300, "observed clamped width");
+        assert_eq!(info.geometry.height, 200, "observed clamped height");
+        assert_eq!(info.frame_geometry.width, 300);
+        assert_eq!(info.frame_geometry.height, 200);
+    }
+
+    #[tokio::test]
+    async fn resize_ack_without_size_change_is_rejected() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| behavior.ignore_resize = true);
+        d.window_write_confirm_window = Duration::from_millis(150);
+        d.list_windows().await.expect("warm list");
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Resize, 0, 0, 640, 480)
+            .await
+            .expect_err("resize ack without size change must fail");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not take effect"), "{msg}");
+        assert!(d.window_writes.is_empty());
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("info after rejected resize");
+        assert_eq!(info.geometry.width, 800);
+        assert_eq!(info.geometry.height, 600);
+    }
+
+    #[tokio::test]
+    async fn delayed_move_lands_within_confirmation_window() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| {
+            behavior.move_land_after = Some(Duration::from_millis(300));
+        });
+        d.list_windows().await.expect("warm list");
+
+        let started = Instant::now();
+        d.window_op("w-1", WindowOpKind::Move, 320, 240, 0, 0)
+            .await
+            .expect("move must wait for the compositor to commit");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "confirmation must wait for the compositor's real landing delay, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "confirmation must return once the move lands, elapsed {:?}",
+            started.elapsed()
+        );
+        let reads = fake.info_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            reads >= 2,
+            "confirmation must retry until the move lands, got {reads} readbacks"
+        );
+
+        let (wins, from_cache) = d.list_windows().await.expect("immediate readback");
+        assert!(from_cache, "raw snapshot is still warm");
+        assert_eq!(
+            wins[0].geometry,
+            Rect {
+                x: 320,
+                y: 240,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(wins[0].frame_geometry, wins[0].geometry);
+    }
+
+    #[tokio::test]
+    async fn minimize_restore_ack_without_state_change_is_rejected() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| behavior.ignore_minimize = true);
+        d.window_write_confirm_window = Duration::from_millis(150);
+        d.list_windows().await.expect("warm list");
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Minimize, 0, 0, 0, 0)
+            .await
+            .expect_err("minimize ack without state change must fail");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not take effect"), "{msg}");
+        let info = d.window_info("w-1").await.expect("info");
+        assert!(!info.states.contains(&WindowState::Minimized));
+        assert!(d.window_writes.is_empty());
+
+        fake.set_behavior(|behavior| behavior.ignore_minimize = false);
+        d.window_op("w-1", WindowOpKind::Minimize, 0, 0, 0, 0)
+            .await
+            .expect("minimize");
+        fake.set_behavior(|behavior| behavior.ignore_minimize = true);
+        let (code, _) = d
+            .window_op("w-1", WindowOpKind::Restore, 0, 0, 0, 0)
+            .await
+            .expect_err("restore ack without state change must fail");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        let info = d.window_info("w-1").await.expect("info");
+        assert!(
+            info.states.contains(&WindowState::Minimized),
+            "the previously confirmed state must remain visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_backfill_survives_snapshot_ttl_boundary_without_extending_other_windows() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+
+        let (_, from_cache) = d.list_windows().await.expect("warm list");
+        assert!(!from_cache);
+        let snapshot_at = d.cached_at.expect("snapshot timestamp");
+
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move");
+        assert_eq!(
+            d.cached_at,
+            Some(snapshot_at),
+            "write must not refresh the real snapshot timestamp"
+        );
+
+        // 可控时钟：真实快照刚过 TTL，写后覆盖层仍新鲜。列表投影对目标仍
+        // 返回滞后值，而单窗实时回读已是写后值、其他窗口已有新值——用实时
+        // 回读判定列表滞后，两者按各自的真值返回。
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let mut moved_target = fake_window("w-1", "One");
+        moved_target.geometry = Rect {
+            x: 200,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        moved_target.frame_geometry = moved_target.geometry;
+        let mut stale_target = fake_window("w-1", "One");
+        stale_target.geometry = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        stale_target.frame_geometry = stale_target.geometry;
+        let mut moved_other = fake_window("w-2", "Two");
+        moved_other.geometry = Rect {
+            x: 50,
+            y: 60,
+            width: 800,
+            height: 600,
+        };
+        moved_other.frame_geometry = moved_other.geometry;
+        fake.replace_windows(vec![moved_target, moved_other.clone()]);
+        fake.set_behavior(|behavior| {
+            behavior.stale_list = Some(vec![stale_target, moved_other]);
+        });
+
+        let (wins, from_cache) = d.list_windows().await.expect("first read across TTL");
+        assert!(
+            !from_cache,
+            "expired snapshot must trigger a backend refresh"
+        );
+        let w1 = wins.iter().find(|w| w.id.native_id == "w-1").expect("w-1");
+        assert_eq!(
+            w1.geometry,
+            Rect {
+                x: 200,
+                y: 100,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(w1.frame_geometry, w1.geometry);
+        let w2 = wins.iter().find(|w| w.id.native_id == "w-2").expect("w-2");
+        assert_eq!(
+            w2.geometry,
+            Rect {
+                x: 50,
+                y: 60,
+                width: 800,
+                height: 600
+            },
+            "other windows must use the refreshed backend snapshot"
+        );
+        assert_eq!(
+            d.window_writes.len(),
+            1,
+            "live readback confirms the write is still in effect; overlay stays for repeat lag"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_overlay_does_not_resurrect_externally_closed_window_on_refresh() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move");
+
+        // 写后用户在桌面外部关闭了 w-1；下一次真实刷新观察到它已消失。
+        fake.replace_windows(vec![fake_window("w-2", "Two")]);
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+
+        let (wins, from_cache) = d
+            .list_windows()
+            .await
+            .expect("refresh after external close");
+        assert!(!from_cache);
+        assert_eq!(wins.len(), 1, "overlay must not resurrect closed window");
+        assert_eq!(wins[0].id.native_id, "w-2");
+        let (code, _) = d
+            .window_info("w-1")
+            .await
+            .expect_err("externally closed window must report NotFound");
+        assert_eq!(code, RpcErrorCode::NotFound);
+        let delivered = drain_events(&mut sub);
+        assert!(
+            delivered.iter().any(|e| matches!(
+                e,
+                event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+            )),
+            "real refresh still emits WindowClosed: {delivered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_overlay_preserves_updated_title_and_yields_to_external_move_on_refresh() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "Old Title")]));
+        install_fake_compositor(&mut d, &fake);
+
+        d.list_windows().await.expect("warm list");
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move");
+
+        // 场景 A：真实刷新带来外部更名，列表几何仍滞后于写前值，但单窗实时
+        // 回读已是写后位置——保留新标题，只由实时回读纠正控制字段。
+        let mut renamed_live = fake_window("w-1", "New Title");
+        renamed_live.geometry = Rect {
+            x: 200,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        renamed_live.frame_geometry = renamed_live.geometry;
+        let mut renamed_lagging = fake_window("w-1", "New Title");
+        renamed_lagging.geometry = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        renamed_lagging.frame_geometry = renamed_lagging.geometry;
+        fake.replace_windows(vec![renamed_live]);
+        fake.set_behavior(|behavior| {
+            behavior.stale_list = Some(vec![renamed_lagging]);
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+
+        let (wins, from_cache) = d.list_windows().await.expect("refresh after rename");
+        assert!(!from_cache);
+        assert_eq!(
+            wins[0].title, "New Title",
+            "geometry overlay must not clobber refreshed title"
+        );
+        assert_eq!(
+            wins[0].geometry,
+            Rect {
+                x: 200,
+                y: 100,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(
+            d.window_writes.len(),
+            1,
+            "live readback confirms the move; overlay stays for repeat lag"
+        );
+
+        // 场景 B：真实刷新观察到外部已把窗口移到第三个位置——以真实刷新为准，
+        // 不得读回陈旧移动结果。
+        let mut moved_externally = fake_window("w-1", "New Title 2");
+        moved_externally.geometry = Rect {
+            x: 500,
+            y: 400,
+            width: 800,
+            height: 600,
+        };
+        moved_externally.frame_geometry = moved_externally.geometry;
+        fake.replace_windows(vec![moved_externally]);
+        fake.set_behavior(|behavior| behavior.stale_list = None);
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+
+        let (wins, from_cache) = d.list_windows().await.expect("refresh after external move");
+        assert!(!from_cache);
+        assert_eq!(wins[0].title, "New Title 2");
+        assert_eq!(
+            wins[0].geometry,
+            Rect {
+                x: 500,
+                y: 400,
+                width: 800,
+                height: 600
+            },
+            "stale move overlay must yield to newer geometry from real refresh"
+        );
+        assert!(
+            d.window_writes.is_empty(),
+            "superseded overlay must be dropped on refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_overlay_yields_to_external_move_back_to_pre_write_position() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+
+        let (wins, _) = d.list_windows().await.expect("warm list");
+        let origin = wins[0].geometry;
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move away");
+
+        // A→B→A：外部把窗口移回写前位置，第一条真实刷新观察到的正是 A。
+        // 写前值不能当作滞后的充分条件——实时回读也是 A，必须让位给刷新。
+        fake.replace_windows(vec![fake_window("w-1", "One")]);
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let (wins, from_cache) = d.list_windows().await.expect("refresh after move back");
+        assert!(!from_cache);
+        assert_eq!(
+            wins[0].geometry, origin,
+            "external move back to pre-write position must not be overwritten by stale overlay"
+        );
+        assert!(
+            d.window_writes.is_empty(),
+            "move-back must drop the overlay instead of reporting the old target"
+        );
+        let info = d.window_info("w-1").await.expect("info after move back");
+        assert_eq!(info.geometry, origin);
+    }
+
+    #[tokio::test]
+    async fn non_comparable_move_requires_observed_change_and_rejects_noop_or_readback_failure() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        // X11 形态：客户区坐标相对窗框，移动整个窗框时客户区偏移不变，
+        // 只有外框的根坐标变化。
+        let mut window = fake_window("w-1", "One");
+        window.geometry = Rect {
+            x: 12,
+            y: 34,
+            width: 800,
+            height: 600,
+        };
+        window.frame_geometry = Rect {
+            x: 0,
+            y: 0,
+            width: 824,
+            height: 634,
+        };
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![window]));
+        install_fake_compositor(&mut d, &fake);
+        d.set_acceptance_move_readback_comparable(false);
+        d.window_write_confirm_window = Duration::from_millis(150);
+        fake.set_behavior(|behavior| {
+            behavior.move_updates_frame_only = true;
+            behavior.move_offset = (12, 34);
+        });
+        d.list_windows().await.expect("warm list");
+
+        // 1. 窗框已移动且客户区偏移不变：根坐标外框发生变化即成功，回填
+        // 实际观测到的外框根坐标（含偏移），不把请求坐标当结果。
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("moved frame with unchanged client offset must succeed");
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("readback after frame move");
+        assert_eq!(
+            info.frame_geometry,
+            Rect {
+                x: 212,
+                y: 134,
+                width: 824,
+                height: 634
+            },
+            "must backfill observed root frame coordinates, not requested ones"
+        );
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 12,
+                y: 34,
+                width: 800,
+                height: 600
+            },
+            "client offset inside the frame stays unchanged"
+        );
+
+        // 2. 窗框与客户区都未动（静默 no-op）：必须拒绝，不得误报成功。
+        fake.set_behavior(|behavior| {
+            behavior.move_offset = (0, 0);
+            behavior.ignore_move = true;
+        });
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Move, 400, 300, 0, 0)
+            .await
+            .expect_err("non-comparable no-op must be rejected");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not take effect"), "{msg}");
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("still at previous position");
+        assert_eq!(info.frame_geometry.x, 212);
+        assert_eq!(info.frame_geometry.y, 134);
+        assert_eq!(info.geometry.x, 12);
+        assert_eq!(info.geometry.y, 34);
+
+        // 3. 不可比后端全部回读失败：无法确认落点——必须报错，不得返回 Ok(Unchanged)。
+        fake.set_behavior(|behavior| {
+            behavior.ignore_move = false;
+            behavior.fail_readbacks = true;
+        });
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Move, 500, 400, 0, 0)
+            .await
+            .expect_err("all readbacks failing must not succeed");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(
+            msg.contains("could not be confirmed") && msg.contains("readback failed"),
+            "must distinguish readback failure from confirmed no-op: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_op_distinguishes_capability_gap_parameter_error_and_unconfirmed_write() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        d.window_write_confirm_window = Duration::from_millis(150);
+        d.list_windows().await.expect("warm list");
+
+        // 能力缺失（NotImplemented）→ BackendUnavailable，不与参数错误或执行未生效混同。
+        fake.set_behavior(|behavior| {
+            behavior.fail_writes = Some(FakeWriteFailure::NotImplemented);
+        });
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Resize, 0, 0, 640, 480)
+            .await
+            .expect_err("capability gap");
+        assert_eq!(code, RpcErrorCode::BackendUnavailable);
+        assert!(msg.contains("unsupported capability"), "{msg}");
+
+        // 参数语义不满足（NotSupported）→ InvalidParams。
+        fake.set_behavior(|behavior| {
+            behavior.fail_writes = Some(FakeWriteFailure::NotSupported);
+        });
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Resize, 0, 0, 640, 480)
+            .await
+            .expect_err("parameter semantic gap");
+        assert_eq!(code, RpcErrorCode::InvalidParams);
+        assert!(msg.contains("unsupported parameters"), "{msg}");
+
+        // 回读失败（无法确认）→ BackendError 且消息标明 could not be confirmed。
+        fake.set_behavior(|behavior| {
+            behavior.fail_writes = None;
+            behavior.fail_readbacks = true;
+        });
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Move, 100, 100, 0, 0)
+            .await
+            .expect_err("readback failure");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("could not be confirmed"), "{msg}");
+        assert!(!msg.contains("did not take effect"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn cold_write_does_not_extend_other_windows_snapshot_age() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        assert_eq!(d.windows_cached(), None);
+
+        d.window_op("w-1", WindowOpKind::Move, 320, 240, 0, 0)
+            .await
+            .expect("move on cold cache");
+        assert_eq!(
+            d.cached_at, None,
+            "cold write must not fabricate a snapshot timestamp"
+        );
+        assert_eq!(d.windows_cached(), None);
+
+        let mut moved_other = fake_window("w-2", "Two");
+        moved_other.geometry = Rect {
+            x: 50,
+            y: 60,
+            width: 800,
+            height: 600,
+        };
+        moved_other.frame_geometry = moved_other.geometry;
+        let mut moved_target = fake_window("w-1", "One");
+        moved_target.geometry = Rect {
+            x: 320,
+            y: 240,
+            width: 800,
+            height: 600,
+        };
+        moved_target.frame_geometry = moved_target.geometry;
+        // 列表投影对目标仍返回写前快照；单窗实时回读已是写后值。
+        fake.replace_windows(vec![moved_target, moved_other.clone()]);
+        fake.set_behavior(|behavior| {
+            behavior.stale_list = Some(vec![fake_window("w-1", "One"), moved_other]);
+        });
+
+        let (wins, from_cache) = d.list_windows().await.expect("first read after cold write");
+        assert!(!from_cache, "cold snapshot must still query the backend");
+        let w1 = wins.iter().find(|w| w.id.native_id == "w-1").expect("w-1");
+        assert_eq!(
+            w1.geometry,
+            Rect {
+                x: 320,
+                y: 240,
+                width: 800,
+                height: 600
+            },
+            "live readback must correct a lagging list snapshot"
+        );
+        let w2 = wins.iter().find(|w| w.id.native_id == "w-2").expect("w-2");
+        assert_eq!(
+            w2.geometry,
+            Rect {
+                x: 50,
+                y: 60,
+                width: 800,
+                height: 600
+            },
+            "other windows must not be frozen at the write time"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_not_effective_yet_keeps_window_visible_and_reports_error() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        // 关闭请求已应答但应用尚未处理：后端仍报告窗口存在。
+        fake.set_behavior(|behavior| behavior.defer_close = true);
+        d.window_write_confirm_window = Duration::from_millis(150);
+
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect_err("close that has not landed must not report success");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not take effect"), "{msg}");
+        assert!(msg.contains("still present"), "{msg}");
+        assert!(
+            d.window_writes.is_empty(),
+            "unconfirmed close must not hide the window"
+        );
+
+        let (wins, from_cache) = d
+            .list_windows()
+            .await
+            .expect("list after unconfirmed close");
+        assert!(from_cache);
+        assert_eq!(wins.len(), 2, "window must remain visible: {wins:?}");
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("unclosed window must still be readable");
+        assert_eq!(info.id.native_id, "w-1");
+        assert!(drain_events(&mut sub).is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_presence_hang_times_out_without_overlay_and_next_rpc_returns() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| {
+            behavior.defer_close = true;
+            behavior.presence_hang = true;
+        });
+        d.window_op_budget = Duration::from_millis(150);
+        d.window_write_confirm_window = Duration::from_secs(1);
+
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        let started = Instant::now();
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect_err("close confirmation hang must hit the command budget");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not complete within"), "{msg}");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "command budget must fire while presence read hangs, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            d.window_writes.is_empty(),
+            "a timed-out close must not write a hidden overlay"
+        );
+
+        let info = tokio::time::timeout(Duration::from_millis(500), d.window_info("w-1"))
+            .await
+            .expect("next RPC must still return")
+            .expect("timed-out close must leave the window readable");
+        assert_eq!(info.id.native_id, "w-1");
+        let (wins, from_cache) = d.list_windows().await.expect("list after timeout");
+        assert!(from_cache);
+        assert_eq!(wins.len(), 2, "window must remain visible: {wins:?}");
+        assert!(drain_events(&mut sub).is_empty());
+
+        fake.set_behavior(|behavior| {
+            behavior.presence_hang = false;
+            behavior.defer_close = false;
+        });
+        d.window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect("close after recovery");
+        let (wins, _) = d.list_windows().await.expect("list after recovery");
+        assert!(
+            wins.iter().all(|w| w.id.native_id != "w-1"),
+            "recovered presence must confirm the close: {wins:?}"
+        );
+    }
+
+    /// 后端对冷窗口列表查询不回复时：查询按预算返回 BackendError、不写缓存；
+    /// 后续独立 RPC 仍能返回；后端恢复后冷查询重新可读。
+    #[tokio::test]
+    async fn cold_list_hang_times_out_without_cache_and_recovers() {
+        use agent_shell_rpc::RpcErrorCode;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| behavior.list_hang = true);
+        d.window_query_budget = Duration::from_millis(150);
+        assert!(d.cached_at.is_none(), "freshly installed backend is cold");
+
+        let started = Instant::now();
+        let (code, msg) = d
+            .list_windows()
+            .await
+            .expect_err("cold query must hit the query budget when the backend hangs");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not complete within"), "{msg}");
+        assert!(msg.contains("windows.list"), "{msg}");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "query budget must fire while the backend hangs, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            d.cached_at.is_none(),
+            "timed-out query must not write the window cache"
+        );
+        assert_eq!(d.windows_cached(), None);
+
+        // 后续独立 RPC 不依赖窗口列表，仍须返回。
+        let workspaces = tokio::time::timeout(Duration::from_millis(500), d.list_workspaces())
+            .await
+            .expect("next RPC must still return")
+            .expect("workspaces");
+        assert_eq!(workspaces.len(), 2);
+
+        // 冷 info 走同一列表查询，也须在预算内返回而不是卡住。
+        let info_started = Instant::now();
+        let (code, msg) = d
+            .window_info("w-1")
+            .await
+            .expect_err("cold info must also hit the query budget");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not complete within"), "{msg}");
+        assert!(
+            info_started.elapsed() < Duration::from_millis(800),
+            "cold info must return within the query budget, elapsed {:?}",
+            info_started.elapsed()
+        );
+
+        // 后端恢复后，冷查询读到目标，info 随即返回该窗口。
+        fake.set_behavior(|behavior| behavior.list_hang = false);
+        let (wins, from_cache) = d.list_windows().await.expect("recovered cold list");
+        assert!(!from_cache, "timed-out query must not leave a warm cache");
+        assert!(
+            wins.iter().any(|w| w.id.native_id == "w-1"),
+            "recovered list must contain the target: {wins:?}"
+        );
+        let info = d.window_info("w-1").await.expect("recovered info");
+        assert_eq!(info.id.native_id, "w-1");
+    }
+
+    #[tokio::test]
+    async fn confirmed_close_hides_window_immediately_and_emits_closed_once_on_refresh() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        // 应用在 300ms 后处理完关闭请求（旧 150ms 窗口会误判为失败）。
+        fake.set_behavior(|behavior| {
+            behavior.close_land_after = Some(Duration::from_millis(300));
+        });
+
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+        assert_eq!(d.ring.snapshot().len(), 2);
+
+        let started = Instant::now();
+        d.window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect("close");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "close must wait for the backend to actually remove the window, elapsed {:?}",
+            started.elapsed()
+        );
+        assert!(
+            drain_events(&mut sub).is_empty(),
+            "close write itself must not publish"
+        );
+        assert_eq!(d.ring.snapshot().len(), 2);
+
+        let (wins, from_cache) = d.list_windows().await.expect("list after close");
+        assert!(
+            from_cache,
+            "close must hide the window without waiting for TTL"
+        );
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].id.native_id, "w-2");
+        assert_eq!(d.windows_cached(), Some(1));
+        let (code, _) = d.window_info("w-1").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::NotFound);
+        assert!(drain_events(&mut sub).is_empty());
+        assert_eq!(d.ring.snapshot().len(), 2);
+
+        // 真实刷新确认窗口已不在后端，按快照差分发出一次 WindowClosed。
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let (wins, from_cache) = d.list_windows().await.expect("refresh after backend close");
+        assert!(!from_cache);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].id.native_id, "w-2");
+
+        let delivered = drain_events(&mut sub);
+        let closed: Vec<_> = delivered
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+                )
+            })
+            .collect();
+        assert_eq!(
+            closed.len(),
+            1,
+            "subscriber sees exactly one closed: {delivered:?}"
+        );
+        assert_eq!(delivered.len(), 1, "no extra events: {delivered:?}");
+
+        let replayed = d.replay_events(&event::EventFilter::all()).await;
+        let replayed_closed = replayed
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+                )
+            })
+            .count();
+        assert_eq!(replayed_closed, 1, "replay sees exactly one WindowClosed");
+        assert!(
+            d.ring
+                .snapshot()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+                    )
+                })
+                .count()
+                == 1,
+            "replay refresh must not duplicate the closed event"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_readback_failure_is_not_reported_as_closed() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        // 关闭后原始枚举与详情/列表两个读取通道都失败：无法确认是否缺席。
+        fake.set_behavior(|behavior| behavior.close_readback_fails = true);
+        d.window_write_confirm_window = Duration::from_millis(150);
+        d.list_windows().await.expect("warm list");
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect_err("unverifiable close must not report success");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(
+            msg.contains("could not be confirmed") && msg.contains("readback failed"),
+            "{msg}"
+        );
+        assert!(d.window_writes.is_empty());
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("window must not be reported as closed");
+        assert_eq!(info.id.native_id, "w-1");
+    }
+
+    #[tokio::test]
+    async fn close_detail_projection_failure_does_not_report_closed() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        // 原始枚举仍含 w-1、应用尚未关闭它，但逐窗投影失败：列表会漏掉
+        // 目标，单窗投影查不到（旧实现会把它误判成 WindowNotFound/已关闭）。
+        fake.set_behavior(|behavior| {
+            behavior.defer_close = true;
+            behavior.close_omits_detail_projection = true;
+        });
+        d.window_write_confirm_window = Duration::from_millis(150);
+
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect_err("detail projection failure must not be reported as closed");
+        assert!(
+            matches!(
+                fake.get_window_info(&agent_shell_core::types::WindowId {
+                    native_id: "w-1".into(),
+                    de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+                })
+                .await,
+                Err(agent_shell_core::error::AgentShellError::WindowNotFound(_))
+            ),
+            "fixture must reproduce the projected-lookup WindowNotFound"
+        );
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not take effect"), "{msg}");
+        assert!(msg.contains("still present"), "{msg}");
+        assert!(d.window_writes.is_empty());
+        let (wins, from_cache) = d.list_windows().await.expect("list after failed close");
+        assert!(from_cache, "warm cache must remain the readback source");
+        assert_eq!(wins.len(), 2);
+        assert!(wins.iter().any(|w| w.id.native_id == "w-1"));
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("still-open window must not be hidden");
+        assert_eq!(info.id.native_id, "w-1");
+        assert!(drain_events(&mut sub).is_empty());
+    }
+
+    /// 后端原始枚举返回 `None`（未知）且目标仍存活时：不得把关闭确认成功，
+    /// 也不得写隐藏覆盖层或隐藏窗口。
+    #[tokio::test]
+    async fn none_presence_live_target_does_not_confirm_close_or_hide_window() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        // KWin X11 枚举无效/缺失形态：window_presence 返回 None（Unknown），
+        // 关闭请求已应答但目标仍存活。
+        fake.set_behavior(|behavior| {
+            behavior.defer_close = true;
+            behavior.presence_unavailable = true;
+        });
+        d.window_write_confirm_window = Duration::from_millis(150);
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect_err("unknown presence must not confirm close");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("still present"), "{msg}");
+        assert!(
+            d.window_writes.is_empty(),
+            "unknown presence must not write a hidden close overlay"
+        );
+        let (wins, from_cache) = d.list_windows().await.expect("list after failed close");
+        assert!(from_cache);
+        assert_eq!(wins.len(), 2, "window must stay visible: {wins:?}");
+        assert!(drain_events(&mut sub).is_empty());
+    }
+
+    /// 无权威原始枚举的 `Ok(None)` 后端：详情投影漏项不能让关闭确认记成
+    /// 已关闭或写入隐藏覆盖层。
+    #[tokio::test]
+    async fn none_presence_close_omission_is_not_recorded_as_closed() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        // Wayland 投影形态：关闭请求已发、应用未关闭，详情投影漏掉目标，
+        // 后端又没有独立原始枚举可权威回答缺席。
+        fake.set_behavior(|behavior| {
+            behavior.defer_close = true;
+            behavior.presence_unavailable = true;
+            behavior.close_omits_detail_projection = true;
+        });
+        d.window_write_confirm_window = Duration::from_millis(150);
+
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect_err("omitted detail without authoritative absence must not confirm close");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(
+            msg.contains("could not be confirmed") && msg.contains("readback failed"),
+            "unconfirmable omission must not be reported as a landed close: {msg}"
+        );
+        assert!(
+            d.window_writes.is_empty(),
+            "no authoritative absence means no close overlay"
+        );
+        let (wins, from_cache) = d.list_windows().await.expect("list after failed close");
+        assert!(from_cache);
+        assert_eq!(wins.len(), 2, "window must stay visible: {wins:?}");
+        let info = d.window_info("w-1").await.expect("window stays readable");
+        assert_eq!(info.id.native_id, "w-1");
+        assert!(
+            drain_events(&mut sub).is_empty(),
+            "failed close confirmation must not emit a close event"
+        );
+    }
+
+    /// 无权威原始枚举时，刷新探针的详情漏项不能被当成缺席：刷新条目保留，
+    /// 不发错误关闭差分；无法确认滞后时以刷新观察为准，丢弃写后覆盖层。
+    #[tokio::test]
+    async fn none_presence_refresh_omission_does_not_delete_window_or_emit_closed() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move");
+
+        // 刷新列表仍是写前几何；后端没有权威枚举，详情投影漏掉目标。
+        // 旧实现把 WindowNotFound 当缺席，会删掉条目并发 WindowClosed。
+        fake.set_behavior(|behavior| {
+            behavior.presence_unavailable = true;
+            behavior.stale_list = Some(vec![fake_window("w-1", "One"), fake_window("w-2", "Two")]);
+            behavior.projection_failed_ids.push("w-1".into());
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+
+        let (wins, from_cache) = d.list_windows().await.expect("refresh with omitted detail");
+        assert!(!from_cache);
+        let w1 = wins
+            .iter()
+            .find(|w| w.id.native_id == "w-1")
+            .expect("omitted detail must not delete the refreshed entry");
+        assert_eq!(
+            w1.geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            },
+            "an unconfirmed probe must follow the refresh observation"
+        );
+        assert_eq!(wins.len(), 2);
+        assert!(
+            d.window_writes.is_empty(),
+            "an unconfirmed overlay must be dropped on refresh"
+        );
+        let events = drain_events(&mut sub);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+            )),
+            "no authoritative absence means no close diff: {events:?}"
+        );
+    }
+
+    /// 真实缺席正例：后端原始枚举明确回答 `Some(false)` 时关闭仍可确认，
+    /// 并由真实刷新发出一次 `WindowClosed`。
+    #[tokio::test]
+    async fn authoritative_absence_confirms_close_and_emits_closed_on_refresh() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect("authoritative absence confirms close");
+        assert_eq!(d.window_writes.len(), 1);
+        let (wins, from_cache) = d.list_windows().await.expect("cache after close");
+        assert!(from_cache);
+        assert_eq!(wins.len(), 1);
+        assert_eq!(wins[0].id.native_id, "w-2");
+        let (code, _) = d
+            .window_info("w-1")
+            .await
+            .expect_err("closed window hidden");
+        assert_eq!(code, RpcErrorCode::NotFound);
+        assert!(
+            drain_events(&mut sub).is_empty(),
+            "close write waits for the real refresh diff"
+        );
+
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let (wins, from_cache) = d
+            .list_windows()
+            .await
+            .expect("refresh after authoritative close");
+        assert!(!from_cache);
+        assert_eq!(wins.len(), 1);
+        let events = drain_events(&mut sub);
+        let closed = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+                )
+            })
+            .count();
+        assert_eq!(closed, 1, "authoritative close emits once: {events:?}");
+    }
+
+    /// 列表成功但探针挂住：刷新必须在总预算内返回可完成的快照。无法确认
+    /// 时以刷新观察为准，不把写后几何留在读回视图，也不让挂死的详情读取
+    /// 堵住后续连接。
+    #[tokio::test]
+    async fn refresh_probe_hang_returns_refresh_snapshot_within_budget() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Move, 300, 220, 0, 0)
+            .await
+            .expect("move");
+        fake.set_behavior(|behavior| {
+            behavior.info_hang = true;
+            behavior.stale_list = Some(vec![fake_window("w-1", "One"), fake_window("w-2", "Two")]);
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        d.window_refresh_probe_budget = Duration::from_millis(80);
+
+        let started = Instant::now();
+        let (wins, from_cache) = tokio::time::timeout(Duration::from_secs(2), d.list_windows())
+            .await
+            .expect("hanging probe must not block the query past its budget")
+            .expect("list still returns the completed snapshot");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "refresh must stop waiting at the probe budget, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(70),
+            "must wait up to the probe budget before giving up, elapsed {elapsed:?}"
+        );
+        assert!(!from_cache);
+        let w1 = wins.iter().find(|w| w.id.native_id == "w-1").expect("w-1");
+        assert_eq!(
+            w1.geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            },
+            "an unconfirmed probe must follow the refresh observation"
+        );
+        assert_eq!(wins.len(), 2);
+        assert!(
+            d.window_writes.is_empty(),
+            "an unconfirmed write overlay must be dropped on refresh"
+        );
+        assert!(drain_events(&mut sub).is_empty());
+        let (_, cached) = d.list_windows().await.expect("next list");
+        assert!(cached, "completed snapshot must remain as the warm cache");
+    }
+
+    /// 多个慢探针共用总截止时间：累计到预算后跳过剩余探针；已证实滞后的
+    /// 目标保留写后值，未确认的目标以刷新观察为准，不把未确认项当成缺席。
+    #[tokio::test]
+    async fn refresh_probe_budget_caps_cumulative_slow_probes() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+            fake_window("w-3", "Three"),
+            fake_window("w-4", "Four"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 4);
+
+        let ids = ["w-1", "w-2", "w-3", "w-4"];
+        for (index, id) in ids.iter().enumerate() {
+            d.window_op(id, WindowOpKind::Move, 100 * (index as i32 + 1), 50, 0, 0)
+                .await
+                .expect("move");
+        }
+        assert_eq!(d.window_writes.len(), 4);
+
+        fake.set_behavior(|behavior| {
+            behavior.info_delay = Some(Duration::from_millis(80));
+            behavior.stale_list = Some(vec![
+                fake_window("w-1", "One"),
+                fake_window("w-2", "Two"),
+                fake_window("w-3", "Three"),
+                fake_window("w-4", "Four"),
+            ]);
+        });
+        let info_calls_before = fake.info_calls.load(std::sync::atomic::Ordering::SeqCst);
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        d.window_refresh_probe_budget = Duration::from_millis(120);
+
+        let started = Instant::now();
+        let (wins, from_cache) = tokio::time::timeout(Duration::from_secs(2), d.list_windows())
+            .await
+            .expect("slow probes must share one total budget")
+            .expect("list succeeds");
+        let elapsed = started.elapsed();
+        assert!(!from_cache);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "four 80ms probes must stop at the shared 120ms budget, elapsed {elapsed:?}"
+        );
+        let info_calls =
+            fake.info_calls.load(std::sync::atomic::Ordering::SeqCst) - info_calls_before;
+        assert!(
+            info_calls < 4,
+            "probes must be skipped once the total budget expires, ran {info_calls}"
+        );
+        assert_eq!(
+            wins.len(),
+            4,
+            "completed snapshot keeps every window: {wins:?}"
+        );
+        let kept: Vec<&str> = d
+            .window_writes
+            .iter()
+            .map(|write| write.native_id.as_str())
+            .collect();
+        assert!(
+            kept.len() < ids.len(),
+            "the shared budget must stop confirming every window: {kept:?}"
+        );
+        for (index, id) in ids.iter().enumerate() {
+            let w = wins.iter().find(|w| w.id.native_id == *id).expect("window");
+            if kept.contains(&id) {
+                assert_eq!(
+                    w.geometry,
+                    Rect {
+                        x: 100 * (index as i32 + 1),
+                        y: 50,
+                        width: 800,
+                        height: 600
+                    },
+                    "{id} has a confirmed live readback and keeps the post-write geometry"
+                );
+            } else {
+                assert_eq!(
+                    w.geometry,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 800,
+                        height: 600
+                    },
+                    "{id} is unconfirmed and follows the refresh observation"
+                );
+            }
+        }
+        assert_eq!(d.window_writes.len(), kept.len());
+        assert!(drain_events(&mut sub).is_empty());
+    }
+
+    /// 真实刷新缺目标且探针未知：以刷新观察为准，`list` 与 `info` 都不得
+    /// 用旧写后值把目标补回；快照、事件差分与覆盖层 TTL 仍与读回分离。
+    #[tokio::test]
+    async fn unconfirmed_missing_target_follows_refresh_in_list_and_info() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move");
+        // 写后目标被外部关闭：真实刷新列表已无目标，探针也读不到。
+        fake.replace_windows(vec![fake_window("w-2", "Two")]);
+        fake.set_behavior(|behavior| {
+            behavior.presence_unavailable = true;
+            behavior.info_hang = true;
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        d.window_refresh_probe_budget = Duration::from_millis(80);
+
+        let (wins, from_cache) = d.list_windows().await.expect("refresh with unknown probe");
+        assert!(!from_cache);
+        assert!(
+            wins.iter().all(|w| w.id.native_id != "w-1"),
+            "list must follow the refresh and drop the missing target: {wins:?}"
+        );
+        let (code, _) = d
+            .window_info("w-1")
+            .await
+            .expect_err("info must follow the refresh and report the missing target");
+        assert_eq!(code, RpcErrorCode::NotFound);
+        assert_eq!(d.cache.len(), 1, "observed snapshot keeps only w-2");
+        assert!(
+            d.cache.iter().all(|w| w.id.native_id != "w-1"),
+            "closed target must not be resurrected in the snapshot"
+        );
+        assert!(
+            d.window_writes.is_empty(),
+            "an unconfirmed overlay must be dropped when refresh lacks the target"
+        );
+        let events = drain_events(&mut sub);
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                event::DesktopEvent::WindowOpened { info, .. } if info.id.native_id == "w-1"
+            )),
+            "must not emit WindowOpened for a missing target: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+                ))
+                .count(),
+            1,
+            "the real refresh still emits exactly one WindowClosed: {events:?}"
+        );
+        let (wins, from_cache) = d.list_windows().await.expect("next list");
+        assert!(from_cache, "completed snapshot remains warm");
+        assert!(wins.iter().all(|w| w.id.native_id != "w-1"));
+    }
+
+    /// 外部把窗口移回写前位置（A→B→A）且探针未知：刷新确实观察到 A 时
+    /// 以刷新为准，`list` 与 `info` 都不得用覆盖层报回 B。
+    #[tokio::test]
+    async fn unconfirmed_move_back_to_pre_write_position_follows_refresh_in_list_and_info() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Move, 200, 100, 0, 0)
+            .await
+            .expect("move away");
+        let original = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        // 外部把窗口移回写前位置；刷新观察到 A，但探针未知。
+        fake.replace_windows(vec![fake_window("w-1", "One"), fake_window("w-2", "Two")]);
+        fake.set_behavior(|behavior| {
+            behavior.presence_unavailable = true;
+            behavior.info_hang = true;
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        d.window_refresh_probe_budget = Duration::from_millis(80);
+
+        let (wins, from_cache) = d.list_windows().await.expect("refresh after move back");
+        assert!(!from_cache);
+        assert_eq!(
+            wins.iter()
+                .find(|w| w.id.native_id == "w-1")
+                .expect("w-1")
+                .geometry,
+            original,
+            "list must report the refreshed A instead of the stale target B"
+        );
+        let info = d.window_info("w-1").await.expect("info after move back");
+        assert_eq!(
+            info.geometry, original,
+            "info must report the refreshed A instead of the stale target B"
+        );
+        assert_eq!(
+            d.cache
+                .iter()
+                .find(|w| w.id.native_id == "w-1")
+                .expect("observed w-1")
+                .geometry,
+            original,
+            "observed snapshot keeps the refreshed geometry"
+        );
+        assert!(
+            d.window_writes.is_empty(),
+            "an unconfirmed overlay must yield to the refresh observation"
+        );
+        assert!(
+            drain_events(&mut sub).is_empty(),
+            "move back observed by refresh must not emit open or close events"
+        );
+    }
+
+    /// 已确认关闭后刷新仍报告目标且探针未知：无法证实列表滞后，以刷新为准，
+    /// `list` 与 `info` 都不得继续用关闭覆盖层隐藏刷新观察到的目标。
+    #[tokio::test]
+    async fn confirmed_close_overlay_yields_to_unconfirmed_refresh_in_list_and_info() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect("close");
+        assert_eq!(d.window_writes.len(), 1);
+        let confirmed_at = d.window_writes[0].confirmed_at;
+        fake.set_behavior(|behavior| {
+            behavior.presence_unavailable = true;
+            behavior.info_hang = true;
+            behavior.stale_list = Some(vec![fake_window("w-1", "One"), fake_window("w-2", "Two")]);
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        d.window_refresh_probe_budget = Duration::from_millis(80);
+
+        let (wins, from_cache) = d.list_windows().await.expect("lagging refresh");
+        assert!(!from_cache);
+        assert_eq!(d.cache.len(), 2, "snapshot keeps the observed lagging list");
+        assert!(
+            d.cached_at.expect("snapshot timestamp") >= confirmed_at,
+            "refresh has reset cached_at past the write confirmation"
+        );
+        // 覆盖层在上面的断言后被丢弃；刷新观察成为读回依据。
+        let target = wins
+            .iter()
+            .find(|w| w.id.native_id == "w-1")
+            .expect("unconfirmed close must yield to the refresh observation");
+        assert_eq!(target.id.native_id, "w-1");
+        assert_eq!(wins.len(), 2, "both refreshed windows must remain visible");
+        let info = d
+            .window_info("w-1")
+            .await
+            .expect("info must follow the unconfirmed refresh observation");
+        assert_eq!(info.id.native_id, "w-1");
+        assert_eq!(d.windows_cached(), Some(2));
+        assert!(
+            d.window_writes.is_empty(),
+            "an unconfirmed close overlay must be dropped on refresh"
+        );
+        assert!(
+            drain_events(&mut sub).is_empty(),
+            "a refresh with unchanged membership must not emit open/close"
+        );
+    }
+
+    /// 已确认关闭后遇到仍含目标的滞后列表，但原始枚举证实目标缺席：
+    /// 这是证实滞后，关闭覆盖层保留并压住读回视图，刷新只发一次关闭差分。
+    #[tokio::test]
+    async fn confirmed_close_overlay_hides_lagging_refresh_when_presence_confirms_absence() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![
+            fake_window("w-1", "One"),
+            fake_window("w-2", "Two"),
+        ]));
+        install_fake_compositor(&mut d, &fake);
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 2);
+
+        d.window_op("w-1", WindowOpKind::Close, 0, 0, 0, 0)
+            .await
+            .expect("close");
+        assert_eq!(d.window_writes.len(), 1);
+        // 列表投影仍含已关闭的 w-1；原始枚举已不含它，证明列表滞后。
+        fake.set_behavior(|behavior| {
+            behavior.stale_list = Some(vec![fake_window("w-1", "One"), fake_window("w-2", "Two")]);
+        });
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+
+        let (wins, from_cache) = d.list_windows().await.expect("lagging refresh");
+        assert!(!from_cache);
+        assert_eq!(
+            wins.len(),
+            1,
+            "confirmed absence must let the close overlay cover the lagging list"
+        );
+        assert_eq!(wins[0].id.native_id, "w-2");
+        let (code, _) = d
+            .window_info("w-1")
+            .await
+            .expect_err("closed target must stay hidden");
+        assert_eq!(code, RpcErrorCode::NotFound);
+        assert_eq!(
+            d.window_writes.len(),
+            1,
+            "the confirmed close overlay stays"
+        );
+        assert!(
+            drain_events(&mut sub).iter().any(|e| matches!(
+                e,
+                event::DesktopEvent::WindowClosed { id, .. } if id.native_id == "w-1"
+            )),
+            "the real refresh emits the close diff once"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_window_is_visible_from_overlay_and_emits_opened_once_on_refresh() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+
+        let mut sub = d.hub.subscribe(event::EventFilter::all());
+        d.list_windows().await.expect("warm list");
+        assert_eq!(drain_events(&mut sub).len(), 1);
+        assert_eq!(d.ring.snapshot().len(), 1);
+
+        // 快照建立后 w-2 才出现；写后立即可见，但不得提前发布 WindowOpened。
+        fake.replace_windows(vec![fake_window("w-1", "One"), fake_window("w-2", "Two")]);
+        d.window_op("w-2", WindowOpKind::Move, 10, 20, 0, 0)
+            .await
+            .expect("move late window");
+        let (wins, from_cache) = d.list_windows().await.expect("list after late write");
+        assert!(from_cache);
+        assert_eq!(wins.len(), 2);
+        let w2 = wins.iter().find(|w| w.id.native_id == "w-2").expect("w-2");
+        assert_eq!(
+            w2.geometry,
+            Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(d.windows_cached(), Some(2));
+        assert!(
+            drain_events(&mut sub).is_empty(),
+            "no premature WindowOpened from the overlay"
+        );
+        assert_eq!(d.ring.snapshot().len(), 1);
+
+        // 真实刷新观察到 w-2 后才发出一次 WindowOpened。
+        d.cached_at = Some(Instant::now() - CACHE_TTL - Duration::from_millis(1));
+        let (wins, from_cache) = d.list_windows().await.expect("refresh");
+        assert!(!from_cache);
+        assert_eq!(wins.len(), 2);
+        let delivered = drain_events(&mut sub);
+        let opened: Vec<_> = delivered
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    event::DesktopEvent::WindowOpened { info, .. } if info.id.native_id == "w-2"
+                )
+            })
+            .collect();
+        assert_eq!(
+            opened.len(),
+            1,
+            "subscriber sees exactly one opened: {delivered:?}"
+        );
+        assert_eq!(delivered.len(), 1, "no extra events: {delivered:?}");
+
+        let replayed = d.replay_events(&event::EventFilter::all()).await;
+        assert_eq!(
+            replayed
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        event::DesktopEvent::WindowOpened { info, .. }
+                            if info.id.native_id == "w-2"
+                    )
+                })
+                .count(),
+            1,
+            "replay sees exactly one WindowOpened"
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_error_and_timeout_do_not_record_overlay() {
+        use agent_shell_rpc::{RpcErrorCode, WindowOpKind};
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![fake_window("w-1", "One")]));
+        install_fake_compositor(&mut d, &fake);
+        d.list_windows().await.expect("warm list");
+
+        fake.set_behavior(|behavior| behavior.fail_writes = Some(FakeWriteFailure::Other));
+        let (code, _) = d
+            .window_op("w-1", WindowOpKind::Move, 100, 100, 0, 0)
+            .await
+            .expect_err("backend error");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(d.window_writes.is_empty());
+        let info = d.window_info("w-1").await.expect("readback after error");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            }
+        );
+
+        fake.set_behavior(|behavior| {
+            behavior.fail_writes = None;
+            behavior.write_delay = Duration::from_millis(200);
+        });
+        d.window_op_budget = Duration::from_millis(50);
+        let (code, msg) = d
+            .window_op("w-1", WindowOpKind::Move, 120, 120, 0, 0)
+            .await
+            .expect_err("timeout");
+        assert_eq!(code, RpcErrorCode::BackendError);
+        assert!(msg.contains("did not complete"), "{msg}");
+        assert!(d.window_writes.is_empty());
+        let info = d.window_info("w-1").await.expect("readback after timeout");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_write_with_backpressured_subscriber_returns_within_budget() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let windows = (0..6)
+            .map(|index| fake_window(&format!("w-{index}"), "W"))
+            .collect();
+        let fake = std::sync::Arc::new(FakeCompositor::new(windows));
+        install_fake_compositor(&mut d, &fake);
+        fake.set_behavior(|behavior| behavior.write_delay = Duration::from_millis(40));
+        d.window_op_budget = Duration::from_secs(2);
+
+        // 无原生流兜底、冷缓存、订阅通道已满：旧实现会在写成功后逐条 await
+        // publish，每个事件最多等 250ms，叠加后拖住写回包和后续请求。
+        d.hub = EventHub::with_capacity(1);
+        let sub = d.hub.subscribe(event::EventFilter::all());
+        d.hub
+            .publish(event::DesktopEvent::WindowClosed {
+                id: agent_shell_core::types::WindowId {
+                    native_id: "filler".into(),
+                    de_type: agent_shell_core::types::DesktopEnvironment::KDE,
+                },
+                source: event::EventSource::X11Generic,
+                occurred_at: Instant::now(),
+            })
+            .await;
+
+        let started = Instant::now();
+        d.window_op("w-0", WindowOpKind::Move, 30, 40, 0, 0)
+            .await
+            .expect("write must return without waiting for event backpressure");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "write path awaited out-of-budget event delivery: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            d.ring.snapshot().is_empty(),
+            "window write must not synthesize refresh diff events"
+        );
+
+        let next = Instant::now();
+        d.window_op("w-1", WindowOpKind::Focus, 0, 0, 0, 0)
+            .await
+            .expect("next request must run");
+        assert!(
+            next.elapsed() < Duration::from_millis(400),
+            "next request was blocked by subscriber backpressure: {:?}",
+            next.elapsed()
+        );
+
+        d.hub.unsubscribe(sub.id());
+        let info = d
+            .window_info("w-0")
+            .await
+            .expect("readback after slow write");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 30,
+                y: 40,
+                width: 800,
+                height: 600
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn move_leaves_unknown_frame_geometry_unset() {
+        use agent_shell_rpc::WindowOpKind;
+        let (mut d, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        let mut win = fake_window("w-1", "One");
+        win.frame_geometry = Rect::default();
+        let fake = std::sync::Arc::new(FakeCompositor::new(vec![win]));
+        install_fake_compositor(&mut d, &fake);
+        d.list_windows().await.expect("warm list");
+
+        d.window_op("w-1", WindowOpKind::Move, 50, 60, 0, 0)
+            .await
+            .expect("move");
+        let info = d.window_info("w-1").await.expect("info");
+        assert_eq!(
+            info.geometry,
+            Rect {
+                x: 50,
+                y: 60,
+                width: 800,
+                height: 600
+            }
+        );
+        assert_eq!(
+            info.frame_geometry,
+            Rect::default(),
+            "unknown frame geometry must stay unknown"
+        );
     }
 
     #[tokio::test]

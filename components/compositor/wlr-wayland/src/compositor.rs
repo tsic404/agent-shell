@@ -15,7 +15,7 @@ use parking_lot::Mutex as SyncMutex;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1::{
     Event as WsHandleEvent, ExtWorkspaceHandleV1,
 };
@@ -26,7 +26,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_h
     Event as ToplevelEvent, State as ToplevelState, ZwlrForeignToplevelHandleV1,
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
-    Event as MgrEvent, ZwlrForeignToplevelManagerV1,
+    Event as MgrEvent, ZwlrForeignToplevelManagerV1, EVT_TOPLEVEL_OPCODE,
 };
 
 use agent_shell_core::component::{
@@ -164,6 +164,10 @@ impl Dispatch<WlSeat, ()> for WlrState {
 
 // foreign-toplevel manager 事件：toplevel (new) / finished
 impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for WlrState {
+    event_created_child!(WlrState, ZwlrForeignToplevelManagerV1, [
+        EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+
     fn event(
         state: &mut Self,
         _mgr: &ZwlrForeignToplevelManagerV1,
@@ -327,8 +331,14 @@ pub struct WlrWaylandCompositor {
     /// foreign-toplevel / ext-workspace 事件派发状态（共享缓存）。
     state: WlrState,
     /// 事件派发队列（roundtrip 用）。
-    queue: SyncMutex<wayland_client::EventQueue<WlrState>>,
+    queue: Arc<SyncMutex<wayland_client::EventQueue<WlrState>>>,
+    /// 同一 wlr 事件通道的在途阻塞任务上限：roundtrip 无法从外部取消，超时
+    /// 返回后任务仍持有队列锁；固定槽位限制在途与积压，耗尽时直接拒绝。
+    blocking_permits: Arc<tokio::sync::Semaphore>,
 }
+
+/// 同一 wlr 事件通道允许同时在途的阻塞任务数（与 KWin X11 通道同口径）。
+const WLR_BLOCKING_LIMIT: usize = 4;
 
 impl std::fmt::Debug for WlrWaylandCompositor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -432,7 +442,8 @@ impl WlrWaylandCompositor {
             display_server: ds,
             bindings,
             state,
-            queue: SyncMutex::new(queue),
+            queue: Arc::new(SyncMutex::new(queue)),
+            blocking_permits: Arc::new(tokio::sync::Semaphore::new(WLR_BLOCKING_LIMIT)),
         })
     }
 
@@ -531,15 +542,34 @@ impl WlrWaylandCompositor {
     // ───────────────────────── 内部辅助 ─────────────────────────
 
     /// 刷新事件缓存（roundtrip 收集最新的 toplevel/workspace 事件）。
-    fn refresh(&self) -> Result<()> {
-        let mut queue = self.queue.lock();
+    ///
+    /// 对端保持连接却不回复时 roundtrip 会一直阻塞，必须移出 async worker，
+    /// 让调用方的命令预算能抢占并释放 daemon 状态锁。
+    async fn refresh(&self) -> Result<()> {
+        let permit = Arc::clone(&self.blocking_permits)
+            .try_acquire_owned()
+            .map_err(|_| {
+                AgentShellError::BackendUnavailable(format!(
+                    "wlr blocking channel already has {WLR_BLOCKING_LIMIT} tasks in flight; \
+                     refusing to queue another"
+                ))
+            })?;
+        let queue = Arc::clone(&self.queue);
         // WlrState 全 Arc 字段，clone 为浅拷贝——roundtrip 事件写入
         // 共享缓存，组件方的 self.state 与队列方的 clone 指向同一份。
         let mut st = self.state.clone();
-        queue.roundtrip(&mut st).map_err(|e| {
-            AgentShellError::BackendUnavailable(format!("wlr refresh roundtrip: {e}"))
-        })?;
-        Ok(())
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut queue = queue.lock();
+            queue.roundtrip(&mut st).map_err(|e| {
+                AgentShellError::BackendUnavailable(format!("wlr refresh roundtrip: {e}"))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            AgentShellError::Other(format!("wlr refresh blocking task join: {e}").into())
+        })?
     }
 
     /// foreign-toplevel 是否可用。
@@ -642,7 +672,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-        self.refresh()?;
+        self.refresh().await?;
         let snapshot = self.state.snapshot();
         Ok(snapshot
             .iter()
@@ -652,7 +682,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn get_active_window(&self) -> Result<Option<WindowInfo>> {
-        self.refresh()?;
+        self.refresh().await?;
         let snapshot = self.state.snapshot();
         Ok(snapshot
             .iter()
@@ -661,7 +691,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn focus_window(&self, id: &WindowId) -> Result<()> {
-        self.refresh()?;
+        self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
@@ -697,7 +727,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn minimize_window(&self, id: &WindowId) -> Result<()> {
-        self.refresh()?;
+        self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
@@ -710,7 +740,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn unminimize_window(&self, id: &WindowId) -> Result<()> {
-        self.refresh()?;
+        self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
@@ -723,7 +753,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn maximize_window(&self, id: &WindowId) -> Result<()> {
-        self.refresh()?;
+        self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
@@ -736,7 +766,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn close_window(&self, id: &WindowId) -> Result<()> {
-        self.refresh()?;
+        self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
@@ -755,7 +785,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
-        self.refresh()?;
+        self.refresh().await?;
         let snapshot = self.state.snapshot();
         snapshot
             .iter()
@@ -764,8 +794,21 @@ impl CompositorComponent for WlrWaylandCompositor {
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
     }
 
+    /// foreign-toplevel 原始缓存是否仍含目标。
+    ///
+    /// 先 roundtrip 一次以收到关闭后的 `closed` 事件：缓存可能仍留着已关闭
+    /// 的旧条目。foreign-toplevel 未绑定时没有任何窗口枚举通道，返回 `None`
+    /// 交由调用方按未知处理，不能把空缓存当成缺席。
+    async fn window_presence(&self, id: &WindowId) -> Result<Option<bool>> {
+        if !self.has_foreign_toplevel() {
+            return Ok(None);
+        }
+        self.refresh().await?;
+        Ok(Some(self.state.find_handle(&id.native_id).is_some()))
+    }
+
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.refresh()?;
+        self.refresh().await?;
         let cache = self.state.workspaces.lock();
         let out: Vec<WorkspaceInfo> = cache
             .iter()
@@ -1027,23 +1070,13 @@ mod tests {
         assert!(!caps.virtual_desktops);
         assert!(!caps.effects_control);
     }
-    /// 极简执行器：这些 future 只做同步 socket 往返，无计时器。
+    /// 这些用例需要 Tokio 运行时承载 `spawn_blocking` 的 roundtrip。
     fn block_on<F: Future>(future: F) -> F::Output {
-        use std::sync::Arc;
-        use std::task::{Context, Poll, Wake, Waker};
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut cx) {
-                Poll::Ready(value) => return value,
-                Poll::Pending => std::thread::yield_now(),
-            }
-        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(future)
     }
 
     #[test]
@@ -1158,5 +1191,394 @@ mod tests {
             let stream = comp.subscribe().await.expect("subscribe builds stream");
             assert!(stream.next_event().await.is_none());
         });
+    }
+
+    fn wl_msg(object: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let size = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&object.to_le_bytes());
+        out.extend_from_slice(&((size << 16) | u32::from(opcode)).to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn wl_string(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(s.len() as u32 + 1).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn wl_array(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// 只公布 `zwlr_foreign_toplevel_manager_v1` 的假合成器：绑定时发出一个
+    /// toplevel，收到 handle `close` 请求后发 `closed`。
+    struct ToplevelFakeServer {
+        registry_id: Option<u32>,
+        manager_id: Option<u32>,
+        handle_id: u32,
+        announced: bool,
+        closed_sent: bool,
+    }
+
+    impl ToplevelFakeServer {
+        fn new() -> Self {
+            Self {
+                registry_id: None,
+                manager_id: None,
+                handle_id: 0xFF00_0000,
+                announced: false,
+                closed_sent: false,
+            }
+        }
+
+        fn handle(&mut self, object: u32, opcode: u16, body: &[u8], out: &mut Vec<u8>) {
+            if object == 1 {
+                match opcode {
+                    // wl_display.sync
+                    0 => {
+                        let callback = u32::from_le_bytes(body[0..4].try_into().expect("cb id"));
+                        if !self.announced {
+                            if let Some(manager) = self.manager_id {
+                                out.extend_from_slice(&wl_msg(
+                                    manager,
+                                    0,
+                                    &self.handle_id.to_le_bytes(),
+                                ));
+                                out.extend_from_slice(&wl_msg(
+                                    self.handle_id,
+                                    0,
+                                    &wl_string("Terminal"),
+                                ));
+                                out.extend_from_slice(&wl_msg(
+                                    self.handle_id,
+                                    1,
+                                    &wl_string("foot"),
+                                ));
+                                out.extend_from_slice(&wl_msg(self.handle_id, 4, &wl_array(&[])));
+                                out.extend_from_slice(&wl_msg(self.handle_id, 5, &[]));
+                                self.announced = true;
+                            }
+                        }
+                        out.extend_from_slice(&wl_msg(callback, 0, &1u32.to_le_bytes()));
+                        out.extend_from_slice(&wl_msg(1, 1, &callback.to_le_bytes()));
+                    }
+                    // wl_display.get_registry
+                    1 => {
+                        let registry =
+                            u32::from_le_bytes(body[0..4].try_into().expect("registry id"));
+                        self.registry_id = Some(registry);
+                        let mut global = Vec::new();
+                        global.extend_from_slice(&1u32.to_le_bytes());
+                        global.extend_from_slice(&wl_string("zwlr_foreign_toplevel_manager_v1"));
+                        global.extend_from_slice(&3u32.to_le_bytes());
+                        out.extend_from_slice(&wl_msg(registry, 0, &global));
+                    }
+                    _ => {}
+                }
+            } else if Some(object) == self.registry_id && opcode == 0 {
+                // wl_registry.bind(name, interface, version, new_id)
+                let rest = &body[4..];
+                let len = u32::from_le_bytes(rest[0..4].try_into().expect("iface len")) as usize;
+                let iface = std::str::from_utf8(&rest[4..4 + len - 1]).unwrap_or("");
+                let padded = (len + 3) & !3;
+                let new_id = u32::from_le_bytes(
+                    rest[4 + padded + 4..4 + padded + 8]
+                        .try_into()
+                        .expect("new id"),
+                );
+                if iface == "zwlr_foreign_toplevel_manager_v1" {
+                    self.manager_id = Some(new_id);
+                }
+            } else if object == self.handle_id && opcode == 5 && !self.closed_sent {
+                // handle.close → closed
+                out.extend_from_slice(&wl_msg(self.handle_id, 6, &[]));
+                self.closed_sent = true;
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeToplevelControl {
+        fail: std::sync::atomic::AtomicBool,
+        pause: std::sync::atomic::AtomicBool,
+    }
+
+    impl FakeToplevelControl {
+        fn fail(&self) {
+            self.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn pause(&self) {
+            self.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn resume(&self) {
+            self.pause.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn spawn_fake_toplevel_server() -> (std::os::unix::net::UnixStream, Arc<FakeToplevelControl>) {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let control = Arc::new(FakeToplevelControl::default());
+        let server_control = Arc::clone(&control);
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone"));
+            let mut writer = server;
+            let mut state = ToplevelFakeServer::new();
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("word"));
+                let size = (word >> 16) as usize;
+                let opcode = (word & 0xffff) as u16;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if server_control
+                    .fail
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                while server_control
+                    .pause
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                if server_control
+                    .fail
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                let mut out = Vec::new();
+                state.handle(object, opcode, &body, &mut out);
+                if !out.is_empty() && writer.write_all(&out).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+        (client, control)
+    }
+
+    fn toplevel_compositor() -> (WlrWaylandCompositor, Arc<FakeToplevelControl>) {
+        let (socket, control) = spawn_fake_toplevel_server();
+        let conn = wayland_client::Connection::from_socket(socket).expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        let comp = WlrWaylandCompositor::connect_with(ds).expect("assemble compositor");
+        assert!(
+            comp.bindings().foreign_toplevel.is_some(),
+            "foreign-toplevel must bind"
+        );
+        (comp, control)
+    }
+
+    #[test]
+    fn bound_foreign_toplevel_presence_tracks_close_list_and_info() {
+        block_on(async {
+            let (comp, _control) = toplevel_compositor();
+            let windows = comp.list_windows().await.expect("list");
+            assert_eq!(windows.len(), 1, "{windows:?}");
+            let target = windows[0].id.clone();
+
+            assert_eq!(
+                comp.window_presence(&target).await.expect("presence"),
+                Some(true)
+            );
+            comp.close_window(&target).await.expect("close");
+            assert_eq!(
+                comp.window_presence(&target).await.expect("presence"),
+                Some(false),
+                "closed toplevel must leave the raw foreign-toplevel cache"
+            );
+            assert!(
+                comp.list_windows().await.expect("list").is_empty(),
+                "list must not contain the closed target"
+            );
+            assert!(
+                matches!(
+                    comp.get_window_info(&target).await,
+                    Err(AgentShellError::WindowNotFound(_))
+                ),
+                "info must not contain the closed target"
+            );
+        });
+    }
+
+    #[test]
+    fn unbound_foreign_toplevel_presence_is_unknown_and_read_failure_errors() {
+        block_on(async {
+            let comp = bare_compositor();
+            let id = WindowId {
+                native_id: "wl_toplevel@1".into(),
+                de_type: DesktopEnvironment::WLRWayland,
+            };
+            assert_eq!(
+                comp.window_presence(&id).await.expect("unbound presence"),
+                None,
+                "no enumeration channel must not confirm absence"
+            );
+
+            let (comp, fail) = toplevel_compositor();
+            let windows = comp.list_windows().await.expect("list");
+            let target = windows[0].id.clone();
+            fail.fail();
+            assert!(
+                comp.window_presence(&target).await.is_err(),
+                "refresh read failure must not confirm absence"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn paused_foreign_toplevel_presence_does_not_block_worker_and_recovers() {
+        use std::future::Future as _;
+        use std::task::{Context, Wake, Waker};
+        use std::time::{Duration, Instant};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+
+        let (comp, control) = toplevel_compositor();
+        let windows = comp.list_windows().await.expect("list");
+        let target = windows[0].id.clone();
+        comp.close_window(&target)
+            .await
+            .expect("close request sent");
+
+        control.pause();
+        let resume_control = Arc::clone(&control);
+        let resume = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            resume_control.resume();
+        });
+
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut presence = std::pin::pin!(comp.window_presence(&target));
+        let started = Instant::now();
+        let first_poll = presence.as_mut().poll(&mut cx);
+        let poll_elapsed = started.elapsed();
+        control.resume();
+        resume.join().expect("resume fake server");
+
+        assert!(
+            first_poll.is_pending(),
+            "window_presence must offload the blocking wlr roundtrip"
+        );
+        assert!(
+            poll_elapsed < Duration::from_millis(120),
+            "polling window_presence must not block the worker, elapsed {poll_elapsed:?}"
+        );
+
+        let recovered = tokio::time::timeout(Duration::from_secs(3), presence)
+            .await
+            .expect("presence after resume must return")
+            .expect("presence after resume");
+        assert_eq!(
+            recovered,
+            Some(false),
+            "close sent before pause must be applied on resume"
+        );
+    }
+
+    /// 后端持续不回复时连续冷查询超时不能累计阻塞任务：同一 wlr 事件通道
+    /// 只放行固定数量在途任务，槽位由阻塞任务自身持有到返回；其余请求立即
+    /// 拒绝而不是排队。恢复后旧任务结束并释放槽位，冷查询必须继续成功。
+    #[tokio::test]
+    async fn repeated_wlr_query_timeouts_bound_in_flight_work_and_recover() {
+        use std::time::{Duration, Instant};
+
+        let (comp, control) = toplevel_compositor();
+        assert_eq!(
+            comp.list_windows().await.expect("warm list").len(),
+            1,
+            "fake server exposes one toplevel"
+        );
+
+        control.pause();
+        let attempts = WLR_BLOCKING_LIMIT + 8;
+        let mut stalled = 0usize;
+        let mut rejected = 0usize;
+        let mut unexpected = Vec::new();
+        let started = Instant::now();
+        for _ in 0..attempts {
+            match tokio::time::timeout(Duration::from_millis(60), comp.list_windows()).await {
+                Err(_) => stalled += 1,
+                Ok(Err(AgentShellError::BackendUnavailable(message))) => {
+                    assert!(
+                        message.contains("wlr blocking channel"),
+                        "over-limit request must fail fast with the channel bound: {message}"
+                    );
+                    rejected += 1;
+                }
+                Ok(other) => unexpected.push(format!("{other:?}")),
+            }
+        }
+        let elapsed = started.elapsed();
+        control.resume();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut recovered = None;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), comp.list_windows()).await {
+                Ok(Ok(wins)) => {
+                    recovered = Some(wins.len());
+                    break;
+                }
+                Ok(Err(AgentShellError::BackendUnavailable(_))) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(Err(other)) => unexpected.push(format!("recovery: {other}")),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+
+        assert!(
+            unexpected.is_empty(),
+            "only bounded in-flight tasks may stall; others must reject fast: {unexpected:?}"
+        );
+        assert_eq!(
+            stalled, WLR_BLOCKING_LIMIT,
+            "repeated timeouts must not accumulate beyond the in-flight bound"
+        );
+        assert_eq!(
+            rejected,
+            attempts - WLR_BLOCKING_LIMIT,
+            "over-limit requests must be refused instead of queued"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "refusing over-limit work must be immediate, elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            recovered,
+            Some(1),
+            "after the backend recovers, cold list must succeed"
+        );
     }
 }

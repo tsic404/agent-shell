@@ -1730,6 +1730,349 @@ mod tests {
         b_task.abort();
     }
 
+    /// 刷新收敛探针夹具：列表与写操作正常，探针阶段单窗详情挂起。
+    struct HungProbeCompositor {
+        windows: StdMutex<Vec<agent_shell_core::types::WindowInfo>>,
+        stale_windows: StdMutex<Option<Vec<agent_shell_core::types::WindowInfo>>>,
+        hang_info: AtomicBool,
+        blocking_presence: AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl HungProbeCompositor {
+        fn new() -> Self {
+            Self {
+                windows: StdMutex::new(vec![hung_window()]),
+                stale_windows: StdMutex::new(None),
+                hang_info: AtomicBool::new(false),
+                blocking_presence: AtomicBool::new(false),
+                entered: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl agent_shell_core::component::DesktopComponent for HungProbeCompositor {
+        fn name(&self) -> &'static str {
+            "hung-probe"
+        }
+
+        fn component_type(&self) -> agent_shell_core::component::ComponentType {
+            agent_shell_core::component::ComponentType::Compositor
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        async fn health(&self) -> agent_shell_core::component::ComponentHealth {
+            agent_shell_core::component::ComponentHealth::Healthy
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl agent_shell_core::component::CompositorComponent for HungProbeCompositor {
+        fn capabilities(&self) -> agent_shell_core::component::BackendCapabilities {
+            agent_shell_core::component::BackendCapabilities::default()
+        }
+
+        async fn list_windows(
+            &self,
+        ) -> agent_shell_core::error::Result<Vec<agent_shell_core::types::WindowInfo>> {
+            if let Some(stale) = self.stale_windows.lock().unwrap().clone() {
+                return Ok(stale);
+            }
+            Ok(self.windows.lock().unwrap().clone())
+        }
+
+        async fn get_active_window(
+            &self,
+        ) -> agent_shell_core::error::Result<Option<agent_shell_core::types::WindowInfo>> {
+            Ok(None)
+        }
+
+        async fn focus_window(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn move_window(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+            x: i32,
+            y: i32,
+        ) -> agent_shell_core::error::Result<()> {
+            let mut windows = self.windows.lock().unwrap();
+            if let Some(window) = windows.iter_mut().find(|w| w.id.native_id == id.native_id) {
+                window.geometry.x = x;
+                window.geometry.y = y;
+                window.frame_geometry.x = x;
+                window.frame_geometry.y = y;
+            }
+            Ok(())
+        }
+
+        async fn resize_window(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+            _w: i32,
+            _h: i32,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn minimize_window(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn unminimize_window(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn maximize_window(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn close_window(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn set_window_geometry(
+            &self,
+            _id: &agent_shell_core::types::WindowId,
+            _geo: agent_shell_core::types::Rect,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn get_window_info(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<agent_shell_core::types::WindowInfo> {
+            if self.hang_info.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                return std::future::pending::<
+                    agent_shell_core::error::Result<agent_shell_core::types::WindowInfo>,
+                >()
+                .await;
+            }
+            self.windows
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|w| w.id.native_id == id.native_id)
+                .cloned()
+                .ok_or_else(|| {
+                    agent_shell_core::error::AgentShellError::WindowNotFound(id.native_id.clone())
+                })
+        }
+
+        async fn window_presence(
+            &self,
+            id: &agent_shell_core::types::WindowId,
+        ) -> agent_shell_core::error::Result<Option<bool>> {
+            if self.blocking_presence.load(Ordering::SeqCst) {
+                self.entered.notify_one();
+                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(700)))
+                    .await
+                    .expect("blocking presence probe");
+            }
+            Ok(Some(
+                self.windows
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.id.native_id == id.native_id),
+            ))
+        }
+
+        async fn list_workspaces(
+            &self,
+        ) -> agent_shell_core::error::Result<Vec<agent_shell_core::types::WorkspaceInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn activate_workspace(
+            &self,
+            _id: &agent_shell_core::types::WorkspaceId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn move_window_to_workspace(
+            &self,
+            _wid: &agent_shell_core::types::WindowId,
+            _ws: &agent_shell_core::types::WorkspaceId,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+
+        async fn list_monitors(
+            &self,
+        ) -> agent_shell_core::error::Result<Vec<agent_shell_core::types::MonitorInfo>> {
+            Ok(Vec::new())
+        }
+
+        async fn subscribe(
+            &self,
+        ) -> agent_shell_core::error::Result<Box<dyn agent_shell_core::event::EventStream>>
+        {
+            Err(agent_shell_core::error::AgentShellError::NotImplemented(
+                "fixture has no event stream".into(),
+            ))
+        }
+    }
+
+    /// 刷新探针挂住不得占住 daemon 串行化槽位：A 的 windows.list 在总预算内
+    /// 返回已完成的快照，B 的后续连接随即命中同一份热缓存并立即应答。
+    #[tokio::test]
+    async fn hung_refresh_probe_does_not_block_later_requests() {
+        let (mut daemon, _sandbox) = TestDaemon::start(Duration::from_secs(1)).await.into_parts();
+        daemon.window_refresh_probe_budget = Duration::from_millis(80);
+        let comp = Arc::new(HungProbeCompositor::new());
+        daemon.install_acceptance_compositor(
+            comp.clone(),
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            event::EventSource::MutterExtension,
+        );
+        // 冷缓存完成一次真实写：写后覆盖层存在，首次列表刷新会触发单窗探针。
+        daemon
+            .window_op("w-1", agent_shell_rpc::WindowOpKind::Move, 10, 20, 0, 0)
+            .await
+            .expect("move");
+        // 列表投影仍是写前几何：刷新需要单窗探针来收敛写后覆盖层。
+        *comp.stale_windows.lock().unwrap() = Some(vec![hung_window()]);
+        comp.hang_info.store(true, Ordering::SeqCst);
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+
+        // 连接 A：列表成功但探针挂住，直到总预算耗尽才返回快照。
+        let (a_server, a_client) = tokio::io::duplex(4096);
+        let (a_reader, a_writer) = tokio::io::split(a_server);
+        let a_daemon = Arc::clone(&daemon);
+        let a_gate = gate.clone();
+        let a_task = tokio::spawn(async move {
+            serve_stream(
+                &a_daemon,
+                &a_gate,
+                a_reader,
+                Arc::new(Mutex::new(a_writer)),
+                None,
+                None,
+                false,
+            )
+            .await;
+        });
+        let mut a_client = BufReader::new(a_client);
+        a_client
+            .get_mut()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"windows.list\"}\n")
+            .await
+            .expect("write list A");
+        tokio::time::timeout(Duration::from_secs(2), comp.entered.notified())
+            .await
+            .expect("refresh probe must reach the hung backend");
+
+        // 连接 B：A 仍占着状态锁时发起，等 A 在预算内释放后必须立即应答。
+        let (b_server, b_client) = tokio::io::duplex(4096);
+        let (b_reader, b_writer) = tokio::io::split(b_server);
+        let b_daemon = Arc::clone(&daemon);
+        let b_gate = gate.clone();
+        let b_task = tokio::spawn(async move {
+            serve_stream(
+                &b_daemon,
+                &b_gate,
+                b_reader,
+                Arc::new(Mutex::new(b_writer)),
+                None,
+                None,
+                false,
+            )
+            .await;
+        });
+        let mut b_client = BufReader::new(b_client);
+        b_client
+            .get_mut()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"windows.list\"}\n")
+            .await
+            .expect("write list B");
+        let b_started = Instant::now();
+        let mut b_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), b_client.read_line(&mut b_line))
+            .await
+            .expect("later connection must not be blocked by the hung probe")
+            .expect("read list B");
+        let b_resp: serde_json::Value =
+            serde_json::from_str(b_line.trim()).expect("list B response");
+        assert!(
+            b_resp.get("error").is_none(),
+            "later connection must succeed: {b_resp}"
+        );
+        assert_eq!(
+            b_resp["result"]["windows"][0]["native_id"].as_str(),
+            Some("w-1")
+        );
+        assert_eq!(
+            b_resp["result"]["windows"][0]["x"].as_i64(),
+            Some(0),
+            "an unconfirmed refresh follows the observed list, not the write overlay: {b_resp}"
+        );
+        assert_eq!(
+            b_resp["result"]["from_cache"].as_bool(),
+            Some(true),
+            "B must reuse the completed snapshot as a warm cache: {b_resp}"
+        );
+        assert!(
+            b_started.elapsed() < Duration::from_secs(1),
+            "B was blocked by the probe budget or a second probe: {:?}",
+            b_started.elapsed()
+        );
+
+        // A 也必须返回可完成的快照，而不是超时错误。
+        let mut a_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), a_client.read_line(&mut a_line))
+            .await
+            .expect("A must return within its probe budget")
+            .expect("read list A");
+        let a_resp: serde_json::Value =
+            serde_json::from_str(a_line.trim()).expect("list A response");
+        assert!(
+            a_resp.get("error").is_none(),
+            "refresh must retain the completed snapshot: {a_resp}"
+        );
+        assert_eq!(
+            a_resp["result"]["windows"][0]["native_id"].as_str(),
+            Some("w-1")
+        );
+        assert_eq!(
+            a_resp["result"]["windows"][0]["x"].as_i64(),
+            Some(0),
+            "an unconfirmed refresh follows the observed list, not the write overlay: {a_resp}"
+        );
+        assert_eq!(
+            a_resp["result"]["from_cache"].as_bool(),
+            Some(false),
+            "A must be the real backend refresh: {a_resp}"
+        );
+
+        a_task.abort();
+        b_task.abort();
+    }
+
     /// 不回话的 a11y 组件：`a11y.query` 的遍历进入后挂住，直到预算耗尽。
     struct HungQueryA11y {
         entered: Arc<tokio::sync::Notify>,
@@ -2050,6 +2393,105 @@ mod tests {
         assert_eq!(resp.id, 9);
         let result = resp.result.expect("daemon.status result");
         assert_eq!(result["running"], true);
+    }
+
+    /// 同步探针卡在阻塞线程上时，刷新总截止到点必须释放状态锁：另一条连接
+    /// 的请求不能跟着等满探针耗时，而要在自身预算内得到应答。
+    #[tokio::test]
+    async fn stalled_sync_probe_releases_state_lock_for_next_connection() {
+        let (mut daemon, _sandbox) = TestDaemon::start(Duration::from_secs(10))
+            .await
+            .into_parts();
+        daemon.window_refresh_probe_budget = Duration::from_millis(80);
+        let comp = Arc::new(HungProbeCompositor::new());
+        daemon.install_acceptance_compositor(
+            comp.clone(),
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            event::EventSource::MutterExtension,
+        );
+        daemon
+            .window_op("w-1", agent_shell_rpc::WindowOpKind::Move, 10, 20, 0, 0)
+            .await
+            .expect("move");
+        *comp.stale_windows.lock().unwrap() = Some(vec![hung_window()]);
+        comp.blocking_presence.store(true, Ordering::SeqCst);
+        let gate = Gate::new(&daemon.security, &daemon.caller_id);
+        let daemon = Arc::new(Mutex::new(daemon));
+
+        let (server_a, mut client_a) = tokio::io::duplex(8192);
+        let (reader_a, writer_a) = tokio::io::split(server_a);
+        let out_a = Arc::new(Mutex::new(writer_a));
+        let serving_a = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, reader_a, out_a, None, None, false).await }
+        });
+        client_a
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"{}\"}}\n",
+                    method::WINDOWS_LIST
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write refresh");
+        tokio::time::timeout(Duration::from_millis(500), comp.entered.notified())
+            .await
+            .expect("refresh must enter the blocking presence probe");
+
+        let (server_b, mut client_b) = tokio::io::duplex(8192);
+        let (reader_b, writer_b) = tokio::io::split(server_b);
+        let out_b = Arc::new(Mutex::new(writer_b));
+        let serving_b = tokio::spawn({
+            let daemon = Arc::clone(&daemon);
+            let gate = gate.clone();
+            async move { serve_stream(&daemon, &gate, reader_b, out_b, None, None, false).await }
+        });
+        let started_b = Instant::now();
+        client_b
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"{}\"}}\n",
+                    method::WINDOWS_LIST
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write list B");
+        let mut line_b = String::new();
+        tokio::time::timeout(
+            Duration::from_millis(450),
+            BufReader::new(&mut client_b).read_line(&mut line_b),
+        )
+        .await
+        .expect("second connection must be served while the sync probe is stalled")
+        .expect("read list response");
+        let resp_b = Response::from_line(&line_b).expect("list response");
+        assert_eq!(resp_b.id, 4);
+        assert!(resp_b.result.is_some());
+        assert!(
+            started_b.elapsed() < Duration::from_millis(450),
+            "second connection waited for the stalled probe: {:?}",
+            started_b.elapsed()
+        );
+
+        let mut line_a = String::new();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            BufReader::new(&mut client_a).read_line(&mut line_a),
+        )
+        .await
+        .expect("refresh must finish within its probe budget")
+        .expect("read refresh response");
+        let resp_a = Response::from_line(&line_a).expect("refresh response");
+        assert_eq!(resp_a.id, 3);
+        assert!(resp_a.result.is_some());
+
+        drop(client_a);
+        drop(client_b);
+        serving_a.await.expect("connection a");
+        serving_b.await.expect("connection b");
     }
 
     /// 解析失败回 id=0 的 ParseError，且连接继续处理后续合法请求。

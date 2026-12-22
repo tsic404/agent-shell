@@ -72,6 +72,10 @@ pub enum MutterError {
     #[error("shell extension not available ({EXTENSION_ID}): {0}")]
     Extension(String),
 
+    /// Shell Extension 已装载但缺少当前 daemon 依赖的方法（旧版 extension.js）。
+    #[error("shell extension is outdated ({EXTENSION_ID}): {0}")]
+    ExtensionOutdated(String),
+
     /// Wayland 协议通道连接失败（wl_display connect / registry 初始化）。
     #[error("wayland connect failed: {0}")]
     Wayland(String),
@@ -95,6 +99,9 @@ impl From<MutterError> for AgentShellError {
             MutterError::Eval(msg) => AgentShellError::DBus(format!("gnome eval: {msg}")),
             MutterError::Extension(msg) => AgentShellError::BackendUnavailable(format!(
                 "gnome extension {EXTENSION_ID}: {msg}"
+            )),
+            MutterError::ExtensionOutdated(msg) => AgentShellError::BackendUnavailable(format!(
+                "gnome extension {EXTENSION_ID} is outdated: {msg}"
             )),
             MutterError::DisplayConfig(msg) => {
                 AgentShellError::DBus(format!("mutter display config: {msg}"))
@@ -133,6 +140,17 @@ mod tests {
         let e = AgentShellError::from(MutterError::Extension("interface not on bus".into()));
         assert!(matches!(e, AgentShellError::BackendUnavailable(_)));
         assert!(e.to_string().contains(EXTENSION_ID));
+    }
+
+    #[test]
+    fn outdated_extension_error_maps_to_backend_unavailable() {
+        let e = AgentShellError::from(MutterError::ExtensionOutdated(
+            "does not declare ListWindowIds".into(),
+        ));
+        assert!(matches!(e, AgentShellError::BackendUnavailable(_)));
+        let s = e.to_string();
+        assert!(s.contains("outdated"), "{s}");
+        assert!(s.contains(EXTENSION_ID), "{s}");
     }
 
     #[test]

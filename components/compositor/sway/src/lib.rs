@@ -73,6 +73,10 @@ impl SwayCompositor {
     /// 基于既有基类实例装配（测试注入 / 多会话场景）。
     pub async fn with_base(base: WlrWaylandCompositor) -> Result<Self> {
         let ipc = SwayIpc::from_env()?;
+        Self::with_base_and_ipc(base, ipc).await
+    }
+
+    async fn with_base_and_ipc(base: WlrWaylandCompositor, ipc: SwayIpc) -> Result<Self> {
         // 版本探测与 roundtrip 时延一次往返取得（同一条 GET_VERSION）。
         let start = std::time::Instant::now();
         let version_reply = ipc.roundtrip(IpcCommand::GetVersion, "").await?;
@@ -305,6 +309,34 @@ fn scratchpad_hidden(tree: &Value, native_id: &str) -> bool {
     walk(tree, id, false, 0)
 }
 
+/// 原始 GET_TREE 中是否仍有该 con_id 的节点（含 `__i3_scratch` 下的隐藏窗口）。
+///
+/// 只按 con_id 查原始树，不经过 [`parse_window_info`] 的详情投影：投影失败或
+/// 未订阅导致缓存漏项时，仍在树里的窗口不能被当成缺席。
+fn tree_contains_con(tree: &Value, native_id: &str) -> bool {
+    const MAX_DEPTH: usize = 64;
+
+    fn walk(node: &Value, target: &str, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        if node
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id.to_string() == target)
+        {
+            return true;
+        }
+        ["nodes", "floating_nodes"].iter().any(|key| {
+            node.get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|children| children.iter().any(|c| walk(c, target, depth + 1)))
+        })
+    }
+
+    walk(tree, native_id, 0)
+}
+
 /// GET_TREE 节点递归展平（深度上界防御异常环状树——sway 正常树深有限）。
 fn collect_windows(node: &Value, depth: usize, out: &mut Vec<WindowInfo>) {
     const MAX_DEPTH: usize = 64;
@@ -499,6 +531,20 @@ impl CompositorComponent for SwayCompositor {
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
     }
 
+    /// 原始 GET_TREE 是否仍含该 con_id（隐藏 scratchpad 容器也在树内）。
+    ///
+    /// 每次直接读树而不是读事件缓存：缓存漏项或投影失败都不能当作缺席，
+    /// 关闭确认必须看到窗口真的从树里消失。
+    async fn window_presence(&self, id: &WindowId) -> Result<Option<bool>> {
+        let tree = self.ipc.roundtrip(IpcCommand::GetTree, "").await?;
+        if !tree.is_object() {
+            return Err(AgentShellError::BackendUnavailable(
+                "sway GET_TREE: expected JSON object".into(),
+            ));
+        }
+        Ok(Some(tree_contains_con(&tree, &id.native_id)))
+    }
+
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         self.query_workspaces().await
     }
@@ -558,6 +604,7 @@ impl EventStream for ArcEventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_shell_displayserver_wayland::WaylandDisplayServer;
 
     const TREE: &str = r#"{
         "id": 1, "layout": "splith", "type": "root", "name": "root",
@@ -857,5 +904,274 @@ mod tests {
         }
         let tree = serde_json::json!({"id": 1, "name": "__i3_scratch", "nodes": [node]});
         assert!(!scratchpad_hidden(&tree, "7"), "depth guard must apply");
+    }
+
+    #[test]
+    fn tree_presence_uses_raw_con_ids_including_projection_omission() {
+        let tree: Value = serde_json::from_str(TREE_WITH_SCRATCHPAD).unwrap();
+        assert!(tree_contains_con(&tree, "10"), "visible window");
+        assert!(tree_contains_con(&tree, "20"), "shown scratchpad window");
+        assert!(
+            tree_contains_con(&tree, "30"),
+            "hidden scratchpad window is still in the tree"
+        );
+        assert!(
+            tree_contains_con(&tree, "40"),
+            "window on another workspace"
+        );
+        assert!(!tree_contains_con(&tree, "999"), "absent id");
+        assert!(!tree_contains_con(&tree, "abc"), "non-numeric id");
+
+        // 详情投影缺字段会从 list_windows 漏项，但节点仍在原始树里。
+        let omitted: Value = serde_json::json!({
+            "id": 1, "nodes": [{"id": 50, "name": "projection-less"}]
+        });
+        let mut projected = Vec::new();
+        collect_windows(&omitted, 0, &mut projected);
+        assert!(projected.is_empty(), "projection drops the node");
+        assert!(
+            tree_contains_con(&omitted, "50"),
+            "raw tree presence must not treat a projection omission as absence"
+        );
+    }
+
+    /// 裸 Wayland 服务端（只回应 `wl_display.sync`），给基类提供可装配连接。
+    fn spawn_bare_wayland_socket() -> std::os::unix::net::UnixStream {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone server"));
+            let mut writer = server;
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object id"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("size/opcode"));
+                let size = (word >> 16) as usize;
+                let opcode = word & 0xffff;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if object == 1 && opcode == 0 && body.len() >= 4 {
+                    let callback = u32::from_le_bytes(body[0..4].try_into().expect("new id"));
+                    let mut out = Vec::with_capacity(24);
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    out.extend_from_slice(&(12u32 << 16).to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&1u32.to_le_bytes());
+                    out.extend_from_slice(&((12u32 << 16) | 1).to_le_bytes());
+                    out.extend_from_slice(&callback.to_le_bytes());
+                    if writer.write_all(&out).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            }
+        });
+        client
+    }
+
+    fn bare_base() -> WlrWaylandCompositor {
+        let conn = wayland_client::Connection::from_socket(spawn_bare_wayland_socket())
+            .expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        WlrWaylandCompositor::connect_with(ds).expect("assemble wlr base")
+    }
+
+    fn kill_con_id(command: &str) -> Option<u64> {
+        if !command.ends_with(" kill") {
+            return None;
+        }
+        let start = command.find("con_id=\"")? + "con_id=\"".len();
+        let rest = &command[start..];
+        let end = rest.find('"')?;
+        rest[..end].parse().ok()
+    }
+
+    fn remove_con(node: &mut Value, target: u64) -> bool {
+        for key in ["nodes", "floating_nodes"] {
+            let Some(children) = node.get_mut(key).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = children.len();
+            children.retain(|c| c.get("id").and_then(Value::as_u64) != Some(target));
+            if children.len() != before {
+                return true;
+            }
+            if children.iter_mut().any(|c| remove_con(c, target)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 可变树的假 sway IPC：GET_TREE 读当前树；kill 命令把目标节点移出树。
+    async fn spawn_fake_sway_dynamic(
+        tree: Value,
+    ) -> (
+        std::path::PathBuf,
+        Arc<parking_lot::Mutex<Value>>,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+    ) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-shell-sway-dyn-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind fake sway socket");
+        let tree = Arc::new(parking_lot::Mutex::new(tree));
+        let shared = Arc::clone(&tree);
+        let commands: Arc<parking_lot::Mutex<Vec<String>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&commands);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok((reply_type, body)) = crate::ipc::read_message(&mut stream).await else {
+                    break;
+                };
+                if reply_type == 4 {
+                    let current = shared.lock().to_string();
+                    let _ =
+                        crate::ipc::write_message(&mut stream, IpcCommand::GetTree, &current).await;
+                } else if reply_type == 1 {
+                    let _ = crate::ipc::write_message(&mut stream, IpcCommand::GetWorkspaces, "[]")
+                        .await;
+                } else if body.is_empty() {
+                    let _ = crate::ipc::write_message(
+                        &mut stream,
+                        IpcCommand::GetVersion,
+                        r#"{"full_version":"1.9"}"#,
+                    )
+                    .await;
+                } else {
+                    recorded.lock().push(body.clone());
+                    if let Some(con) = kill_con_id(&body) {
+                        remove_con(&mut shared.lock(), con);
+                    }
+                    let _ = crate::ipc::write_message(
+                        &mut stream,
+                        IpcCommand::RunCommand,
+                        r#"[{"success": true}]"#,
+                    )
+                    .await;
+                }
+            }
+        });
+        (path, tree, commands)
+    }
+
+    async fn sway_with_dynamic_tree(
+        tree: Value,
+    ) -> (
+        SwayCompositor,
+        std::path::PathBuf,
+        Arc<parking_lot::Mutex<Value>>,
+        Arc<parking_lot::Mutex<Vec<String>>>,
+    ) {
+        let (path, tree, commands) = spawn_fake_sway_dynamic(tree).await;
+        let comp =
+            SwayCompositor::with_base_and_ipc(bare_base(), SwayIpc::with_socket_path(path.clone()))
+                .await
+                .expect("assemble sway compositor");
+        (comp, path, tree, commands)
+    }
+
+    fn sway_id(native: &str) -> WindowId {
+        WindowId {
+            native_id: native.to_string(),
+            de_type: DesktopEnvironment::Sway,
+        }
+    }
+
+    #[tokio::test]
+    async fn close_landing_removes_target_from_presence_list_and_info() {
+        let (comp, path, _tree, commands) =
+            sway_with_dynamic_tree(serde_json::from_str(TREE_WITH_SCRATCHPAD).unwrap()).await;
+        let target = sway_id("10");
+
+        assert_eq!(
+            comp.window_presence(&target).await.expect("presence"),
+            Some(true)
+        );
+        assert_eq!(
+            comp.window_presence(&sway_id("30"))
+                .await
+                .expect("hidden scratchpad presence"),
+            Some(true),
+            "hidden scratchpad window is still present"
+        );
+        assert_eq!(
+            comp.window_presence(&sway_id("999"))
+                .await
+                .expect("absent presence"),
+            Some(false)
+        );
+
+        comp.close_window(&target).await.expect("close");
+        assert!(
+            commands.lock().iter().any(|c| c == "[con_id=\"10\"] kill"),
+            "close must dispatch kill for the target"
+        );
+        assert_eq!(
+            comp.window_presence(&target).await.expect("presence"),
+            Some(false),
+            "closed window is absent from GET_TREE"
+        );
+        assert!(
+            comp.list_windows()
+                .await
+                .expect("list")
+                .iter()
+                .all(|w| w.id.native_id != "10"),
+            "list must not contain the closed target"
+        );
+        assert!(
+            matches!(
+                comp.get_window_info(&target).await,
+                Err(AgentShellError::WindowNotFound(_))
+            ),
+            "info must not contain the closed target"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn presence_keeps_projection_omission_and_read_failure_unknown() {
+        let mut tree: Value = serde_json::from_str(TREE_WITH_SCRATCHPAD).unwrap();
+        tree["nodes"][0]["nodes"][0]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id": 50, "name": "no-app-id"}));
+        let (comp, path, _tree, _commands) = sway_with_dynamic_tree(tree).await;
+
+        assert!(
+            comp.list_windows()
+                .await
+                .expect("list")
+                .iter()
+                .all(|w| w.id.native_id != "50"),
+            "detail projection omits the node without app_id/window"
+        );
+        assert_eq!(
+            comp.window_presence(&sway_id("50"))
+                .await
+                .expect("presence"),
+            Some(true),
+            "a projection omission is still present in the raw tree"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            comp.window_presence(&sway_id("10")).await.is_err(),
+            "GET_TREE read failure must not confirm absence"
+        );
     }
 }
