@@ -15,7 +15,7 @@ mod ydotool;
 
 pub use dispatcher::{InputDispatcher, InputService, Op, SetupFailure};
 pub use libei::LibeiInput;
-pub use uinput::{DesktopGeometrySource, UinputInput};
+pub use uinput::{BoundsSource, DesktopGeometrySource, DesktopLayoutSource, UinputInput};
 pub use xdotool::XdotoolInput;
 pub use xtest::XTestInput;
 pub use ydotool::YdotoolInput;
@@ -79,7 +79,10 @@ impl InputComponentHandle {
         de_type: DesktopEnvironment,
         candidates: Vec<Box<dyn InputService>>,
     ) -> Result<Self> {
-        Self::assemble(InputDispatcher::from_candidates(candidates).await, de_type)
+        Self::assemble(
+            InputDispatcher::from_candidates(de_type, candidates).await,
+            de_type,
+        )
     }
 
     /// 由已构造 dispatcher 组装 handle（detect 的空链判定与错误构造）。
@@ -369,7 +372,8 @@ mod tests {
         use agent_shell_core::component::ComponentHealth;
 
         let (fake, alive) = toggle_input(true);
-        let dispatcher = InputDispatcher::from_candidates(vec![Box::new(fake)]).await;
+        let dispatcher =
+            InputDispatcher::from_candidates(DesktopEnvironment::DDE, vec![Box::new(fake)]).await;
         let handle = InputComponentHandle {
             dispatcher,
             de_type: DesktopEnvironment::DDE,
@@ -576,7 +580,8 @@ mod tests {
     #[tokio::test]
     async fn assemble_with_reason_success_carries_no_probe_failure() {
         let (fake, _alive) = toggle_input(true);
-        let dispatcher = InputDispatcher::from_candidates(vec![Box::new(fake)]).await;
+        let dispatcher =
+            InputDispatcher::from_candidates(DesktopEnvironment::DDE, vec![Box::new(fake)]).await;
         let (result, reason) = assemble_with_reason(dispatcher, DesktopEnvironment::DDE);
         assert_eq!(reason, None, "successful assembly has no probe failure");
         let handle = result.expect("non-empty chain assembles");

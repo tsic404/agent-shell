@@ -38,7 +38,8 @@ pub use services::{
     TouchpadDevice, TouchpadStatus, WifiNetwork,
 };
 pub use types::{
-    CaptureTarget, DesktopEnvironment, Key, KeyCombo, KeyName, MonitorId, MonitorInfo, MouseButton,
-    Rect, ScrollDelta, SemanticTarget, SessionInfo, TitleMatchMode, TitleMatcher, UnitStatus,
-    WindowId, WindowInfo, WindowState, WindowType, WorkspaceId, WorkspaceInfo,
+    CaptureTarget, DesktopEnvironment, DesktopLayout, Key, KeyCombo, KeyName, LayoutError,
+    LayoutMode, MonitorId, MonitorInfo, MouseButton, Rect, ScrollDelta, SemanticTarget,
+    SessionInfo, TitleMatchMode, TitleMatcher, UnitStatus, WindowId, WindowInfo, WindowState,
+    WindowType, WorkspaceId, WorkspaceInfo,
 };

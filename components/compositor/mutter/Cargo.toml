@@ -18,7 +18,7 @@ futures-lite.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
 [dev-dependencies]
 wayland-client = "0.31"
 wayland-backend = "0.3"

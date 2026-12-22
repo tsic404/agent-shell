@@ -31,6 +31,12 @@ pub const INPUT_RETRIES: u32 = 3;
 /// 否则命令行只会看到「daemon 无响应」。这里给 RPC 往返与 daemon 命令级预算
 /// 留出余量，`click --at` 的 move+click 由 daemon 再把整条命令封顶。
 pub const INPUT_OPERATION_BUDGET: Duration = Duration::from_millis(3500);
+/// 操作截止前留给收尾（保留待授权主回执、汇总后备诊断、返回错误）的余量。
+const DISPATCH_RETURN_RESERVE: Duration = Duration::from_millis(100);
+/// 下传剩余预算时再扣掉的余量：保证后端自己的截止先于 dispatcher 取消触发。
+const BACKEND_BUDGET_MARGIN: Duration = Duration::from_millis(25);
+/// 外层兜底超时相对操作预算的宽限，只用于回收忽略内层预算的实现。
+const OUTER_TIMEOUT_GRACE: Duration = Duration::from_millis(200);
 
 /// 单个输入注入后端的统一接口。
 #[async_trait]
@@ -78,6 +84,15 @@ pub trait InputService: Send + Sync {
         Ok(())
     }
 
+    /// 在调用方剩余预算内建立通道（dispatcher 下传操作截止前的余量）。
+    ///
+    /// 默认委托 [`Self::ensure_ready`]；内部有可等待握手或阻塞读取的后端须
+    /// 覆盖本方法，让读取在截止内自行结束，而不是被外层取消后留下运行中的
+    /// 读取或丢掉「授权待确认」主回执。
+    async fn ensure_ready_within(&self, op: Op<'_>, _budget: Duration) -> Result<(), SetupFailure> {
+        self.ensure_ready(op).await
+    }
+
     /// 该后端是否具备执行 `op` 的能力（纯能力声明，不触碰通道）。
     ///
     /// dispatcher 对返回 false 的候选**只跳过本次操作**、不摘除：后端可能
@@ -86,6 +101,24 @@ pub trait InputService: Send + Sync {
     /// 一起失去该后端。默认 true——通道可用性由 `ensure_ready` 判定。
     fn supports(&self, _op: Op<'_>) -> bool {
         true
+    }
+
+    /// 是否可参与 GNOME Wayland 全桌面绝对定位（C-054）。
+    ///
+    /// 仅 libei（完成 portal 输入授权并取得可用 EIS 会话）与 uinput（声明
+    /// 绝对 X/Y 轴且具备 Mutter 布局映射）可以承接；ydotool、xdotool 即使
+    /// 声明绝对轴或命令返回零也必须跳过。
+    fn gnome_absolute_pointer_eligible(&self) -> bool {
+        false
+    }
+
+    /// 同一候选完成绝对移动与指定按钮点击。
+    ///
+    /// uinput 后备需要按布局序号分步提交，单独覆盖本方法；其余候选（libei）
+    /// 在同一通道上依次移动与点击即可。
+    async fn mouse_click_at(&self, x: i32, y: i32, button: MouseButton) -> Result<()> {
+        self.mouse_move(x, y).await?;
+        self.mouse_click(button).await
     }
 
     /// 注入按键组合。
@@ -97,8 +130,24 @@ pub trait InputService: Send + Sync {
     /// 移动鼠标到绝对坐标 `(x, y)`。
     async fn mouse_move(&self, x: i32, y: i32) -> Result<()>;
 
+    /// 在调用方剩余预算内完成绝对移动（默认委托 [`Self::mouse_move`]）。
+    async fn mouse_move_within(&self, x: i32, y: i32, _budget: Duration) -> Result<()> {
+        self.mouse_move(x, y).await
+    }
+
     /// 点击鼠标按键。
     async fn mouse_click(&self, button: MouseButton) -> Result<()>;
+
+    /// 在调用方剩余预算内完成绝对定位点击（默认委托 [`Self::mouse_click_at`]）。
+    async fn mouse_click_at_within(
+        &self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        _budget: Duration,
+    ) -> Result<()> {
+        self.mouse_click_at(x, y, button).await
+    }
 
     /// 滚动（正值 dy 向下、正值 dx 向右）。
     async fn mouse_scroll(&self, dx: i32, dy: i32) -> Result<()>;
@@ -115,6 +164,8 @@ pub enum Op<'a> {
     Text(&'a str, u32),
     Move(i32, i32),
     Click(MouseButton),
+    /// 绝对定位并点击（同一候选完成移动与按钮）。
+    ClickAt(i32, i32, MouseButton),
     Scroll(i32, i32),
 }
 
@@ -127,7 +178,7 @@ impl Op<'_> {
     pub fn capability(self) -> &'static str {
         match self {
             Op::Key(..) | Op::Text(..) => "键盘注入 (keyboard-injection)",
-            Op::Move(..) => "绝对坐标定位 (absolute-pointer)",
+            Op::Move(..) | Op::ClickAt(..) => "绝对坐标定位 (absolute-pointer)",
             Op::Click(..) => "指针按键注入 (pointer-button)",
             Op::Scroll(..) => "滚轮注入 (pointer-scroll)",
         }
@@ -167,6 +218,21 @@ impl std::fmt::Display for SetupFailure {
     }
 }
 
+/// `ensure_ready_retrying` 的结果。
+///
+/// 操作预算耗尽与真实通道失败必须分开：前者结束本次候选遍历且不得摘除尚未
+/// 尝试的候选（C-055），后者才按 §19 重试后降级摘除。
+enum SetupAttempt {
+    Ready,
+    Failed(SetupFailure),
+    /// `attempted=true`：候选已调用 `ensure_ready_within` 但等到操作截止；
+    /// `attempted=false`：进入调用前余量已不足。两者都停止遍历，后者不得摘除。
+    BudgetExhausted {
+        error: AgentShellError,
+        attempted: bool,
+    },
+}
+
 /// 分发器的选中状态。
 ///
 /// `active` 是**实际注入/选中的后端**——成功回执、doctor 选中名称与持久化
@@ -180,6 +246,42 @@ struct ActiveState {
     active: Option<usize>,
     /// 建立期返回 Pending 的候选：不摘除，下一条命令优先重试。
     recovering: Option<usize>,
+}
+
+/// 一次 dispatch 中需要跨外层兜底超时保留的失败事实。
+#[derive(Default)]
+struct DispatchState {
+    pending_err: Option<AgentShellError>,
+    last_err: Option<AgentShellError>,
+    gaps: Vec<(&'static str, String)>,
+}
+
+impl DispatchState {
+    fn diagnostics(&self) -> Vec<String> {
+        self.gaps
+            .iter()
+            .map(|(name, reason)| format!("{name}: {reason}"))
+            .collect()
+    }
+
+    /// 取走待授权主错误并附上后备原因/最后一次失败；外层超时也用它保留主回执。
+    fn take_pending(&mut self, extra: Option<String>) -> Option<AgentShellError> {
+        let err = self.pending_err.take()?;
+        let mut diagnostics = self.diagnostics();
+        if let Some(last) = self.last_err.take() {
+            diagnostics.push(last.to_string());
+        }
+        if let Some(extra) = extra {
+            diagnostics.push(extra);
+        }
+        Some(append_diagnostics(err, &diagnostics))
+    }
+
+    fn take_last(&mut self) -> Option<AgentShellError> {
+        let err = self.last_err.take()?;
+        let diagnostics = self.diagnostics();
+        Some(append_diagnostics(err, &diagnostics))
+    }
 }
 
 /// 带降级链的输入分发器（§12.2）。
@@ -198,6 +300,8 @@ pub struct InputDispatcher {
     /// 降级后端（uinput 直写）探测失败原因（如 /dev/uinput 不可写）；与
     /// `probe_failure` 一并并入整链空链时的可诊断错误。
     fallback_failure: Option<String>,
+    /// 本会话是否为 GNOME Wayland（C-054 全桌面绝对定位约束只作用于该组合）。
+    gnome_wayland: bool,
     /// 单次操作预算（建立通道 + 注入）；测试可缩短以确定性覆盖超时分支。
     op_budget: Duration,
 }
@@ -403,6 +507,7 @@ impl InputDispatcher {
         native: Option<Box<dyn InputService>>,
         desktop: Option<super::uinput::DesktopGeometrySource>,
     ) -> Result<Self> {
+        let gnome_wayland = de_type == DesktopEnvironment::GNOME && !is_native_x11_session(de_type);
         let mut backends: Vec<Box<dyn InputService>> = Vec::new();
         // 首选后端探测失败的可诊断根因（仅「portal 在场但缺 ConnectToEIS」这类
         // 能力缺失；headless 无 portal / 无 session bus 是常态，不记录）。供整链
@@ -424,7 +529,9 @@ impl InputDispatcher {
         //    而无显示端点的门户会话仍属 Wayland 系。探测失败不阻塞后续候选。
         if !is_native_x11_session(de_type) && !de_type.is_tty() {
             match super::libei::LibeiInput::new().await {
-                Ok(libei) => backends.push(Box::new(libei)),
+                Ok(libei) => {
+                    backends.push(Box::new(libei.with_gnome_absolute_pointer(gnome_wayland)))
+                }
                 Err(e) => {
                     tracing::debug!("input: libei candidate unavailable: {e}");
                     if let Some(reason) = super::libei::missing_connect_to_eis_reason(&e) {
@@ -525,6 +632,7 @@ impl InputDispatcher {
             state_path,
             probe_failure,
             fallback_failure,
+            gnome_wayland,
             op_budget: INPUT_OPERATION_BUDGET,
         })
     }
@@ -533,7 +641,10 @@ impl InputDispatcher {
     ///
     /// active 取链上首个 `is_available()` 候选——与生产装配同规则；验收用例据此
     /// 复现某个真实会话的候选链（原生未绑定 / 无 ABS 的 ydotool 等）。
-    pub async fn from_candidates(backends: Vec<Box<dyn InputService>>) -> Self {
+    pub async fn from_candidates(
+        de_type: DesktopEnvironment,
+        backends: Vec<Box<dyn InputService>>,
+    ) -> Self {
         let mut active = None;
         for (i, b) in backends.iter().enumerate() {
             if b.is_available().await {
@@ -550,6 +661,7 @@ impl InputDispatcher {
             state_path: None,
             probe_failure: None,
             fallback_failure: None,
+            gnome_wayland: de_type == DesktopEnvironment::GNOME,
             op_budget: INPUT_OPERATION_BUDGET,
         }
     }
@@ -709,9 +821,34 @@ impl InputDispatcher {
     /// 通道就绪后注入一次，注入期错误直接返回，不降级重放（避免已注入部分事件
     /// 后回落造成的重复键击/点击/文本）。
     async fn dispatch(&self, op: Op<'_>) -> Result<()> {
-        match tokio::time::timeout(self.op_budget, self.dispatch_inner(op)).await {
-            Ok(result) => result,
+        self.dispatch_used(op).await.map(|_| ())
+    }
+
+    /// 本次注入实际完成的后端名（C-054 回执）。
+    ///
+    /// 回执必须指向真正完成注入的候选：例如 ydotool 在场但被 GNOME 绝对定位
+    /// 排除、由 uinput 完成本次点击时，回执不得沿用持久的 active 名。普通操作
+    /// 的持久选路仍由 [`Self::note_injection`] 决定，不因本次回执改变。
+    async fn dispatch_used(&self, op: Op<'_>) -> Result<&'static str> {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(DispatchState::default()));
+        let started = tokio::time::Instant::now();
+        let inner_deadline = started + self.inner_budget();
+        let outer = started + self.op_budget + OUTER_TIMEOUT_GRACE;
+        match tokio::time::timeout_at(outer, self.dispatch_inner(op, inner_deadline, &state)).await
+        {
+            Ok(Ok(index)) => Ok(self.backends[index].name()),
+            Ok(Err(err)) => Err(err),
             Err(_) => {
+                // 外层兜底超时只应在后端忽略内层截止时触发；若已拿到“授权
+                // 待确认”，仍必须保留主回执与后备原因，不能被通用超时覆盖。
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(err) = st.take_pending(Some(format!(
+                    "operation budget {}ms exhausted before a fallback candidate completed",
+                    self.op_budget.as_millis()
+                ))) {
+                    return Err(err);
+                }
+                drop(st);
                 let backend = self.active_backend_name().unwrap_or("none");
                 Err(AgentShellError::Timeout(format!(
                     "input: {} did not complete within {}ms on backend {backend} \
@@ -723,26 +860,64 @@ impl InputDispatcher {
         }
     }
 
-    /// [`Self::dispatch`] 本体：超时封顶在外层，内层按同一预算约束 retry。
-    async fn dispatch_inner(&self, op: Op<'_>) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + self.op_budget;
+    /// 给后端候选的剩余预算：操作预算扣除收尾余量。
+    fn inner_budget(&self) -> Duration {
+        self.op_budget.saturating_sub(self.return_reserve())
+    }
+
+    /// 收尾余量随操作预算缩放：短预算测试也不能被固定余量一次性吃光。
+    fn return_reserve(&self) -> Duration {
+        (self.op_budget / 20).min(DISPATCH_RETURN_RESERVE)
+    }
+
+    fn injection_timeout(&self, op: Op<'_>, backend: &str) -> AgentShellError {
+        AgentShellError::Timeout(format!(
+            "input: {} did not complete within {}ms on backend {backend} \
+             (channel setup or injection exceeded the command budget)",
+            op.capability(),
+            self.op_budget.as_millis()
+        ))
+    }
+
+    /// [`Self::dispatch`] 本体：外层仅作兜底，内层按操作截止约束 retry 与注入。
+    async fn dispatch_inner(
+        &self,
+        op: Op<'_>,
+        inner_deadline: tokio::time::Instant,
+        state: &std::sync::Arc<std::sync::Mutex<DispatchState>>,
+    ) -> Result<usize> {
         // 待恢复候选优先：上一条命令等授权超时后用户可能已经确认弹窗，本次
         // 应先接续该会话；它仍未就绪时再按链顺序降级。
         let mut idx = self.current_recovering().or_else(|| self.current_active());
-        let mut last_err = None;
         let mut unsupported = 0usize;
         // 本次操作里因授权待确认而让位的首选候选：后续候选完成注入时，它才是
         // 「待恢复」的那一个。
         let mut pending_from: Option<usize> = None;
-        // 授权待确认（`Pending`）的建立错误单独留存：它是用户可行动的结果
-        // （C-161 瞬态形态「返回需授权结果」），后续候选的通用建立失败不得
-        // 覆盖它——否则「确认授权弹窗」会被报成 `BackendError`。
-        let mut pending_err: Option<AgentShellError> = None;
-        // 通道建立期才确认的能力缺口（后端名, 原因）：不摘除候选，仅供最终
-        // 能力缺口错误归因——「哪个候选为什么做不了这个操作」。
-        let mut gaps: Vec<(&'static str, String)> = Vec::new();
         while let Some(i) = idx {
             let backend = self.backends[i].as_ref();
+            // GNOME Wayland 全桌面绝对定位只允许 libei/EIS 与具备布局映射的
+            // uinput 承接（C-054）：ydotool/xdotool 即使声明绝对轴或返回零也
+            // 必须跳过，不得作为后备。
+            if self.gnome_wayland
+                && matches!(op, Op::Move(..) | Op::ClickAt(..))
+                && !backend.gnome_absolute_pointer_eligible()
+            {
+                tracing::debug!(
+                    backend = self.backends[i].name(),
+                    "input: backend excluded from GNOME Wayland absolute pointer; trying next candidate"
+                );
+                state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .gaps
+                    .push((
+                        self.backends[i].name(),
+                        "excluded from GNOME Wayland absolute pointer (only libei/EIS and layout-mapped uinput qualify)"
+                            .into(),
+                    ));
+                idx = self.next_index(i);
+                continue;
+            }
             if !backend.supports(op) {
                 // 能力缺口：只跳过本次操作，不摘除、不污染 active（见 trait 文档）。
                 tracing::debug!(
@@ -754,24 +929,28 @@ impl InputDispatcher {
                 continue;
             }
             // 通道建立/能力校验失败发生在任何注入之前——可安全降级重放。
-            match self.ensure_ready_retrying(i, op, deadline).await {
-                Ok(()) => {}
+            match self.ensure_ready_retrying(i, op, inner_deadline).await {
+                SetupAttempt::Ready => {}
                 // 建立期确认的能力缺口：与 `supports` 声明的缺口同类处理——
                 // 只跳过本次操作，候选留在链上供其它操作使用。
-                Err(SetupFailure::CapabilityGap(reason)) => {
+                SetupAttempt::Failed(SetupFailure::CapabilityGap(reason)) => {
                     tracing::debug!(
                         backend = self.backends[i].name(),
                         reason = %reason,
                         "input: backend confirmed capability gap at setup; trying next candidate"
                     );
                     self.clear_recovering(i);
-                    gaps.push((self.backends[i].name(), reason));
+                    state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .gaps
+                        .push((self.backends[i].name(), reason));
                     idx = self.next_index(i);
                     continue;
                 }
                 // 授权确认仍在等待：本次命令超预算，但不摘除候选——用户可能
                 // 随后确认弹窗，下一条命令应再次尝试该后端。
-                Err(SetupFailure::Pending(e)) => {
+                SetupAttempt::Failed(SetupFailure::Pending(e)) => {
                     tracing::warn!(
                         backend = self.backends[i].name(),
                         error = %e,
@@ -779,17 +958,21 @@ impl InputDispatcher {
                     );
                     pending_from.get_or_insert(i);
                     self.note_pending(i);
-                    pending_err.get_or_insert(e);
+                    state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .pending_err
+                        .get_or_insert(e);
                     idx = self.next_index(i);
                     continue;
                 }
-                Err(SetupFailure::Unavailable(e)) => {
+                SetupAttempt::Failed(SetupFailure::Unavailable(e)) => {
                     tracing::warn!(
                         backend = self.backends[i].name(),
                         error = %e,
                         "input: backend setup failed; demoting to next candidate"
                     );
-                    last_err = Some(e);
+                    state.lock().unwrap_or_else(|p| p.into_inner()).last_err = Some(e);
                     // 摘除只在 `i` 仍是 active 时真正推进 active 指针（持久化随之更新）；
                     // 游标一律单调前进、**不回读** `current_active()`——失败候选位于
                     // active 之后时 demote 不推进，回读会退回到已跳过的候选：与能力
@@ -798,45 +981,89 @@ impl InputDispatcher {
                     idx = self.next_index(i);
                     continue;
                 }
+                // 操作预算已尽：结束本次候选遍历。尚未尝试的候选不是故障，
+                // 绝不摘除（C-055）；已尝试但等到截止的候选仍按通道超时摘除。
+                // 已有待授权主回执与诊断由后续统一收尾保留。
+                SetupAttempt::BudgetExhausted { error, attempted } => {
+                    tracing::warn!(
+                        backend = self.backends[i].name(),
+                        error = %error,
+                        attempted,
+                        "input: operation budget exhausted while establishing backend; \
+                         ending candidate traversal"
+                    );
+                    state.lock().unwrap_or_else(|p| p.into_inner()).last_err = Some(error);
+                    if attempted {
+                        self.demote(i);
+                    }
+                    break;
+                }
             }
             // 通道就绪：注入一次。注入期错误不再降级重放。
-            let result = match op {
-                Op::Key(c) => backend.send_key(c).await,
-                Op::Text(t, d) => backend.type_text(t, d).await,
-                Op::Move(x, y) => backend.mouse_move(x, y).await,
-                Op::Click(b) => backend.mouse_click(b).await,
-                Op::Scroll(dx, dy) => backend.mouse_scroll(dx, dy).await,
+            let remaining = inner_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let grant = remaining.saturating_sub(BACKEND_BUDGET_MARGIN);
+            let result = if grant.is_zero() {
+                Err(self.injection_timeout(op, backend.name()))
+            } else {
+                let inject = async {
+                    match op {
+                        Op::Key(c) => backend.send_key(c).await,
+                        Op::Text(t, d) => backend.type_text(t, d).await,
+                        Op::Move(x, y) => backend.mouse_move_within(x, y, grant).await,
+                        Op::Click(b) => backend.mouse_click(b).await,
+                        Op::ClickAt(x, y, b) => backend.mouse_click_at_within(x, y, b, grant).await,
+                        Op::Scroll(dx, dy) => backend.mouse_scroll(dx, dy).await,
+                    }
+                };
+                match tokio::time::timeout_at(inner_deadline, inject).await {
+                    Ok(result) => result,
+                    Err(_) => Err(self.injection_timeout(op, backend.name())),
+                }
             };
             // 成功注入后才记录：授权待确认而让位的首选候选降为待恢复项，
             // 实际注入后端成为对外选中后端（回执/doctor/持久化一致）。
             if result.is_ok() {
                 self.note_injection(i, pending_from);
-                return result;
+                return Ok(i);
             }
             // 注入期失败不降级重放（C-055）；但命令以失败收尾且首选候选仍在等
             // 授权时，结果必须是「需授权」（C-161/AC-122）——低位候选的注入失败
             // 不得把它掩盖成通用后端错误（真实链：libei 待确认 → ydotool 无
             // ydotoold socket，曾把 1004 报成 1005）。
-            return match pending_err {
-                Some(e) => {
+            let failure = result.expect_err("result checked above");
+            {
+                let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                if st.pending_err.is_some() {
                     tracing::warn!(
                         backend = self.backends[i].name(),
-                        error = %result.as_ref().unwrap_err(),
+                        error = %failure,
                         "input: injection failed on a fallback candidate; reporting the \
                          authorization still pending at budget end"
                     );
-                    Err(e)
+                    let err = st
+                        .take_pending(Some(failure.to_string()))
+                        .expect("pending checked");
+                    return Err(err);
                 }
-                None => result,
-            };
+            }
+            return Err(failure);
         }
         // 授权待确认优先于后续候选的通用建立失败（C-161/AC-122：瞬态形态下
         // 预算结束时授权未完成，返回需授权结果）；其余建立失败透出原错误类型
         // （Permission 等语义不丢）；只有「无候选可服务该操作」才是能力缺口错误。
-        match pending_err.or(last_err) {
-            Some(e) => Err(e),
-            None => Err(self.no_candidate_error(op, unsupported, &gaps)),
+        // 无候选完成且授权仍待确认时，几何/设备错误作为辅助诊断保留（C-054）。
+        let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.pending_err.is_some() {
+            return Err(st.take_pending(None).expect("pending checked"));
         }
+        if st.last_err.is_some() {
+            // 非待确认路径同样不得丢弃后备候选的布局／几何根因：首选候
+            // 选建链失败后，用户仍需知道后备为什么也不能完成本次定位。
+            return Err(st.take_last().expect("last error checked"));
+        }
+        let gaps = st.gaps.clone();
+        drop(st);
+        Err(self.no_candidate_error(op, unsupported, &gaps))
     }
 
     /// `ensure_ready` 的通道建立重试（§19：首次 + 重试共 `INPUT_RETRIES` 次）。
@@ -849,37 +1076,57 @@ impl InputDispatcher {
         &self,
         i: usize,
         op: Op<'_>,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), SetupFailure> {
+        inner_deadline: tokio::time::Instant,
+    ) -> SetupAttempt {
         let backend = self.backends[i].as_ref();
         let mut attempt = 0u32;
         loop {
-            let outcome = match tokio::time::timeout_at(deadline, backend.ensure_ready(op)).await {
+            let remaining = inner_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let grant = remaining.saturating_sub(BACKEND_BUDGET_MARGIN);
+            if grant.is_zero() {
+                return SetupAttempt::BudgetExhausted {
+                    error: AgentShellError::Timeout(format!(
+                        "input: backend {} did not establish its channel within {}ms",
+                        backend.name(),
+                        self.op_budget.as_millis()
+                    )),
+                    attempted: false,
+                };
+            }
+            let outcome = match tokio::time::timeout_at(
+                inner_deadline,
+                backend.ensure_ready_within(op, grant),
+            )
+            .await
+            {
                 Ok(outcome) => outcome,
                 Err(_) => {
-                    return Err(SetupFailure::Unavailable(AgentShellError::Timeout(
-                        format!(
+                    return SetupAttempt::BudgetExhausted {
+                        error: AgentShellError::Timeout(format!(
                             "input: backend {} did not establish its channel within {}ms",
                             backend.name(),
                             self.op_budget.as_millis()
-                        ),
-                    )))
+                        )),
+                        attempted: true,
+                    }
                 }
             };
             match outcome {
-                Ok(()) => return Ok(()),
+                Ok(()) => return SetupAttempt::Ready,
                 Err(SetupFailure::CapabilityGap(reason)) => {
-                    return Err(SetupFailure::CapabilityGap(reason))
+                    return SetupAttempt::Failed(SetupFailure::CapabilityGap(reason))
                 }
-                Err(SetupFailure::Pending(e)) => return Err(SetupFailure::Pending(e)),
+                Err(SetupFailure::Pending(e)) => {
+                    return SetupAttempt::Failed(SetupFailure::Pending(e))
+                }
                 Err(SetupFailure::Unavailable(e)) => {
                     attempt += 1;
                     if attempt >= INPUT_RETRIES || !is_transient_setup_failure(&e) {
-                        return Err(SetupFailure::Unavailable(e));
+                        return SetupAttempt::Failed(SetupFailure::Unavailable(e));
                     }
                     let backoff = Duration::from_millis(100 * u64::from(attempt));
-                    if tokio::time::Instant::now() + backoff >= deadline {
-                        return Err(SetupFailure::Unavailable(e));
+                    if tokio::time::Instant::now() + backoff >= inner_deadline {
+                        return SetupAttempt::Failed(SetupFailure::Unavailable(e));
                     }
                     tracing::debug!(
                         backend = self.backends[i].name(),
@@ -944,9 +1191,19 @@ impl InputDispatcher {
         self.dispatch(Op::Key(combo)).await
     }
 
+    /// 注入按键组合并返回本次实际完成的后端名。
+    pub async fn send_key_used(&self, combo: &KeyCombo) -> Result<&'static str> {
+        self.dispatch_used(Op::Key(combo)).await
+    }
+
     /// 键入文本（经降级链，失败自动回落）。
     pub async fn type_text(&self, text: &str, delay_ms: u32) -> Result<()> {
         self.dispatch(Op::Text(text, delay_ms)).await
+    }
+
+    /// 键入文本并返回本次实际完成的后端名。
+    pub async fn type_text_used(&self, text: &str, delay_ms: u32) -> Result<&'static str> {
+        self.dispatch_used(Op::Text(text, delay_ms)).await
     }
 
     /// 移动鼠标（经降级链，失败自动回落）。
@@ -959,9 +1216,37 @@ impl InputDispatcher {
         self.dispatch(Op::Click(button)).await
     }
 
+    /// 点击鼠标并返回本次实际完成的后端名。
+    pub async fn mouse_click_used(&self, button: MouseButton) -> Result<&'static str> {
+        self.dispatch_used(Op::Click(button)).await
+    }
+
+    /// 带坐标的点击（C-054）。
+    ///
+    /// GNOME Wayland 上同一候选必须完成移动与按钮，并按同一布局序号核对；
+    /// 其他会话保持原两段语义（移动沿绝对坐标能力筛链，点击由 active 候选完成）。
+    pub async fn click_at(&self, x: i32, y: i32, button: MouseButton) -> Result<()> {
+        self.click_at_used(x, y, button).await.map(|_| ())
+    }
+
+    /// 带坐标的点击并返回本次实际完成点击的后端名（C-054 回执）。
+    pub async fn click_at_used(&self, x: i32, y: i32, button: MouseButton) -> Result<&'static str> {
+        if self.gnome_wayland {
+            self.dispatch_used(Op::ClickAt(x, y, button)).await
+        } else {
+            let _ = self.dispatch_used(Op::Move(x, y)).await?;
+            self.dispatch_used(Op::Click(button)).await
+        }
+    }
+
     /// 滚动（经降级链，失败自动回落）。
     pub async fn mouse_scroll(&self, dx: i32, dy: i32) -> Result<()> {
         self.dispatch(Op::Scroll(dx, dy)).await
+    }
+
+    /// 滚动并返回本次实际完成的后端名。
+    pub async fn mouse_scroll_used(&self, dx: i32, dy: i32) -> Result<&'static str> {
+        self.dispatch_used(Op::Scroll(dx, dy)).await
     }
 }
 
@@ -976,8 +1261,31 @@ impl InputDispatcher {
             state_path: None,
             probe_failure,
             fallback_failure: None,
+            gnome_wayland: false,
             op_budget: INPUT_OPERATION_BUDGET,
         }
+    }
+
+    pub(crate) fn set_op_budget_for_test(&mut self, budget: Duration) {
+        self.op_budget = budget;
+    }
+}
+
+/// 在授权待确认的主错误后附加几何/设备等辅助诊断（C-054 / C-161）。
+fn append_diagnostics(err: AgentShellError, diagnostics: &[String]) -> AgentShellError {
+    if diagnostics.is_empty() {
+        return err;
+    }
+    let suffix = format!("; auxiliary diagnostics: {}", diagnostics.join("; "));
+    match err {
+        AgentShellError::Permission(msg) => AgentShellError::Permission(format!("{msg}{suffix}")),
+        AgentShellError::BackendUnavailable(msg) => {
+            AgentShellError::BackendUnavailable(format!("{msg}{suffix}"))
+        }
+        AgentShellError::DBus(msg) => AgentShellError::DBus(format!("{msg}{suffix}")),
+        AgentShellError::Input(msg) => AgentShellError::Input(format!("{msg}{suffix}")),
+        AgentShellError::Timeout(msg) => AgentShellError::Timeout(format!("{msg}{suffix}")),
+        other => AgentShellError::Input(format!("{other}{suffix}")),
     }
 }
 
@@ -1123,6 +1431,7 @@ mod tests {
             state_path: None,
             probe_failure: None,
             fallback_failure: None,
+            gnome_wayland: false,
             op_budget: INPUT_OPERATION_BUDGET,
         }
     }
@@ -1157,6 +1466,7 @@ mod tests {
             state_path: None,
             probe_failure: Some("portal backend does not support EIS".into()),
             fallback_failure: Some("/dev/uinput not writable: Permission denied".into()),
+            gnome_wayland: false,
             op_budget: INPUT_OPERATION_BUDGET,
         };
         let err = d.empty_chain_error(DesktopEnvironment::DDE).to_string();
@@ -1559,6 +1869,12 @@ mod tests {
         async fn is_available(&self) -> bool {
             true
         }
+        fn gnome_absolute_pointer_eligible(&self) -> bool {
+            true
+        }
+        async fn pending_authorization(&self) -> bool {
+            true
+        }
         async fn ensure_ready(&self, _op: Op<'_>) -> Result<(), SetupFailure> {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             Err(SetupFailure::Pending(AgentShellError::Permission(
@@ -1599,6 +1915,217 @@ mod tests {
             "operation budget must cut the hanging setup: {:?}",
             started.elapsed()
         );
+    }
+
+    /// 建立期耗光操作预算的候选（复刻慢通道吃满整条命令）。
+    struct BudgetHogBackend;
+
+    #[async_trait]
+    impl InputService for BudgetHogBackend {
+        fn name(&self) -> &'static str {
+            "hog"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> Result<(), SetupFailure> {
+            std::future::pending::<Result<(), SetupFailure>>().await
+        }
+        async fn ensure_ready_within(
+            &self,
+            _op: Op<'_>,
+            budget: Duration,
+        ) -> Result<(), SetupFailure> {
+            tokio::time::sleep(budget + Duration::from_millis(100)).await;
+            Err(SetupFailure::Unavailable(AgentShellError::Timeout(
+                "slow channel".into(),
+            )))
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            unreachable!("budget hog never injects")
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            unreachable!("budget hog never injects")
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            unreachable!("budget hog never injects")
+        }
+        async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+            unreachable!("budget hog never injects")
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            unreachable!("budget hog never injects")
+        }
+    }
+
+    /// 计数型健康候选：验证预算耗尽后未被调用、未被摘除，下一条命令可注入。
+    struct CountingHealthyBackend {
+        clicks: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl InputService for CountingHealthyBackend {
+        fn name(&self) -> &'static str {
+            "healthy"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+            self.clicks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_keeps_untried_candidate_for_next_command() {
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let mut d = dispatch_with(
+            vec![
+                Box::new(BudgetHogBackend),
+                Box::new(CountingHealthyBackend {
+                    clicks: Arc::clone(&clicks),
+                }),
+            ],
+            Some(0),
+        );
+        d.op_budget = Duration::from_millis(80);
+
+        let err = d
+            .mouse_click(MouseButton::Left)
+            .await
+            .expect_err("the first candidate consumes the whole budget");
+        assert!(
+            matches!(&err, AgentShellError::Timeout(m) if m.contains("80ms")),
+            "got: {err:?}"
+        );
+        assert_eq!(
+            clicks.load(Ordering::SeqCst),
+            0,
+            "the healthy fallback must not be called after the deadline"
+        );
+        assert_eq!(
+            d.active_backend_name(),
+            Some("healthy"),
+            "only the tried candidate is demoted; the untried one stays selected"
+        );
+        assert_eq!(
+            d.backend_names(),
+            vec!["hog", "healthy"],
+            "the untried healthy fallback must remain in the chain"
+        );
+
+        d.mouse_click(MouseButton::Left)
+            .await
+            .expect("the next command succeeds on the preserved healthy candidate");
+        assert_eq!(clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(d.active_backend_name(), Some("healthy"));
+    }
+
+    /// 用满本次 grant 才返回 Pending 的首候选：留给后备的余量已不足。
+    struct SlowPendingBackend {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl InputService for SlowPendingBackend {
+        fn name(&self) -> &'static str {
+            "slow-pending"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        async fn pending_authorization(&self) -> bool {
+            true
+        }
+        async fn ensure_ready_within(
+            &self,
+            _op: Op<'_>,
+            budget: Duration,
+        ) -> Result<(), SetupFailure> {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(budget + Duration::from_millis(5)).await;
+                return Err(SetupFailure::Pending(AgentShellError::Permission(
+                    "portal RemoteDesktop Start 授权未确认".into(),
+                )));
+            }
+            Ok(())
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_receipt_survives_zero_grant_fallback_without_demoting_it() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let mut d = dispatch_with(
+            vec![
+                Box::new(SlowPendingBackend {
+                    attempts: Arc::clone(&attempts),
+                }),
+                Box::new(CountingHealthyBackend {
+                    clicks: Arc::clone(&clicks),
+                }),
+            ],
+            Some(0),
+        );
+        d.op_budget = Duration::from_millis(80);
+
+        let err = d
+            .mouse_click(MouseButton::Left)
+            .await
+            .expect_err("pending candidate leaves no budget for the fallback");
+        assert!(
+            matches!(&err, AgentShellError::Permission(m)
+                if m.contains("授权未确认")
+                    && m.contains("auxiliary diagnostics")
+                    && m.contains("did not establish its channel within 80ms")),
+            "pending authorization must stay primary: {err:?}"
+        );
+        assert_eq!(
+            clicks.load(Ordering::SeqCst),
+            0,
+            "an untried fallback with no remaining budget must not be called"
+        );
+        assert_eq!(d.pending_authorization_name().await, Some("slow-pending"));
+        assert_eq!(
+            d.active_backend_name(),
+            Some("slow-pending"),
+            "the untried fallback must not be promoted or demoted"
+        );
+        assert_eq!(d.backend_names(), vec!["slow-pending", "healthy"]);
+
+        d.mouse_click(MouseButton::Left)
+            .await
+            .expect("the next command resumes the pending candidate");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(clicks.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1898,6 +2425,7 @@ mod tests {
             state_path: Some(state_path.clone()),
             probe_failure: None,
             fallback_failure: None,
+            gnome_wayland: false,
             op_budget: INPUT_OPERATION_BUDGET,
         };
         d.send_key(&combo(true)).await.expect("falls back");
@@ -1955,6 +2483,7 @@ mod tests {
             state_path: Some(state_path.clone()),
             probe_failure: None,
             fallback_failure: None,
+            gnome_wayland: false,
             op_budget: INPUT_OPERATION_BUDGET,
         };
         let err = d.send_key(&combo(true)).await.unwrap_err();
@@ -2074,10 +2603,13 @@ mod tests {
 
     #[tokio::test]
     async fn from_candidates_exposes_names_and_selects_first_available() {
-        let d = InputDispatcher::from_candidates(vec![
-            Box::new(FakeBackend::new("dead", usize::MAX)),
-            Box::new(FakeBackend::new("live", 0)),
-        ])
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::KDE,
+            vec![
+                Box::new(FakeBackend::new("dead", usize::MAX)),
+                Box::new(FakeBackend::new("live", 0)),
+            ],
+        )
         .await;
         assert_eq!(d.active_backend_name(), Some("live"));
         assert_eq!(d.backend_names(), vec!["dead", "live"]);
@@ -2235,5 +2767,542 @@ mod tests {
         clear_active_state(&target);
         assert!(target.is_dir(), "only a regular state file may be removed");
         clear_active_state(&dir.path().join("absent.json"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum SetupMode {
+        Ready,
+        Pending,
+        CapabilityGap(&'static str),
+        Unavailable(&'static str),
+    }
+
+    /// 记录调用并显式声明 GNOME 绝对定位资格的候选。
+    struct GnomeCandidate {
+        name: &'static str,
+        eligible: bool,
+        supports_move: bool,
+        setup: SetupMode,
+        fail_injection: bool,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl GnomeCandidate {
+        fn boxed(
+            name: &'static str,
+            eligible: bool,
+            supports_move: bool,
+            setup: SetupMode,
+            calls: &Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> Box<dyn InputService> {
+            Box::new(Self {
+                name,
+                eligible,
+                supports_move,
+                setup,
+                fail_injection: false,
+                calls: Arc::clone(calls),
+            })
+        }
+
+        fn record(&self, call: impl std::fmt::Display) {
+            self.calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(format!("{}: {call}", self.name));
+        }
+    }
+
+    #[async_trait]
+    impl InputService for GnomeCandidate {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        fn gnome_absolute_pointer_eligible(&self) -> bool {
+            self.eligible
+        }
+        fn supports(&self, op: Op<'_>) -> bool {
+            match op {
+                Op::Move(..) | Op::ClickAt(..) => self.supports_move,
+                _ => true,
+            }
+        }
+        async fn pending_authorization(&self) -> bool {
+            matches!(self.setup, SetupMode::Pending)
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> Result<(), SetupFailure> {
+            match self.setup {
+                SetupMode::Ready => Ok(()),
+                SetupMode::Pending => Err(SetupFailure::Pending(AgentShellError::Permission(
+                    "portal RemoteDesktop Start 授权未确认".into(),
+                ))),
+                SetupMode::CapabilityGap(reason) => Err(SetupFailure::CapabilityGap(reason.into())),
+                SetupMode::Unavailable(reason) => Err(SetupFailure::Unavailable(
+                    AgentShellError::BackendUnavailable(reason.into()),
+                )),
+            }
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            self.record("key");
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            self.record("type");
+            Ok(())
+        }
+        async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
+            self.record(format!("move {x},{y}"));
+            Ok(())
+        }
+        async fn mouse_click(&self, button: MouseButton) -> Result<()> {
+            self.record(format!("click {button:?}"));
+            Ok(())
+        }
+        async fn mouse_click_at(&self, x: i32, y: i32, button: MouseButton) -> Result<()> {
+            if self.fail_injection {
+                return Err(AgentShellError::Input(
+                    "uinput write: injected failure".into(),
+                ));
+            }
+            self.record(format!("click_at {x},{y} {button:?}"));
+            Ok(())
+        }
+        async fn mouse_scroll(&self, dx: i32, dy: i32) -> Result<()> {
+            self.record(format!("scroll {dx},{dy}"));
+            Ok(())
+        }
+    }
+
+    fn candidate_calls(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+        calls.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    #[tokio::test]
+    async fn gnome_wayland_click_at_skips_uncertified_candidates() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                GnomeCandidate::boxed("ydotool", false, true, SetupMode::Ready, &calls),
+                GnomeCandidate::boxed("xdotool", false, true, SetupMode::Ready, &calls),
+                GnomeCandidate::boxed("uinput", true, true, SetupMode::Ready, &calls),
+            ],
+        )
+        .await;
+
+        let used = d
+            .click_at_used(800, 420, MouseButton::Left)
+            .await
+            .expect("layout-mapped uinput handles the click");
+        assert_eq!(
+            used, "uinput",
+            "receipt names the candidate that actually injected this click"
+        );
+        assert_eq!(
+            candidate_calls(&calls),
+            ["uinput: click_at 800,420 Left"],
+            "ydotool and xdotool must never be called for GNOME absolute pointer"
+        );
+        assert_eq!(
+            d.active_backend_name(),
+            Some("ydotool"),
+            "an excluded candidate stays active for operations that do not need absolute positioning"
+        );
+
+        calls.lock().unwrap().clear();
+        d.mouse_move(10, 20).await.expect("uinput handles move");
+        assert_eq!(
+            candidate_calls(&calls),
+            ["uinput: move 10,20"],
+            "Move on GNOME Wayland must also skip uncertified candidates"
+        );
+
+        calls.lock().unwrap().clear();
+        d.mouse_click(MouseButton::Right)
+            .await
+            .expect("plain click does not require absolute eligibility");
+        assert_eq!(
+            candidate_calls(&calls),
+            ["ydotool: click Right"],
+            "a click without coordinates keeps using the active candidate"
+        );
+        assert_eq!(
+            d.active_backend_name(),
+            Some("ydotool"),
+            "capability skips must not demote the active candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn gnome_wayland_click_at_reports_reason_without_qualified_candidate() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                GnomeCandidate::boxed("ydotool", false, true, SetupMode::Ready, &calls),
+                GnomeCandidate::boxed("uinput", true, false, SetupMode::Ready, &calls),
+            ],
+        )
+        .await;
+
+        let err = d.click_at(800, 420, MouseButton::Left).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("absolute-pointer")
+                    && m.contains("ydotool: excluded from GNOME Wayland")
+                    && m.contains("1 candidate(s) declared no capability")),
+            "got: {err:?}"
+        );
+        assert!(
+            candidate_calls(&calls).is_empty(),
+            "no event may be injected when no candidate qualifies"
+        );
+
+        d.mouse_click(MouseButton::Left)
+            .await
+            .expect("plain click still succeeds");
+        assert_eq!(candidate_calls(&calls), ["ydotool: click Left"]);
+    }
+
+    #[tokio::test]
+    async fn gnome_wayland_click_at_completes_on_uinput_while_portal_pending() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                GnomeCandidate::boxed("libei", true, true, SetupMode::Pending, &calls),
+                GnomeCandidate::boxed("uinput", true, true, SetupMode::Ready, &calls),
+            ],
+        )
+        .await;
+
+        d.click_at(800, 420, MouseButton::Left)
+            .await
+            .expect("uinput completes while libei awaits confirmation");
+        assert_eq!(candidate_calls(&calls), ["uinput: click_at 800,420 Left"]);
+        assert_eq!(d.active_backend_name(), Some("uinput"));
+        assert_eq!(d.recovering_backend_name(), Some("libei"));
+        assert_eq!(d.pending_authorization_name().await, Some("libei"));
+    }
+
+    #[tokio::test]
+    async fn gnome_wayland_pending_without_completion_keeps_auxiliary_diagnostics() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                GnomeCandidate::boxed("libei", true, true, SetupMode::Pending, &calls),
+                GnomeCandidate::boxed(
+                    "uinput",
+                    true,
+                    true,
+                    SetupMode::CapabilityGap(
+                        "uinput: Mutter DisplayConfig layout read failed: bus down",
+                    ),
+                    &calls,
+                ),
+            ],
+        )
+        .await;
+        let err = d.click_at(800, 420, MouseButton::Left).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Permission(m)
+                if m.contains("授权未确认")
+                    && m.contains("auxiliary diagnostics")
+                    && m.contains("layout read failed")),
+            "pending authorization stays primary, geometry is diagnostic: {err:?}"
+        );
+        assert!(candidate_calls(&calls).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gnome_wayland_pending_with_failed_injection_keeps_auxiliary_diagnostics() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let failing = Box::new(GnomeCandidate {
+            name: "uinput",
+            eligible: true,
+            supports_move: true,
+            setup: SetupMode::Ready,
+            fail_injection: true,
+            calls: Arc::clone(&calls),
+        });
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                GnomeCandidate::boxed("libei", true, true, SetupMode::Pending, &calls),
+                failing,
+            ],
+        )
+        .await;
+        let err = d.click_at(800, 420, MouseButton::Left).await.unwrap_err();
+        assert!(
+            matches!(&err, AgentShellError::Permission(m)
+                if m.contains("授权未确认")
+                    && m.contains("auxiliary diagnostics")
+                    && m.contains("uinput write")),
+            "injection failure is diagnostic when authorization is pending: {err:?}"
+        );
+        assert!(candidate_calls(&calls).is_empty());
+    }
+
+    #[derive(Clone, Copy)]
+    enum BudgetedFallbackMode {
+        BeforeMove,
+        AfterMove,
+    }
+
+    /// 模拟带布局读取的后备：旧接口不与预算协作，带预算接口按剩余预算退出。
+    struct BudgetedFallback {
+        mode: BudgetedFallbackMode,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl BudgetedFallback {
+        fn record(&self, call: &str) {
+            self.calls
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(call.to_string());
+        }
+    }
+
+    #[async_trait]
+    impl InputService for BudgetedFallback {
+        fn name(&self) -> &'static str {
+            "uinput"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        fn gnome_absolute_pointer_eligible(&self) -> bool {
+            true
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> Result<(), SetupFailure> {
+            match self.mode {
+                BudgetedFallbackMode::BeforeMove => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Err(SetupFailure::CapabilityGap("unbudgeted layout read".into()))
+                }
+                BudgetedFallbackMode::AfterMove => Ok(()),
+            }
+        }
+        async fn ensure_ready_within(
+            &self,
+            _op: Op<'_>,
+            budget: Duration,
+        ) -> Result<(), SetupFailure> {
+            match self.mode {
+                BudgetedFallbackMode::BeforeMove => {
+                    tokio::time::sleep(budget).await;
+                    Err(SetupFailure::CapabilityGap(format!(
+                        "uinput: Mutter DisplayConfig layout read timed out within {}ms",
+                        budget.as_millis()
+                    )))
+                }
+                BudgetedFallbackMode::AfterMove => Ok(()),
+            }
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click_at(&self, _x: i32, _y: i32, _button: MouseButton) -> Result<()> {
+            self.record("move");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.record("button");
+            Ok(())
+        }
+        async fn mouse_click_at_within(
+            &self,
+            _x: i32,
+            _y: i32,
+            _button: MouseButton,
+            budget: Duration,
+        ) -> Result<()> {
+            self.record("move");
+            if matches!(self.mode, BudgetedFallbackMode::AfterMove) {
+                tokio::time::sleep(budget).await;
+                return Err(AgentShellError::Input(
+                    "uinput: Mutter DisplayConfig layout read timed out; button not submitted after move"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_receipt_survives_fallback_budget_exhaustion_before_move() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                Box::new(PendingSetupBackend {
+                    attempts: Arc::new(AtomicUsize::new(0)),
+                }),
+                Box::new(BudgetedFallback {
+                    mode: BudgetedFallbackMode::BeforeMove,
+                    calls: Arc::clone(&calls),
+                }),
+            ],
+        )
+        .await;
+        d.op_budget = Duration::from_millis(80);
+
+        let started = std::time::Instant::now();
+        let err = d
+            .click_at(800, 420, MouseButton::Left)
+            .await
+            .expect_err("fallback cannot complete");
+        assert!(
+            matches!(&err, AgentShellError::Permission(m)
+                if m.contains("授权未确认")
+                    && m.contains("auxiliary diagnostics")
+                    && m.contains("layout read timed out")),
+            "pending authorization must remain primary with fallback cause: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "must return within the operation budget instead of hitting the outer timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            candidate_calls(&calls).is_empty(),
+            "budget exhaustion before move must inject no event"
+        );
+        assert_eq!(d.pending_authorization_name().await, Some("pending"));
+    }
+
+    #[tokio::test]
+    async fn pending_receipt_survives_fallback_budget_exhaustion_after_move() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                Box::new(PendingSetupBackend {
+                    attempts: Arc::new(AtomicUsize::new(0)),
+                }),
+                Box::new(BudgetedFallback {
+                    mode: BudgetedFallbackMode::AfterMove,
+                    calls: Arc::clone(&calls),
+                }),
+            ],
+        )
+        .await;
+        d.op_budget = Duration::from_millis(80);
+
+        let started = std::time::Instant::now();
+        let err = d
+            .click_at(800, 420, MouseButton::Left)
+            .await
+            .expect_err("post-move layout check exhausts the remaining budget");
+        assert!(
+            matches!(&err, AgentShellError::Permission(m)
+                if m.contains("授权未确认")
+                    && m.contains("auxiliary diagnostics")
+                    && m.contains("button not submitted after move")),
+            "pending authorization must remain primary after the move budget runs out: {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "must return within the operation budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            candidate_calls(&calls),
+            vec!["move".to_string()],
+            "the move may be submitted, but no button and no replay after budget exhaustion"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            candidate_calls(&calls),
+            vec!["move".to_string()],
+            "no late button or replayed click may appear"
+        );
+        assert_eq!(d.pending_authorization_name().await, Some("pending"));
+    }
+
+    #[tokio::test]
+    async fn non_pending_failure_keeps_primary_error_and_fallback_layout_cause() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::GNOME,
+            vec![
+                GnomeCandidate::boxed(
+                    "libei",
+                    true,
+                    true,
+                    SetupMode::Unavailable("libei: portal ConnectToEIS session failed"),
+                    &calls,
+                ),
+                GnomeCandidate::boxed(
+                    "uinput",
+                    true,
+                    true,
+                    SetupMode::CapabilityGap(
+                        "uinput: Mutter DisplayConfig layout read failed: bus down",
+                    ),
+                    &calls,
+                ),
+            ],
+        )
+        .await;
+        let err = d.click_at(800, 420, MouseButton::Left).await.unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                AgentShellError::BackendUnavailable(m)
+                    if m.contains("ConnectToEIS session failed")
+                        && m.contains("auxiliary diagnostics")
+                        && m.contains("layout read failed")
+            ),
+            "primary category stays while the fallback layout cause remains visible: {err:?}"
+        );
+        assert!(
+            candidate_calls(&calls).is_empty(),
+            "setup failures must inject no events"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_gnome_click_at_keeps_two_segment_dispatch() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let d = InputDispatcher::from_candidates(
+            DesktopEnvironment::KDE,
+            vec![
+                GnomeCandidate::boxed("ydotool", true, false, SetupMode::Ready, &calls),
+                GnomeCandidate::boxed("uinput", true, true, SetupMode::Ready, &calls),
+            ],
+        )
+        .await;
+        d.click_at(100, 100, MouseButton::Left)
+            .await
+            .expect("two-segment click");
+        assert_eq!(
+            candidate_calls(&calls),
+            ["uinput: move 100,100", "ydotool: click Left"]
+        );
+    }
+
+    #[test]
+    fn click_at_requires_absolute_pointer_capability_name() {
+        assert_eq!(
+            Op::ClickAt(0, 0, MouseButton::Left).capability(),
+            "绝对坐标定位 (absolute-pointer)"
+        );
     }
 }

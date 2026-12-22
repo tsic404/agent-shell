@@ -895,25 +895,26 @@ async fn input_send(d: &mut Daemon, req: &Request) -> RpcResult {
     // 输入链的通道建立可能等 portal 授权弹窗；超过预算时给出可归因错误，而不是
     // 让 CLI 先等到自己的 5s 超时、把原因折叠成「daemon 无响应」。
     let budget = d.input_budget;
-    match tokio::time::timeout(budget, crate::input::execute(input.dispatcher(), op)).await {
-        Ok(result) => result?,
-        Err(_) => {
-            let backend = input.backend_name().unwrap_or("none");
-            return Err((
-                RpcErrorCode::BackendError,
-                format!(
-                    "input.send did not complete within {}ms on backend {backend}: the input \
+    let backend =
+        match tokio::time::timeout(budget, crate::input::execute(input.dispatcher(), op)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                let backend = input.backend_name().unwrap_or("none");
+                return Err((
+                    RpcErrorCode::BackendError,
+                    format!(
+                        "input.send did not complete within {}ms on backend {backend}: the input \
                      channel is still being established (portal RemoteDesktop/EIS authorization) \
                      or the backend is not responding; run `agent-shell doctor` for the current \
                      backend state",
-                    budget.as_millis()
-                ),
-            ));
-        }
-    }
-    // 回传实际注入后端（降级链可能已在本调用内推进 active）：CLI 据此打印
-    // "injected via …"，用户可分辨原生协议注入与降到 X11/uinput 的兜底注入。
-    let backend = input.backend_name().unwrap_or("unknown");
+                        budget.as_millis()
+                    ),
+                ));
+            }
+        };
+    // 回传本次实际完成注入的后端（候选排除时可能与持久的 active 不同）：
+    // CLI 据此打印 "injected via …"，用户可分辨原生协议注入与降到 X11/uinput
+    // 的兜底注入。
     Ok(json!({ "ok": true, "backend": backend }))
 }
 
@@ -5551,6 +5552,68 @@ mod tests {
         }
     }
 
+    /// GNOME 候选链夹具：ydotool 不参与绝对定位，uinput 以单候选完成点击。
+    struct GnomeReceiptBackend {
+        name: &'static str,
+        eligible: bool,
+        calls: std::sync::Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl agent_shell_input::InputService for GnomeReceiptBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        fn gnome_absolute_pointer_eligible(&self) -> bool {
+            self.eligible
+        }
+        async fn send_key(
+            &self,
+            _combo: &agent_shell_core::types::KeyCombo,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn type_text(
+            &self,
+            _text: &str,
+            _delay_ms: u32,
+        ) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, x: i32, y: i32) -> agent_shell_core::error::Result<()> {
+            self.calls
+                .lock()
+                .push(format!("{}:move:{x},{y}", self.name));
+            Ok(())
+        }
+        async fn mouse_click(
+            &self,
+            button: agent_shell_core::types::MouseButton,
+        ) -> agent_shell_core::error::Result<()> {
+            self.calls
+                .lock()
+                .push(format!("{}:click:{button:?}", self.name));
+            Ok(())
+        }
+        async fn mouse_click_at(
+            &self,
+            x: i32,
+            y: i32,
+            button: agent_shell_core::types::MouseButton,
+        ) -> agent_shell_core::error::Result<()> {
+            self.calls
+                .lock()
+                .push(format!("{}:click_at:{x},{y}:{button:?}", self.name));
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> agent_shell_core::error::Result<()> {
+            Ok(())
+        }
+    }
+
     async fn fake_input_handle(
         calls: std::sync::Arc<Mutex<Vec<String>>>,
         delay: Duration,
@@ -5606,6 +5669,71 @@ mod tests {
             .position(|c| c.starts_with("click:"))
             .expect("click");
         assert!(move_at < click_at, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn input_send_receipt_names_gnome_absolute_backend_without_changing_plain_routing() {
+        let mut d = test_daemon().await;
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        d.input = Some(
+            agent_shell_input::InputComponentHandle::from_candidates(
+                agent_shell_core::types::DesktopEnvironment::GNOME,
+                vec![
+                    Box::new(GnomeReceiptBackend {
+                        name: "ydotool",
+                        eligible: false,
+                        calls: std::sync::Arc::clone(&calls),
+                    }),
+                    Box::new(GnomeReceiptBackend {
+                        name: "uinput",
+                        eligible: true,
+                        calls: std::sync::Arc::clone(&calls),
+                    }),
+                ],
+            )
+            .await
+            .expect("GNOME receipt chain"),
+        );
+
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({
+                    "kind": "click",
+                    "payload": { "button": "left", "at": [800, 420] }
+                })),
+            ),
+        )
+        .await;
+        let v = resp
+            .result
+            .unwrap_or_else(|| panic!("input.send ok: {:?}", resp.error));
+        assert_eq!(v["backend"], "uinput");
+        assert_eq!(
+            calls.lock().as_slice(),
+            ["uinput:click_at:800,420:Left"],
+            "ydotool must be excluded from GNOME absolute clicks"
+        );
+
+        calls.lock().clear();
+        let resp = dispatch(
+            &mut d,
+            &req(
+                method::INPUT_SEND,
+                Some(json!({
+                    "kind": "click",
+                    "payload": { "button": "left", "at": null }
+                })),
+            ),
+        )
+        .await;
+        let v = resp.result.expect("plain click ok");
+        assert_eq!(
+            v["backend"], "ydotool",
+            "plain click keeps using the original active candidate"
+        );
+        assert_eq!(calls.lock().as_slice(), ["ydotool:click:Left"]);
     }
 
     #[tokio::test]

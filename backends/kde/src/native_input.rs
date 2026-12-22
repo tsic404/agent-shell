@@ -117,7 +117,7 @@ impl InputService for KWinNativeInput {
     fn supports(&self, op: Op<'_>) -> bool {
         match op {
             // 协议 v3 起有绝对指针；keyboard_key 自 v4 起（绑定区间 4..=5）。
-            Op::Move(..) => self.fake_input.version() >= 3,
+            Op::Move(..) | Op::ClickAt(..) => self.fake_input.version() >= 3,
             Op::Key(..) | Op::Text(..) => self.fake_input.version() >= 4,
             Op::Click(..) | Op::Scroll(..) => true,
         }
