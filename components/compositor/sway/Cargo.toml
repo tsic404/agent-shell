@@ -18,3 +18,6 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 parking_lot = "0.12"
+
+[dev-dependencies]
+wayland-client = { version = "0.31", features = ["log"] }

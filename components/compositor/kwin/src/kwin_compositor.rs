@@ -107,6 +107,10 @@ pub struct KWinCompositor {
     /// `/Scripting` 探测状态：0=未探测，1=瞬时失败，2=确证缺失，3=成功。
     /// 原子而非锁——doctor_lines(&self) 同步读取。
     scripting_probe: std::sync::atomic::AtomicU8,
+    /// X11 阻塞通道的在途任务上限：x11rb 的同步 `reply()` 无法从外部取消，
+    /// 超时返回后 `spawn_blocking` 任务仍在占用线程；不再接受新的排队任务，
+    /// 防止 X server 持续不答时调用方反复超时累积工作。
+    x11_blocking_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// `scripting_probe` 状态值。
@@ -117,6 +121,10 @@ const PROBE_UNSET: u8 = 0;
 const PROBE_FAIL_TRANSIENT: u8 = 1;
 const PROBE_FAIL_PERMANENT: u8 = 2;
 const PROBE_OK: u8 = 3;
+
+/// 同一 X11 通道允许同时在途的阻塞任务数。已启动的任务无法因调用方超时
+/// 而中止，因此用固定槽位把在途与积压限制在可预期范围内。
+const X11_BLOCKING_LIMIT: usize = 4;
 
 /// `/Scripting` 探测状态（缓存读端；见 [`Self::ensure_scripting_probe`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +361,7 @@ impl KWinCompositor {
             ewmh_monitor: AsyncMutex::new(None),
             wayland_monitor: AsyncMutex::new(None),
             scripting_probe: std::sync::atomic::AtomicU8::new(PROBE_UNSET),
+            x11_blocking_permits: Arc::new(tokio::sync::Semaphore::new(X11_BLOCKING_LIMIT)),
         })
     }
 
@@ -382,6 +391,7 @@ impl KWinCompositor {
             ewmh_monitor: AsyncMutex::new(None),
             wayland_monitor: AsyncMutex::new(None),
             scripting_probe: std::sync::atomic::AtomicU8::new(PROBE_UNSET),
+            x11_blocking_permits: Arc::new(tokio::sync::Semaphore::new(X11_BLOCKING_LIMIT)),
         })
     }
 
@@ -426,6 +436,7 @@ impl KWinCompositor {
             ewmh_monitor: AsyncMutex::new(None),
             wayland_monitor: AsyncMutex::new(None),
             scripting_probe: AtomicU8::new(probe),
+            x11_blocking_permits: Arc::new(tokio::sync::Semaphore::new(X11_BLOCKING_LIMIT)),
         }
     }
 
@@ -934,10 +945,7 @@ impl KWinCompositor {
     ///
     /// KWin 是 EWMH 合规 WM，两条列表都返回受管顶层窗口；`_STACKING` 额外给
     /// 层叠顺序（从底到顶），故优先。
-    fn x11_stacking_list(
-        &self,
-        x11: &X11DisplayServer,
-    ) -> agent_shell_core::error::Result<Vec<u32>> {
+    fn x11_stacking_list(x11: &X11DisplayServer) -> agent_shell_core::error::Result<Vec<u32>> {
         let stacking = x11.get_client_list_stacking()?;
         Ok(if stacking.is_empty() {
             x11.get_client_list()?
@@ -953,16 +961,43 @@ impl KWinCompositor {
     /// 单窗查询失败（BadWindow：枚举中途窗口销毁）跳过而非中止整条列表——
     /// 与 Wayland 分支 `filter_map` 口径一致；列表读取失败仍经 `?` 传播。
     fn x11_list_windows(
-        &self,
         x11: &X11DisplayServer,
     ) -> agent_shell_core::error::Result<Vec<WindowInfo>> {
-        let windows = self.x11_stacking_list(x11)?;
+        let windows = Self::x11_stacking_list(x11)?;
         // stacking order：从底到顶，索引越大越靠上。
         Ok(windows
             .iter()
             .enumerate()
             .filter_map(|(i, &w)| Self::x11_build_window_info(x11, w, i as u32).ok())
             .collect())
+    }
+
+    /// 把同步 X11 读取移出 tokio worker：x11rb 的 `reply()` 无超时，探针
+    /// 总预算只能在异步 await 上抢占；留在 worker 内会让超时失效并占住
+    /// daemon 状态锁，后续连接也无法在自身预算内应答。
+    ///
+    /// 槽位由阻塞任务自身持有到返回：调用方超时丢弃 `JoinHandle` 不会释放
+    /// 槽位，也不会停止已经排入线程池的任务；槽位耗尽时直接拒绝新任务，
+    /// 不形成无界积压。
+    async fn x11_blocking<T, F>(&self, f: F) -> agent_shell_core::error::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> agent_shell_core::error::Result<T> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.x11_blocking_permits)
+            .try_acquire_owned()
+            .map_err(|_| {
+                AgentShellError::BackendUnavailable(format!(
+                    "X11 blocking channel already has {X11_BLOCKING_LIMIT} tasks in flight; \
+                     refusing to queue another"
+                ))
+            })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|e| AgentShellError::Other(format!("kwin x11 blocking task join: {e}").into()))?
     }
 
     /// EWMH 单窗信息 → core `WindowInfo`（十进制 id + KDE 标签）。
@@ -975,6 +1010,7 @@ impl KWinCompositor {
         let app_id = x11.get_wm_class(window)?.unwrap_or_else(|| title.clone());
         let pid = x11.get_window_pid(window)?.unwrap_or(0);
         let geometry = x11.get_window_geometry(window)?;
+        let frame_geometry = x11.get_window_frame_geometry(window)?;
         let desktop = x11.get_window_desktop(window)?;
         let states_atoms = x11.get_window_states(window)?;
         let states = Self::x11_states_from_atoms(&states_atoms, x11.atoms());
@@ -999,10 +1035,9 @@ impl KWinCompositor {
             app_id,
             pid,
             geometry,
-            // X11 GetGeometry 返回内容几何（坐标相对 frame 窗口，非根坐标）；
-            // 含装饰的外框需 `_NET_FRAME_EXTENTS` + 坐标平移，本层不计算，
-            // 置 default（全零）表示未知——不得把内容几何误报为外框。
-            frame_geometry: Rect::default(),
+            // 外框几何取根坐标（含 WM 装饰窗框平移），与内容几何（相对窗框）
+            // 分开：WM 移动窗框时内容偏移可不变，根坐标才会反映位移。
+            frame_geometry,
             states,
             workspace_id,
             monitor_id: None,
@@ -1745,8 +1780,10 @@ impl CompositorComponent for KWinCompositor {
     /// X11 分支优先于 Scripting——部分 KWin 5.x X11 会话不注册 `/Scripting`
     /// 且 EWMH 无需事件聚合即可给出完整 `WindowInfo`。
     async fn list_windows(&self) -> agent_shell_core::error::Result<Vec<WindowInfo>> {
-        if let Some(x11) = self.x11.as_ref() {
-            return self.x11_list_windows(x11);
+        if let Some(x11) = self.x11.clone() {
+            return self
+                .x11_blocking(move || Self::x11_list_windows(&x11))
+                .await;
         }
         // Wayland：先探测 /Scripting。确证缺失（/Scripting 未注册）时原生通道
         // 是唯一枚举路径，不再回退 Scripting（同样缺省）；瞬时不可达时原生优先、
@@ -1764,19 +1801,22 @@ impl CompositorComponent for KWinCompositor {
     /// 当前活动窗口（可能为空——桌面无焦点）。X11 会话走 `_NET_ACTIVE_WINDOW`，
     /// Wayland 会话走 get_active_window.js。
     async fn get_active_window(&self) -> agent_shell_core::error::Result<Option<WindowInfo>> {
-        if let Some(x11) = self.x11.as_ref() {
-            let Some(w) = x11.get_active_window()? else {
-                return Ok(None);
-            };
-            // 活动窗口的 stacking_order 从 `_NET_CLIENT_LIST_STACKING` 查索引，
-            // 保持「越大越靠上」契约（与 list_windows 索引口径一致）；不在表内
-            // （枚举竞态）置 0。
-            let order = self
-                .x11_stacking_list(x11)?
-                .iter()
-                .position(|&x| x == w)
-                .unwrap_or(0) as u32;
-            return Ok(Some(Self::x11_build_window_info(x11, w, order)?));
+        if let Some(x11) = self.x11.clone() {
+            return self
+                .x11_blocking(move || {
+                    let Some(w) = x11.get_active_window()? else {
+                        return Ok(None);
+                    };
+                    // 活动窗口的 stacking_order 从 `_NET_CLIENT_LIST_STACKING` 查索引，
+                    // 保持「越大越靠上」契约（与 list_windows 索引口径一致）；不在表内
+                    // （枚举竞态）置 0。
+                    let order = Self::x11_stacking_list(&x11)?
+                        .iter()
+                        .position(|&x| x == w)
+                        .unwrap_or(0) as u32;
+                    Ok(Some(Self::x11_build_window_info(&x11, w, order)?))
+                })
+                .await;
         }
         let v = self.query(ScriptTemplate::GetActiveWindow, &[]).await?;
         Ok(if v.is_null() {
@@ -1796,11 +1836,9 @@ impl CompositorComponent for KWinCompositor {
             // 确认轮询含同步 sleep（最长 500ms），走 spawn_blocking 避免阻塞
             // tokio worker（§19 审查项：同步段不得占执行器线程）。
             let x11 = Arc::clone(x11);
-            return tokio::task::spawn_blocking(move || x11.activate_window_confirmed(window))
-                .await
-                .map_err(|e| {
-                    AgentShellError::Other(format!("kwin focus blocking task join: {e}").into())
-                })?;
+            return self
+                .x11_blocking(move || x11.activate_window_confirmed(window))
+                .await;
         }
         if let Some(p) = self.protocols() {
             if let Some(wm) = p.window_mgmt.as_ref() {
@@ -2024,14 +2062,77 @@ impl CompositorComponent for KWinCompositor {
         Ok(())
     }
 
-    /// 单窗查询：list_windows 过滤（协议 get_window_by_uuid 仅给对象句柄，
-    /// 属性仍需事件聚合——T3b 前以 Scripting 为准）。
+    /// 单窗查询：X11 走原始 EWMH 枚举；Wayland 的列表是逐窗详情投影，
+    /// 目标没出现不等于缺席——只有原始枚举明确否定才是 `WindowNotFound`。
     async fn get_window_info(&self, id: &WindowId) -> agent_shell_core::error::Result<WindowInfo> {
+        // X11：先查原始 EWMH 枚举，命中后直接构建该窗详情——不能复用
+        // `list_windows` 的投影结果，否则单个窗口的属性读取失败会被误报成
+        // `WindowNotFound`（窗口仍在原始枚举中）。
+        if let Some(x11) = self.x11.clone() {
+            let window = Self::x11_window_id(id)?;
+            let native_id = id.native_id.clone();
+            return self
+                .x11_blocking(move || {
+                    let stacking = Self::x11_stacking_list(&x11)?;
+                    let Some(order) = stacking.iter().position(|&w| w == window) else {
+                        return Err(AgentShellError::WindowNotFound(native_id));
+                    };
+                    Self::x11_build_window_info(&x11, window, order as u32)
+                })
+                .await;
+        }
         let windows = self.list_windows().await?;
-        windows
-            .into_iter()
-            .find(|w| w.id == *id)
-            .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
+        if let Some(window) = windows.into_iter().find(|w| w.id == *id) {
+            return Ok(window);
+        }
+        match self.window_presence(id).await? {
+            Some(false) => Err(AgentShellError::WindowNotFound(id.native_id.clone())),
+            Some(true) => Err(AgentShellError::Other(
+                format!(
+                    "window {:?} is present in the compositor enumeration but its detail \
+                     readback failed",
+                    id.native_id
+                )
+                .into(),
+            )),
+            None => Err(AgentShellError::Other(
+                format!(
+                    "window {:?} presence could not be determined from the compositor \
+                     enumeration",
+                    id.native_id
+                )
+                .into(),
+            )),
+        }
+    }
+
+    /// 原始窗口枚举是否仍包含目标，不经过逐窗详情投影。
+    ///
+    /// X11 复用 `X11DisplayServer::client_list_presence`（校验属性类型/格式，
+    /// 区分缺失/无效与有效空表，不能把无效枚举折叠成权威缺席）；Wayland 用
+    /// Scripting 原始数组（未过滤缺 id 项）或原生通道的 UUID stacking 列表，
+    /// 避免详情投影失败被当成缺席。
+    async fn window_presence(
+        &self,
+        id: &WindowId,
+    ) -> agent_shell_core::error::Result<Option<bool>> {
+        if let Some(x11) = self.x11.clone() {
+            let window = Self::x11_window_id(id)?;
+            return self
+                .x11_blocking(move || x11.client_list_presence(window))
+                .await;
+        }
+        match self.ensure_scripting_probe().await {
+            Ok(()) => scripting_window_presence(self, &id.native_id).await,
+            Err(KWinError::ScriptingUnavailable(_)) => {
+                native_window_presence(self, &id.native_id).await
+            }
+            Err(_) => match native_window_presence(self, &id.native_id).await {
+                Ok(Some(found)) => Ok(Some(found)),
+                Ok(None) => Ok(None),
+                Err(_) => scripting_window_presence(self, &id.native_id).await,
+            },
+        }
     }
 
     /// 工作区列表：X11 会话走 EWMH（`_NET_NUMBER_OF_DESKTOPS` +
@@ -2039,8 +2140,10 @@ impl CompositorComponent for KWinCompositor {
     /// list_workspaces.js，`/Scripting` 未注册时走 `org.kde.KWin.VirtualDesktopManager`
     /// 的 `desktops` + `current` 属性。
     async fn list_workspaces(&self) -> agent_shell_core::error::Result<Vec<WorkspaceInfo>> {
-        if let Some(x11) = self.x11.as_ref() {
-            return Self::x11_list_workspaces(x11);
+        if let Some(x11) = self.x11.clone() {
+            return self
+                .x11_blocking(move || Self::x11_list_workspaces(&x11))
+                .await;
         }
         // Wayland：Scripting 可用走 Scripting；确证缺失走 VirtualDesktopManager
         // （唯一路径，不再回退 Scripting）；瞬时不可达走 VirtualDesktopManager
@@ -2157,6 +2260,38 @@ impl CompositorComponent for KWinCompositor {
         })?;
         Ok(Box::new(stream))
     }
+}
+
+/// Scripting 窗口列表的原始 id 集合：非数组结果没有可用的权威枚举。
+async fn scripting_window_presence(
+    comp: &KWinCompositor,
+    native_id: &str,
+) -> agent_shell_core::error::Result<Option<bool>> {
+    let v = comp.query(ScriptTemplate::ListWindows, &[]).await?;
+    let Some(arr) = v.as_array() else {
+        return Ok(None);
+    };
+    Ok(Some(arr.iter().any(|w| {
+        w.get("id").and_then(Value::as_str) == Some(native_id)
+    })))
+}
+
+/// 原生通道的原始 UUID stacking 列表（未绑定或缺少快照时无权威枚举）。
+async fn native_window_presence(
+    comp: &KWinCompositor,
+    native_id: &str,
+) -> agent_shell_core::error::Result<Option<bool>> {
+    let protocols = comp.protocols.clone().ok_or_else(|| {
+        AgentShellError::BackendUnavailable(
+            "no wayland protocol channel (X11 session uses EWMH)".to_string(),
+        )
+    })?;
+    let uuids = tokio::task::spawn_blocking(move || protocols.stacking_order_uuids())
+        .await
+        .map_err(|e| {
+            AgentShellError::Other(format!("kwin stacking order blocking task join: {e}").into())
+        })??;
+    Ok(uuids.map(|uuids| uuids.iter().any(|uuid| uuid == native_id)))
 }
 
 /// 测试与诊断：通道组合摘要 + `/Scripting` 探测三态迁移。
@@ -4416,6 +4551,8 @@ mod tests {
     async fn get_window_info_reports_missing_window() {
         let bus = TestBus::start().await;
         let (fake, comp) = scripting_comp(&bus).await;
+        // 列表投影为空，原始枚举也明确为空：才是权威缺席。
+        fake.push_result(json!([]));
         fake.push_result(json!([]));
         let err = comp
             .get_window_info(&win_id("absent"))
@@ -4424,6 +4561,38 @@ mod tests {
         assert!(
             matches!(err, AgentShellError::WindowNotFound(_)),
             "got: {err:?}"
+        );
+    }
+
+    /// Wayland 原始枚举区分缺席与详情漏项：列表里的孤儿项不进投影，
+    /// 真实窗口 id 仍在原始数组中算存在；非数组结果不构成权威结论。
+    #[tokio::test]
+    async fn window_presence_uses_raw_scripting_enumeration() {
+        let bus = TestBus::start().await;
+        let (fake, comp) = scripting_comp(&bus).await;
+        fake.push_result(json!([
+            window_json("w-1", 10, 20, 800, 600),
+            { "title": "orphan" }
+        ]));
+        assert_eq!(
+            comp.window_presence(&win_id("w-1"))
+                .await
+                .expect("presence"),
+            Some(true)
+        );
+        fake.push_result(json!([window_json("w-2", 0, 0, 100, 100)]));
+        assert_eq!(
+            comp.window_presence(&win_id("w-1"))
+                .await
+                .expect("presence"),
+            Some(false)
+        );
+        fake.push_result(json!({ "unexpected": true }));
+        assert_eq!(
+            comp.window_presence(&win_id("w-1"))
+                .await
+                .expect("presence"),
+            None
         );
     }
 
@@ -4481,8 +4650,6 @@ mod tests {
         use x11rb::protocol::xproto::ConnectionExt as _;
         use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass};
         use x11rb::wrapper::ConnectionExt as _;
-        let bus = TestBus::start().await;
-        let comp = KWinCompositor::for_test(bridge(&bus).await, None).await;
         let conn = x11.connection();
         let win = conn.generate_id().expect("window id");
         conn.create_window(
@@ -4589,7 +4756,7 @@ mod tests {
         conn.flush().expect("flush");
         x11.sync().expect("sync");
 
-        let windows = comp.x11_list_windows(&x11).expect("stacking windows");
+        let windows = KWinCompositor::x11_list_windows(&x11).expect("stacking windows");
         assert_eq!(windows.len(), 1, "one managed window");
         let w = &windows[0];
         assert_eq!(w.id.native_id, win.to_string());
@@ -4626,8 +4793,457 @@ mod tests {
         .expect("client list");
         conn.flush().expect("flush");
         x11.sync().expect("sync");
-        let fallback = comp.x11_list_windows(&x11).expect("client list fallback");
+        let fallback = KWinCompositor::x11_list_windows(&x11).expect("client list fallback");
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].id.native_id, win.to_string());
+    }
+
+    /// KWin X11 的关闭确认要区分「枚举不可用」和「合法空表」：stacking 缺失、
+    /// fallback 属性类型不符时不能把无效回复折叠成权威缺席，否则写前命中的
+    /// 活目标会在发出关闭后被误确认并隐藏；旧只读投影不受影响。
+    #[tokio::test]
+    async fn x11_presence_distinguishes_invalid_enumeration_from_valid_absence() {
+        let Some(fixture) = agent_shell_displayserver_x11::test_fixture::PrivateDisplay::start()
+        else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let x11 = Arc::new(fixture.connect());
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let conn = x11.connection();
+        let root = x11.root_window();
+        let atoms = x11.atoms();
+
+        let create = |x: i16| {
+            let win = conn.generate_id().expect("window id");
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                win,
+                root,
+                x,
+                0,
+                100,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .expect("create window");
+            win
+        };
+        let win = create(0);
+        let gone = create(120);
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("stacking list");
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("client list");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+
+        let bus = TestBus::start().await;
+        let (fake, mut comp) = scripting_comp(&bus).await;
+        comp.x11 = Some(Arc::clone(&x11));
+        let target = WindowId {
+            native_id: win.to_string(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        assert_eq!(
+            comp.window_presence(&target).await.expect("valid list"),
+            Some(true)
+        );
+        let pre_write = comp.list_windows().await.expect("pre-write list");
+        assert!(
+            pre_write.iter().any(|w| w.id.native_id == target.native_id),
+            "target must be visible before close: {pre_write:?}"
+        );
+        // 发出关闭并收到应答，但目标窗口仍存活。
+        fake.push_result(json!({ "success": true }));
+        comp.close_window(&target)
+            .await
+            .expect("close request acknowledged");
+
+        // stacking 缺失 + fallback 类型不符：枚举不可用，绝不能确认缺席。
+        conn.delete_property(root, atoms._NET_CLIENT_LIST_STACKING)
+            .expect("delete stacking");
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::CARDINAL,
+            &[7],
+        )
+        .expect("wrong-type client list");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        assert_eq!(
+            comp.window_presence(&target)
+                .await
+                .expect("wrong-type fallback"),
+            None,
+            "wrong-type fallback must not confirm absence"
+        );
+        // 属性存在但格式不是 32：同样按枚举不可用处理。
+        conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW,
+            &[0, 0, 0, 0],
+        )
+        .expect("wrong-format client list");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        assert_eq!(
+            comp.window_presence(&target)
+                .await
+                .expect("wrong-format fallback"),
+            None,
+            "wrong-format fallback must not confirm absence"
+        );
+        // 旧只读投影仍保持宽松语义：不会因枚举不可用而报错。
+        assert!(
+            comp.list_windows()
+                .await
+                .expect("lenient projection list")
+                .is_empty(),
+            "read-only projection keeps existing lenient getter behavior"
+        );
+
+        // 两个属性都缺失：同样没有可用的原始枚举。
+        conn.delete_property(root, atoms._NET_CLIENT_LIST)
+            .expect("delete client list");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        assert_eq!(
+            comp.window_presence(&target).await.expect("both missing"),
+            None
+        );
+
+        // 有效回退：stacking 缺失，_NET_CLIENT_LIST 仍可判定存在/缺席。
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("client list fallback");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        assert_eq!(
+            comp.window_presence(&target).await.expect("valid fallback"),
+            Some(true)
+        );
+        let other = WindowId {
+            native_id: gone.to_string(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        assert_eq!(
+            comp.window_presence(&other)
+                .await
+                .expect("valid fallback absence"),
+            Some(false)
+        );
+
+        // 合法空表仍判缺席。
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &[],
+        )
+        .expect("empty stacking");
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW,
+            &[],
+        )
+        .expect("empty client list");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        assert_eq!(
+            comp.window_presence(&target).await.expect("valid empty"),
+            Some(false)
+        );
+
+        // 投影漏项反例：原始列表仍含目标，但目标窗口已销毁使详情投影失败；
+        // 存在性仍以原始枚举为准，不把投影失败当缺席。
+        conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &[win, gone],
+        )
+        .expect("stacking with gone window");
+        conn.destroy_window(gone).expect("destroy gone");
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+        let projected = comp.list_windows().await.expect("list skips BadWindow");
+        assert!(
+            projected.iter().all(|w| w.id.native_id != other.native_id),
+            "projection omits the destroyed window: {projected:?}"
+        );
+        assert_eq!(
+            comp.window_presence(&other)
+                .await
+                .expect("projection omission"),
+            Some(true),
+            "a projection omission is not authoritative absence"
+        );
+
+        conn.destroy_window(win).expect("destroy win");
+        for property in [atoms._NET_CLIENT_LIST, atoms._NET_CLIENT_LIST_STACKING] {
+            conn.delete_property(root, property)
+                .expect("cleanup property");
+        }
+        conn.flush().expect("flush");
+        x11.sync().expect("sync");
+    }
+
+    /// X server 停住时，同步 X11 读取必须离开 tokio worker：否则探针总截止
+    /// 无法抢占同步 reply()，且当前运行时上的其它任务（后续连接）也被占死。
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_x11_reads_yield_runtime_to_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let Some(fixture) = agent_shell_displayserver_x11::test_fixture::PrivateDisplay::start()
+        else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let x11 = fixture.connect();
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let conn = x11.connection();
+        let win = conn.generate_id().expect("window id");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            x11.root_window(),
+            0,
+            0,
+            100,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create window");
+        conn.change_property32(
+            PropMode::REPLACE,
+            x11.root_window(),
+            x11.atoms()._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("stacking list");
+        x11.sync().expect("sync");
+
+        let bus = TestBus::start().await;
+        let mut comp = KWinCompositor::for_test(bridge(&bus).await, None).await;
+        comp.x11 = Some(Arc::new(x11));
+        let target = WindowId {
+            native_id: win.to_string(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        assert_eq!(
+            comp.window_presence(&target).await.expect("warm presence"),
+            Some(true)
+        );
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        });
+        fixture.suspend();
+        let resume = std::thread::spawn({
+            let fixture = Arc::new(fixture);
+            move || {
+                std::thread::sleep(Duration::from_millis(500));
+                fixture.resume();
+            }
+        });
+
+        let ticks_before = ticks.load(Ordering::SeqCst);
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_millis(80), async {
+            tokio::join!(
+                comp.list_windows(),
+                comp.get_window_info(&target),
+                comp.window_presence(&target)
+            )
+        })
+        .await;
+        let elapsed = started.elapsed();
+        resume.join().expect("resume Xvfb");
+        let ticks_after = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+
+        assert!(
+            outcome.is_err(),
+            "stalled synchronous X11 probes must hit the outer deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "deadline must preempt the blocked X11 probe, elapsed {elapsed:?}"
+        );
+        assert!(
+            ticks_after > ticks_before,
+            "runtime must keep scheduling other work while X11 is blocked"
+        );
+    }
+
+    /// X server 持续不答时连续超时不能累计阻塞任务：同一通道只放行固定数量
+    /// 在途任务，槽位由任务自身持有到返回；其余请求立即拒绝而不是排队。
+    /// 恢复后旧任务结束并释放槽位，新的查询必须继续成功。
+    #[tokio::test]
+    async fn repeated_x11_timeouts_bound_in_flight_work_and_recover() {
+        use std::time::Instant;
+
+        let Some(fixture) = agent_shell_displayserver_x11::test_fixture::PrivateDisplay::start()
+        else {
+            eprintln!("skipped: Xvfb 未安装，无法建立私有 X11 夹具");
+            return;
+        };
+        let x11 = fixture.connect();
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass};
+        use x11rb::wrapper::ConnectionExt as _;
+        let conn = x11.connection();
+        let win = conn.generate_id().expect("window id");
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            win,
+            x11.root_window(),
+            0,
+            0,
+            100,
+            50,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .expect("create window");
+        conn.change_property32(
+            PropMode::REPLACE,
+            x11.root_window(),
+            x11.atoms()._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &[win],
+        )
+        .expect("stacking list");
+        x11.sync().expect("sync");
+
+        let bus = TestBus::start().await;
+        let mut comp = KWinCompositor::for_test(bridge(&bus).await, None).await;
+        comp.x11 = Some(Arc::new(x11));
+        let target = WindowId {
+            native_id: win.to_string(),
+            de_type: DesktopEnvironment::KDE,
+        };
+        assert_eq!(
+            comp.window_presence(&target).await.expect("warm presence"),
+            Some(true)
+        );
+
+        fixture.suspend();
+        let attempts = X11_BLOCKING_LIMIT + 8;
+        let mut stalled = 0usize;
+        let mut rejected = 0usize;
+        let mut unexpected = Vec::new();
+        let started = Instant::now();
+        for _ in 0..attempts {
+            match tokio::time::timeout(Duration::from_millis(60), comp.window_presence(&target))
+                .await
+            {
+                Err(_) => stalled += 1,
+                Ok(Err(AgentShellError::BackendUnavailable(message))) => {
+                    assert!(
+                        message.contains("X11 blocking channel"),
+                        "over-limit request must fail fast with the channel bound: {message}"
+                    );
+                    rejected += 1;
+                }
+                Ok(other) => unexpected.push(format!("{other:?}")),
+            }
+        }
+        let elapsed = started.elapsed();
+        // 先恢复 X server，保证阻塞任务结束并释放槽位，再断言结果。
+        fixture.resume();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut recovered = None;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), comp.window_presence(&target))
+                .await
+            {
+                Ok(Ok(present)) => {
+                    recovered = Some(present);
+                    break;
+                }
+                Ok(Err(AgentShellError::BackendUnavailable(_))) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(Err(other)) => unexpected.push(format!("recovery: {other}")),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+
+        assert!(
+            unexpected.is_empty(),
+            "only bounded in-flight tasks may stall; others must reject fast: {unexpected:?}"
+        );
+        assert_eq!(
+            stalled, X11_BLOCKING_LIMIT,
+            "repeated timeouts must not accumulate beyond the in-flight bound"
+        );
+        assert_eq!(
+            rejected,
+            attempts - X11_BLOCKING_LIMIT,
+            "over-limit requests must be refused instead of queued"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "refusing over-limit work must be immediate, elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            recovered,
+            Some(Some(true)),
+            "after the X server recovers, new queries must succeed"
+        );
     }
 }

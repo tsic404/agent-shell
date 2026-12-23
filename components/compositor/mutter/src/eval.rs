@@ -240,6 +240,49 @@ impl GnomeEvalBridge {
                      hasFocus: mw.has_focus() };
         }))"#;
 
+    /// 原始窗口标识列表：只看 actor 的 `meta_window.get_id()`，不读任何详情字段，
+    /// 因此逐窗详情投影失败或丢弃条目不会让仍存在的窗口被误判为缺席。
+    pub(crate) const LIST_WINDOW_IDS_JS: &'static str =
+        r#"JSON.stringify(global.get_window_actors().map(a => a.meta_window.get_id()))"#;
+
+    /// 原始标识列表是否包含目标（`false` 才是权威缺席；畸形载荷返回错误）。
+    pub(crate) fn raw_window_ids_contain(entries: &[Value], native_id: &str) -> Result<bool> {
+        let target = js_number(native_id)?
+            .parse::<u64>()
+            .map_err(|e| MutterError::Eval(format!("invalid window id `{native_id}`: {e}")))?;
+        let mut malformed = false;
+        let mut found = false;
+        for entry in entries {
+            match entry {
+                Value::Number(n) => match n.as_u64() {
+                    Some(id) => found |= id == target,
+                    None => malformed = true,
+                },
+                Value::String(s) => match s.parse::<u64>() {
+                    Ok(id) => found |= id == target,
+                    Err(_) => malformed = true,
+                },
+                _ => malformed = true,
+            }
+        }
+        if found {
+            return Ok(true);
+        }
+        if malformed {
+            return Err(MutterError::Eval(
+                "window ids payload contains a non-numeric entry".into(),
+            ));
+        }
+        Ok(false)
+    }
+
+    /// 原始窗口标识枚举是否仍包含目标。
+    pub async fn window_presence(&self, native_id: &str) -> Result<bool> {
+        let entries =
+            decode_list_payload(self.eval_js(Self::LIST_WINDOW_IDS_JS).await?, "window ids")?;
+        Self::raw_window_ids_contain(&entries, native_id)
+    }
+
     /// 列出全部窗口。
     ///
     /// gnome-shell 的 `Eval` 再包一层 `JSON.stringify`，脚本自身 stringify
@@ -380,7 +423,7 @@ impl GnomeEvalBridge {
 /// 脚本自身 `JSON.stringify` 后，线上 `result` 是带引号的 JSON 字符串，`eval_js`
 /// 单次解析停在 `Value::String`。解开只作用于列表载荷——`eval_js` 保持单次解析，
 /// `focus_window` 依赖字符串判定的判据不被改写。非数组明确失败（C-151）。
-fn decode_list_payload(value: Value, what: &str) -> Result<Vec<Value>> {
+pub(crate) fn decode_list_payload(value: Value, what: &str) -> Result<Vec<Value>> {
     let value = match value {
         Value::String(inner) => serde_json::from_str(&inner)
             .map_err(|e| MutterError::Eval(format!("{what} payload: {e}")))?,

@@ -11,5 +11,5 @@ pub mod icccm;
 pub mod test_fixture;
 
 pub use ewmh::server::X11DisplayServer;
-pub use ewmh::{moveresize_flags, wm_state_action, EwmhAtoms};
+pub use ewmh::{client_list_presence, moveresize_flags, wm_state_action, EwmhAtoms};
 pub use icccm::{size_hints_flags, wm_state as icccm_wm_state, WmProtocol, WmProtocolAtoms};

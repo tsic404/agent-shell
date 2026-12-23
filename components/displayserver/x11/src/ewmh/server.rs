@@ -249,6 +249,15 @@ impl X11DisplayServer {
         )
     }
 
+    /// `_NET_CLIENT_LIST` 的原始属性；缺失返回 `None`，存在空表返回 `Some(vec![])`。
+    pub fn get_client_list_optional(&self) -> Result<Option<Vec<x11rb::protocol::xproto::Window>>> {
+        self.get_property_u32_optional(
+            self.root,
+            self.atoms._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+        )
+    }
+
     /// `_NET_CLIENT_LIST_STACKING`：从底到顶的层叠顺序客户窗口列表。
     pub fn get_client_list_stacking(&self) -> Result<Vec<x11rb::protocol::xproto::Window>> {
         self.get_property_u32(
@@ -256,6 +265,40 @@ impl X11DisplayServer {
             self.atoms._NET_CLIENT_LIST_STACKING,
             AtomEnum::WINDOW.into(),
         )
+    }
+
+    /// `_NET_CLIENT_LIST_STACKING` 的原始属性；缺失返回 `None`，存在空表返回 `Some(vec![])`。
+    pub fn get_client_list_stacking_optional(
+        &self,
+    ) -> Result<Option<Vec<x11rb::protocol::xproto::Window>>> {
+        self.get_property_u32_optional(
+            self.root,
+            self.atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+        )
+    }
+
+    /// 原始 EWMH 客户列表是否仍含目标窗口（与 `list_windows` 同源优先级）。
+    ///
+    /// 只有至少一个属性有效（存在且类型/格式正确）时才回答存在/缺席；
+    /// 两个属性都不可用时没有可用的原始枚举，返回 `None`，不能把空表当
+    /// 缺席。`_NET_CLIENT_LIST_STACKING` 非空时以其为准，否则回退存在的
+    /// `_NET_CLIENT_LIST`；有效空表仍判缺席。
+    pub fn client_list_presence(
+        &self,
+        window: x11rb::protocol::xproto::Window,
+    ) -> Result<Option<bool>> {
+        let stacking = self.get_client_list_stacking_optional()?;
+        let client_list = if stacking.as_ref().is_none_or(Vec::is_empty) {
+            self.get_client_list_optional()?
+        } else {
+            None
+        };
+        Ok(client_list_presence(
+            stacking.as_deref(),
+            client_list.as_deref(),
+            window,
+        ))
     }
 
     /// `_NET_ACTIVE_WINDOW`：当前活动窗口（无焦点时为 `None`）。
@@ -374,6 +417,49 @@ impl X11DisplayServer {
             y: reply.y as i32,
             width: reply.width as i32,
             height: reply.height as i32,
+        })
+    }
+
+    /// 窗口外框在根窗口坐标系中的几何：客户窗口被 WM 重父化到装饰窗框时
+    /// 取父窗框，否则取窗口自身；坐标经 `TranslateCoordinates` 换算到根窗口。
+    ///
+    /// 与 [`Self::get_window_geometry`] 的区别：后者是 `GetGeometry` 的内容
+    /// 坐标，WM 平移整个窗框时客户区相对父窗框的偏移不变；本方法观察根坐标位移。
+    pub fn get_window_frame_geometry(
+        &self,
+        window: x11rb::protocol::xproto::Window,
+    ) -> Result<Rect> {
+        let tree = self
+            .conn
+            .query_tree(window)
+            .map_err(cerr)?
+            .reply()
+            .map_err(rerr)?;
+        let frame = if tree.parent != 0 && tree.parent != self.root {
+            tree.parent
+        } else {
+            window
+        };
+        let geometry = self
+            .conn
+            .get_geometry(frame)
+            .map_err(cerr)?
+            .reply()
+            .map_err(rerr)?;
+        let translated = self
+            .conn
+            .translate_coordinates(frame, self.root, 0, 0)
+            .map_err(cerr)?
+            .reply()
+            .map_err(rerr)?;
+        if !translated.same_screen {
+            return Ok(Rect::default());
+        }
+        Ok(Rect {
+            x: translated.dst_x as i32,
+            y: translated.dst_y as i32,
+            width: geometry.width as i32,
+            height: geometry.height as i32,
         })
     }
 
@@ -924,6 +1010,38 @@ impl X11DisplayServer {
             .collect())
     }
 
+    /// 读取 32 位属性并区分「属性缺失/类型或格式不符」与「有效空表」。
+    ///
+    /// 属性存在但请求的类型不符时，X11 正常返回非零实际类型与空数据，只看
+    /// `type_ == 0` 会把它解成有效空表，让仍存活的窗口被确认关闭。格式不符
+    /// 同样不是可用的 32 位枚举，因此这两类回复一律返回 `None`；属性存在
+    /// 且格式 32 时才按值解码。
+    fn get_property_u32_optional(
+        &self,
+        window: x11rb::protocol::xproto::Window,
+        property: u32,
+        type_: u32,
+    ) -> Result<Option<Vec<u32>>> {
+        let reply = self
+            .conn
+            .get_property(false, window, property, type_, 0, u32::MAX)
+            .map_err(cerr)?
+            .reply()
+            .map_err(rerr)?;
+        if reply.type_ != type_ || reply.format != 32 {
+            return Ok(None);
+        }
+        Ok(Some(
+            reply
+                .value
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_ne_bytes(*c))
+                .collect(),
+        ))
+    }
+
     pub fn get_property_string(
         &self,
         window: x11rb::protocol::xproto::Window,
@@ -943,6 +1061,24 @@ fn usize_flag(value: Option<&i32>, flag: u32) -> u32 {
         flag
     } else {
         0
+    }
+}
+
+/// 原始 EWMH 客户列表是否含目标窗口（与 `list_windows` 同源优先级）。
+///
+/// 只有属性实际有效时才回答存在/缺席；两个属性都不可用（缺失，或类型/格式
+/// 不符）说明当前没有可用的原始枚举，必须返回 `None` 而不是把空表当缺席。
+/// `_NET_CLIENT_LIST_STACKING` 非空时以其为准，否则回退存在的
+/// `_NET_CLIENT_LIST`；有效空表仍判缺席。
+pub fn client_list_presence(
+    stacking: Option<&[u32]>,
+    client_list: Option<&[u32]>,
+    window: u32,
+) -> Option<bool> {
+    match stacking {
+        Some(list) if !list.is_empty() => Some(list.contains(&window)),
+        Some(_) => Some(client_list.is_some_and(|list| list.contains(&window))),
+        None => client_list.map(|list| list.contains(&window)),
     }
 }
 
@@ -1607,6 +1743,70 @@ mod tests {
     }
 
     #[test]
+    fn optional_client_list_distinguishes_missing_from_valid_empty() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let _guard = root_prop_lock();
+        clear_root_props(&server);
+
+        assert_eq!(server.get_client_list_optional().unwrap(), None);
+        assert_eq!(server.get_client_list_stacking_optional().unwrap(), None);
+
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[],
+        );
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW.into(),
+            &[],
+        );
+
+        assert_eq!(
+            server.get_client_list_optional().unwrap(),
+            Some(Vec::<XWindow>::new())
+        );
+        assert_eq!(
+            server.get_client_list_stacking_optional().unwrap(),
+            Some(Vec::<XWindow>::new())
+        );
+        assert_eq!(server.get_client_list().unwrap(), Vec::<XWindow>::new());
+        assert_eq!(
+            server.get_client_list_stacking().unwrap(),
+            Vec::<XWindow>::new()
+        );
+
+        // 属性存在但类型不符：X11 返回实际类型与空数据，不能当作有效空表。
+        set_prop32(
+            &server,
+            server.root,
+            server.atoms()._NET_CLIENT_LIST,
+            AtomEnum::CARDINAL.into(),
+            &[7],
+        );
+        assert_eq!(server.get_client_list_optional().unwrap(), None);
+        assert_eq!(server.get_client_list().unwrap(), Vec::<XWindow>::new());
+
+        // 属性存在但格式不是 32：同样按枚举不可用处理。
+        set_prop8(
+            &server,
+            server.root,
+            server.atoms()._NET_CLIENT_LIST,
+            AtomEnum::WINDOW.into(),
+            &[0, 0, 0, 0],
+        );
+        assert_eq!(server.get_client_list_optional().unwrap(), None);
+
+        clear_root_props(&server);
+    }
+
+    #[test]
     fn active_window_treats_zero_pointer_as_no_focus() {
         let Some(server) = live_server() else {
             return;
@@ -1824,6 +2024,73 @@ mod tests {
         assert_eq!(server.window_depth(window).unwrap(), 24);
 
         destroy_test_window(&server, window);
+    }
+
+    #[test]
+    fn window_frame_geometry_tracks_reparented_frame_in_root_coordinates() {
+        let Some(server) = live_server() else {
+            return;
+        };
+        let frame = create_window_at(&server, 100, 200, 300, 250, 24);
+        let client = server.conn.generate_id().unwrap();
+        server
+            .conn
+            .create_window(
+                24,
+                client,
+                frame,
+                12,
+                34,
+                276,
+                218,
+                0,
+                x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+        server.sync().unwrap();
+
+        // 客户区坐标相对窗框；WM 平移整个窗框时它保持不变。
+        let content = server.get_window_geometry(client).unwrap();
+        assert_eq!((content.x, content.y), (12, 34));
+        let frame_rect = server.get_window_frame_geometry(client).unwrap();
+        assert_eq!(
+            frame_rect,
+            Rect {
+                x: 100,
+                y: 200,
+                width: 300,
+                height: 250
+            }
+        );
+
+        // 窗框移到新位置后，客户区偏移不变，但外框根坐标随之变化。
+        server
+            .conn
+            .configure_window(
+                frame,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .x(150)
+                    .y(260),
+            )
+            .unwrap();
+        server.sync().unwrap();
+        let content = server.get_window_geometry(client).unwrap();
+        assert_eq!((content.x, content.y), (12, 34));
+        let frame_rect = server.get_window_frame_geometry(client).unwrap();
+        assert_eq!(
+            frame_rect,
+            Rect {
+                x: 150,
+                y: 260,
+                width: 300,
+                height: 250
+            }
+        );
+
+        destroy_test_window(&server, client);
+        destroy_test_window(&server, frame);
     }
 
     #[test]

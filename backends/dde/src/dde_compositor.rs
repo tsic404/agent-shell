@@ -385,6 +385,14 @@ impl CompositorComponent for DdeCompositor {
         }
     }
 
+    async fn window_presence(&self, id: &WindowId) -> Result<Option<bool>> {
+        match &self.compositor {
+            Compositor::DeepinKwin(k) => k.window_presence(id).await,
+            Compositor::Treeland { .. } => Ok(None),
+            Compositor::X11(k) => k.window_presence(id).await,
+        }
+    }
+
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         match &self.compositor {
             Compositor::DeepinKwin(k) => k.list_workspaces().await,

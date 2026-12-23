@@ -21,6 +21,7 @@ const DBusInterface = `
 <node>
   <interface name="org.gnome.Shell.AgentShell">
     <method name="ListWindows"><arg type="s" direction="out"/></method>
+    <method name="ListWindowIds"><arg type="s" direction="out"/></method>
     <method name="ListWorkspaces"><arg type="s" direction="out"/></method>
     <method name="GetActiveWindow"><arg type="s" direction="out"/></method>
     <method name="FocusWindow"><arg type="u" name="window_id" direction="in"/></method>
@@ -46,7 +47,7 @@ const DBusInterface = `
 </node>`;
 
 // 返回字符串（JSON）的方法集合；其余方法无返回值（void）。
-const STRING_RETURN_METHODS = new Set(['ListWindows', 'ListWorkspaces', 'GetActiveWindow', 'GetMonitorLayout']);
+const STRING_RETURN_METHODS = new Set(['ListWindows', 'ListWindowIds', 'ListWorkspaces', 'GetActiveWindow', 'GetMonitorLayout']);
 
 // Meta.WindowType → 投影枚举名（core WindowType，首字母大写）。
 // 契约词表更窄：toolbar/combo 按语义就近归一（Utility/DropdownMenu）；
@@ -94,6 +95,7 @@ class AgentShellBridge {
         // 方法名 → 函数；返回值由 method_call 按签名打包成 D-Bus out 参数。
         this._impl = {
             ListWindows: () => this._listWindows(),
+            ListWindowIds: () => this._listWindowIds(),
             ListWorkspaces: () => this._listWorkspaces(),
             GetActiveWindow: () => this._getActiveWindow(),
             FocusWindow: id => this._withWindow(id, mw => mw.activate(global.get_current_time())),
@@ -327,6 +329,11 @@ class AgentShellBridge {
     _listWindows() {
         return JSON.stringify(global.get_window_actors().map(a =>
             JSON.parse(this._windowJson(a))));
+    }
+
+    // 原始窗口 id 列表：不读取标题/几何等详情，详情投影失败不会影响缺席判断。
+    _listWindowIds() {
+        return JSON.stringify(global.get_window_actors().map(a => a.meta_window.get_id()));
     }
 
     // 工作区列表：原生标识 = 0 基序号（与窗口载荷的 workspace 同一标识空间），

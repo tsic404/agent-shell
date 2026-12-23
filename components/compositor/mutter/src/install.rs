@@ -367,6 +367,19 @@ pub fn unavailable_recovery(is_installed: bool, enabled_state: &EnableProbe) -> 
     }
 }
 
+/// 已装载扩展缺少当前 daemon 依赖的方法：旧版 `extension.js` 仍在当前会话
+/// 生效，只更新 daemon 不会替换或重载它。更新与重载路径必须可执行，且在
+/// 发出任何写操作之前给出，避免先执行关闭再因 `UnknownMethod` 报错。
+pub fn outdated_extension_recovery(missing_methods: &[&str]) -> String {
+    format!(
+        "the loaded Shell Extension {EXTENSION_ID} does not declare {} (an older \
+         extension.js is still loaded in this GNOME session; updating the daemon \
+         alone does not replace it); run `agent-shell extension install` to write \
+         the current extension, then log out and back in to load it into a new session",
+        missing_methods.join(", ")
+    )
+}
+
 /// dconf 兜底：成功读到现有 `enabled-extensions` 后才增删本扩展并写回。
 ///
 /// 读失败或超时时绝不写回：`dconf` 服务激活可能慢于命令预算，把失败当成
