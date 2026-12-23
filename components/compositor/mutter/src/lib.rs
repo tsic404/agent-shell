@@ -21,7 +21,8 @@ mod fork_guard;
 mod mutter_compositor;
 
 pub use display_config::{
-    ApplyMethod, DisplayConfig, LogicalMonitor, MonitorLayout, MonitorMode, PhysicalMonitor,
+    read_desktop_layout, read_desktop_layout_within, ApplyMethod, DisplayConfig, LogicalMonitor,
+    MonitorLayout, MonitorMode, PhysicalMonitor, LAYOUT_READ_BUDGET,
 };
 pub use error::{MutterError, Result, EXTENSION_ID};
 pub use eval::GnomeEvalBridge;

@@ -119,7 +119,9 @@ impl CompositorBackend {
             return None;
         };
         let backend = std::sync::Arc::clone(self);
-        Some(std::sync::Arc::new(move || backend.desktop_geometry()))
+        Some(agent_shell_input::DesktopGeometrySource::Bounds(
+            std::sync::Arc::new(move || backend.desktop_geometry()),
+        ))
     }
 
     /// 事件源标注：KWin 会话按 Wayland/X11 细分；DDE 会话按合成器形态
@@ -635,11 +637,16 @@ impl Daemon {
             .as_deref()
             .and_then(CompositorBackend::kwin_native_input);
         // 传「几何来源」而非一次性快照：输入链在每次移动注入前重取，避免显示布局
-        // 变化后按过期包围盒换算 `--at`（rc=0 且位置错）。
-        let desktop_geometry = self
-            .compositor
-            .as_ref()
-            .and_then(CompositorBackend::desktop_geometry_source);
+        // 变化后按过期包围盒换算 `--at`（rc=0 且位置错）。GNOME Wayland 直接读取
+        // 同用户会话的 Mutter DisplayConfig 布局，不依赖 Shell 扩展窗口通道是否
+        // 装配成功（C-054）。
+        let desktop_geometry = if de_type == agent_shell_core::types::DesktopEnvironment::GNOME {
+            Some(gnome_desktop_layout_source())
+        } else {
+            self.compositor
+                .as_ref()
+                .and_then(CompositorBackend::desktop_geometry_source)
+        };
         let (assembled, reason) = agent_shell_input::detect_with_reason_and_native(
             de_type,
             native_input,
@@ -1159,6 +1166,20 @@ fn session_kind() -> String {
     }
 }
 
+/// GNOME Wayland 全桌面绝对定位的布局来源：同一用户会话的 DisplayConfig 只读
+/// 查询（C-054）。不依赖 GNOME Shell 扩展通道。
+fn gnome_desktop_layout_source() -> agent_shell_input::DesktopGeometrySource {
+    agent_shell_input::DesktopGeometrySource::Layout(std::sync::Arc::new(|budget| {
+        agent_shell_compositor_mutter::read_desktop_layout_within(capped_layout_read_budget(budget))
+    }))
+}
+
+/// 单次生产布局读取的封顶：即使调用方给出整条操作预算，一次
+/// `GetCurrentState` 也不超过 `LAYOUT_READ_BUDGET`（C-054 有界读取）。
+fn capped_layout_read_budget(budget: Duration) -> Duration {
+    budget.min(agent_shell_compositor_mutter::LAYOUT_READ_BUDGET)
+}
+
 /// 校验 fd 是否为真实 socket（纯函数，供单测注入）。
 ///
 /// `/proc/self/fd/{fd}` symlink 指向进程已打开文件；`metadata` 跟随 symlink，
@@ -1197,6 +1218,21 @@ mod tests {
     use super::*;
     use crate::test_support::{Sandbox, TestDaemon};
     use agent_shell_core::component::ComponentHealth;
+
+    #[test]
+    fn layout_read_budget_caps_a_single_production_read() {
+        let ceiling = agent_shell_compositor_mutter::LAYOUT_READ_BUDGET;
+        assert_eq!(
+            capped_layout_read_budget(Duration::from_secs(4)),
+            ceiling,
+            "a single read cannot inherit the whole operation budget"
+        );
+        assert_eq!(
+            capped_layout_read_budget(Duration::from_millis(120)),
+            Duration::from_millis(120),
+            "smaller remaining budgets keep their tighter deadline"
+        );
+    }
 
     #[tokio::test]
     async fn connect_survives_without_compositor() {

@@ -46,21 +46,19 @@ pub(crate) fn prepare(
     })
 }
 
-/// 经 active 后端执行一条已校验的输入操作。
+/// 经降级链执行一条已校验的输入操作，返回本次实际完成注入的后端名。
 pub(crate) async fn execute(
     dispatcher: &InputDispatcher,
     op: PreparedOp,
-) -> Result<(), (RpcErrorCode, String)> {
+) -> Result<&'static str, (RpcErrorCode, String)> {
     let r = match op {
-        PreparedOp::Key(combo) => dispatcher.send_key(&combo).await,
-        PreparedOp::TypeText(text) => dispatcher.type_text(&text, 0).await,
-        PreparedOp::Click(button, at) => {
-            if let Some((x, y)) = at {
-                dispatcher.mouse_move(x, y).await.map_err(map_input_err)?;
-            }
-            dispatcher.mouse_click(button).await
-        }
-        PreparedOp::Scroll(dx, dy) => dispatcher.mouse_scroll(dx, dy).await,
+        PreparedOp::Key(combo) => dispatcher.send_key_used(&combo).await,
+        PreparedOp::TypeText(text) => dispatcher.type_text_used(&text, 0).await,
+        PreparedOp::Click(button, at) => match at {
+            Some((x, y)) => dispatcher.click_at_used(x, y, button).await,
+            None => dispatcher.mouse_click_used(button).await,
+        },
+        PreparedOp::Scroll(dx, dy) => dispatcher.mouse_scroll_used(dx, dy).await,
     };
     r.map_err(map_input_err)
 }
@@ -487,7 +485,11 @@ mod tests {
         calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         failure: Option<AgentShellError>,
     ) -> InputDispatcher {
-        InputDispatcher::from_candidates(vec![Box::new(FakeBackend { calls, failure })]).await
+        InputDispatcher::from_candidates(
+            agent_shell_core::types::DesktopEnvironment::KDE,
+            vec![Box::new(FakeBackend { calls, failure })],
+        )
+        .await
     }
 
     #[tokio::test]
@@ -502,7 +504,7 @@ mod tests {
             PreparedOp::Click(MouseButton::Right, Some((10, 20))),
             PreparedOp::Scroll(3, -4),
         ] {
-            execute(&dispatcher, op).await.expect("execute");
+            let _ = execute(&dispatcher, op).await.expect("execute");
         }
         assert_eq!(
             calls.lock().unwrap().as_slice(),

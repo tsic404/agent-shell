@@ -150,6 +150,12 @@ impl InputService for RecordingInput {
         self.authorization_pending.load(Ordering::SeqCst)
     }
 
+    fn gnome_absolute_pointer_eligible(&self) -> bool {
+        // 夹具候选代表 libei / 已具备布局映射的 uinput：GNOME Wayland 的
+        // 绝对定位门控由 TC-input-03 的本地假后端单独覆盖排除场景。
+        true
+    }
+
     async fn ensure_ready(&self, _op: Op<'_>) -> std::result::Result<(), SetupFailure> {
         match self.setup {
             SetupBehaviour::Ready => {

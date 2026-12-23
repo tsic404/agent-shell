@@ -573,7 +573,13 @@ fn serve_eis(
                                         Some(&format!("virtual-{index}")),
                                         reis::eis::device::DeviceType::Virtual,
                                         group,
-                                        |_| {},
+                                        |device| {
+                                            if group.contains(
+                                                reis::event::DeviceCapability::PointerAbsolute,
+                                            ) {
+                                                device.device().region(0, 0, 1920, 1080, 1.0);
+                                            }
+                                        },
                                     );
                                     device.resumed();
                                     sequence += 1;

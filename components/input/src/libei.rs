@@ -54,8 +54,9 @@ pub const PORTAL_SESSION_BUDGET: std::time::Duration = std::time::Duration::from
 /// 这里只等它把 fd 释放、线程结束；仍叠加在命令预算（4s）之内。
 const WORKER_JOIN_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// EIS 设备枚举的静默窗口：最后一个 `DeviceAdded` 之后再等这么久收齐同批
-/// 设备；能力已覆盖所需接口时不必等满窗口。GNOME 把键盘与指针拆成多个
-/// `ei_device`，只取首个设备会漏掉其余能力。
+/// 设备；非 GNOME 会话能力已覆盖所需接口时不必等满窗口。GNOME 绝对定位需要
+/// 收齐全部绝对指针设备——第一台集齐全部接口时仍可能紧跟着覆盖另一块屏幕
+/// 的指针设备，只取首台会漏掉可覆盖目标的后备设备。
 const EI_DEVICE_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// libei/EIS 注入后端。
@@ -69,6 +70,10 @@ pub struct LibeiInput {
     session_budget: std::time::Duration,
     /// 单条命令等待建立的预算（生产为 [`LIBEI_SETUP_BUDGET`]；验收可缩短）。
     setup_budget: std::time::Duration,
+    /// 是否按 GNOME Wayland 绝对定位条款核对 EIS 区域覆盖并让位给后备。
+    ///
+    /// 其他会话保持原有 EIS 语义：不因区域广告缺失或未覆盖而拒绝移动。
+    gnome_absolute_pointer: bool,
 }
 
 /// 跨命令保留的建立状态。
@@ -159,6 +164,29 @@ struct EiDevice {
     pointer_absolute: Option<reis::ei::pointer_absolute::PointerAbsolute>,
     button: Option<reis::ei::button::Button>,
     scroll: Option<reis::ei::scroll::Scroll>,
+    /// EIS 声明的可覆盖区域（逻辑像素半开矩形，零面积区域已丢弃）。
+    regions: Vec<EisRegion>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EisRegion {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl EisRegion {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 {
+            return false;
+        }
+        let (x, y) = (x as u32, y as u32);
+        x >= self.x
+            && y >= self.y
+            && x < self.x.saturating_add(self.width)
+            && y < self.y.saturating_add(self.height)
+    }
 }
 
 impl EiDevice {
@@ -167,13 +195,33 @@ impl EiDevice {
         let pointer_absolute = device.interface();
         let button = device.interface();
         let scroll = device.interface();
+        let regions = device
+            .regions()
+            .iter()
+            .filter(|region| region.width > 0 && region.height > 0)
+            .map(|region| EisRegion {
+                x: region.x,
+                y: region.y,
+                width: region.width,
+                height: region.height,
+            })
+            .collect();
         Self {
             device,
             keyboard,
             pointer_absolute,
             button,
             scroll,
+            regions,
         }
+    }
+
+    /// 目标是否落在该设备声明的区域并集内（左/上含、右/下不含）。
+    ///
+    /// EIS 组合器会丢弃区域外的绝对移动，却仍处理随后的按钮事件；必须在
+    /// 注入前拒绝，不能把「移动被丢弃、按钮落在原位置」报成成功。
+    fn covers_target(&self, x: i32, y: i32) -> bool {
+        self.regions.iter().any(|region| region.contains(x, y))
     }
 
     fn has_any_used_interface(&self) -> bool {
@@ -191,6 +239,31 @@ impl EiSession {
 
     fn absolute_pointer_device(&self) -> Option<&EiDevice> {
         self.devices.iter().find(|d| d.pointer_absolute.is_some())
+    }
+
+    fn pointer_covering(&self, x: i32, y: i32) -> Option<&EiDevice> {
+        self.devices
+            .iter()
+            .find(|d| d.pointer_absolute.is_some() && d.covers_target(x, y))
+    }
+
+    fn covers_target(&self, x: i32, y: i32) -> bool {
+        self.pointer_covering(x, y).is_some()
+    }
+
+    fn target_outside_regions_message(&self, x: i32, y: i32) -> String {
+        let advertises_regions = self
+            .devices
+            .iter()
+            .filter(|d| d.pointer_absolute.is_some())
+            .any(|d| !d.regions.is_empty());
+        if advertises_regions {
+            format!("libei: target ({x},{y}) is outside the EIS absolute-pointer regions; no event injected")
+        } else {
+            format!(
+                "libei: absolute-pointer device advertises no EIS regions: ({x},{y}); no event injected"
+            )
+        }
     }
 
     fn button_device(&self) -> Option<&EiDevice> {
@@ -296,7 +369,15 @@ impl LibeiInput {
             state,
             session_budget,
             setup_budget,
+            gnome_absolute_pointer: false,
         })
+    }
+
+    /// 按 GNOME Wayland 绝对定位条款装配：目标必须由某台已授权 EIS 设备的区域
+    /// 覆盖；不覆盖时在注入前报能力缺口，让 dispatcher 落到后备。
+    pub fn with_gnome_absolute_pointer(mut self, enabled: bool) -> Self {
+        self.gnome_absolute_pointer = enabled;
+        self
     }
 
     /// 会话预算到期后关闭待确认的 portal 会话（C-161：无后续调用也要撤下界面）。
@@ -362,7 +443,14 @@ impl LibeiInput {
     /// [`Self::ensure_connected`] 的建立期结果：保留「授权待确认」与「通道
     /// 失败」的区别——前者不摘除候选，后者按 §19 重试/降级。
     async fn ensure_connected_setup(&self) -> std::result::Result<Arc<EiSession>, SetupFailure> {
-        let deadline = tokio::time::Instant::now() + self.setup_budget;
+        self.ensure_connected_setup_within(self.setup_budget).await
+    }
+
+    async fn ensure_connected_setup_within(
+        &self,
+        setup_budget: std::time::Duration,
+    ) -> std::result::Result<Arc<EiSession>, SetupFailure> {
+        let deadline = tokio::time::Instant::now() + setup_budget;
         let mut guard = self.state.lock().await;
         if let Some(s) = guard.session.as_ref() {
             return Ok(Arc::clone(s));
@@ -370,6 +458,7 @@ impl LibeiInput {
 
         // 1–4. portal RemoteDesktop 全流程（异步），拿到 EIS socket fd。
         let bus = self.bus.clone();
+        let collect_all_devices = self.gnome_absolute_pointer;
         let owned_fd =
             portal_connect_to_eis(&bus, &mut guard, self.session_budget, deadline).await?;
 
@@ -389,7 +478,9 @@ impl LibeiInput {
                     .enable_all()
                     .build()
                     .map_err(|e| AgentShellError::Input(format!("libei runtime: {e}")))?
-                    .block_on(async move { ei_handshake_and_negotiate(owned_fd, deadline).await })
+                    .block_on(async move {
+                        ei_handshake_and_negotiate(owned_fd, deadline, collect_all_devices).await
+                    })
             }),
         )
         .await
@@ -405,7 +496,7 @@ impl LibeiInput {
                 return Err(SetupFailure::Unavailable(AgentShellError::Timeout(
                     format!(
                         "libei: EIS handshake worker did not exit within the {}ms setup budget",
-                        self.setup_budget.as_millis()
+                        setup_budget.as_millis()
                     ),
                 )))
             }
@@ -480,6 +571,51 @@ impl LibeiInput {
         device.device.device().frame(0, Self::now_us());
         s.inner.flush().map_err(flush_err)
     }
+
+    async fn ensure_ready_inner(
+        &self,
+        op: Op<'_>,
+        setup_budget: std::time::Duration,
+    ) -> std::result::Result<(), SetupFailure> {
+        // 建立 portal→EI 会话（可能触发授权弹窗）但不注入：会话建立失败是通道级
+        // 失败（重试后降级）；建会话后才发现的能力缺口是另一类事实——门户可能
+        // 只授权部分设备（如仅 pointer 而缺 keyboard），此时该后端对本次操作
+        // 不可用但仍是其它操作的候选，不得因此被摘除。
+        let s = self.ensure_connected_setup_within(setup_budget).await?;
+        let missing = match op {
+            Op::Key(_) | Op::Text(..) => s.keyboard_device().is_none().then_some("keyboard"),
+            Op::Move(..) => s
+                .absolute_pointer_device()
+                .is_none()
+                .then_some("absolute-pointer"),
+            Op::Click(_) => s.button_device().is_none().then_some("button"),
+            Op::ClickAt(..) => {
+                if s.absolute_pointer_device().is_none() {
+                    Some("absolute-pointer")
+                } else if s.button_device().is_none() {
+                    Some("button")
+                } else {
+                    None
+                }
+            }
+            Op::Scroll(..) => s.scroll_device().is_none().then_some("scroll"),
+        };
+        if let Some(cap) = missing {
+            return Err(SetupFailure::CapabilityGap(format!(
+                "libei: no {cap} capability"
+            )));
+        }
+        if self.gnome_absolute_pointer {
+            if let Op::Move(x, y) | Op::ClickAt(x, y, _) = op {
+                if !s.covers_target(x, y) {
+                    return Err(SetupFailure::CapabilityGap(
+                        s.target_outside_regions_message(x, y),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 握手+协商结果（全部字段可跨线程传递）。
@@ -495,10 +631,11 @@ struct EiNegotiated {
 async fn ei_handshake_and_negotiate(
     owned_fd: zbus::zvariant::OwnedFd,
     deadline: tokio::time::Instant,
+    collect_all_devices: bool,
 ) -> Result<EiNegotiated> {
     match tokio::time::timeout_at(
         deadline,
-        ei_handshake_and_negotiate_inner(owned_fd, deadline),
+        ei_handshake_and_negotiate_inner(owned_fd, deadline, collect_all_devices),
     )
     .await
     {
@@ -514,6 +651,7 @@ async fn ei_handshake_and_negotiate(
 async fn ei_handshake_and_negotiate_inner(
     owned_fd: zbus::zvariant::OwnedFd,
     deadline: tokio::time::Instant,
+    collect_all_devices: bool,
 ) -> Result<EiNegotiated> {
     let std_fd: std::os::fd::OwnedFd = owned_fd.into();
     let ctx = reis::ei::Context::new(std::os::unix::net::UnixStream::from(std_fd))
@@ -565,7 +703,7 @@ async fn ei_handshake_and_negotiate_inner(
                     d.device.device().start_emulating(0, 1);
                     devices.push(d);
                     settle_deadline = Some(tokio::time::Instant::now() + EI_DEVICE_SETTLE);
-                    if devices_cover_used_interfaces(&devices) {
+                    if !collect_all_devices && devices_cover_used_interfaces(&devices) {
                         break;
                     }
                 }
@@ -1296,27 +1434,21 @@ impl InputService for LibeiInput {
         pending.awaiting_confirmation()
     }
 
+    fn gnome_absolute_pointer_eligible(&self) -> bool {
+        true
+    }
+
     async fn ensure_ready(&self, op: Op<'_>) -> Result<(), SetupFailure> {
-        // 建立 portal→EI 会话（可能触发授权弹窗）但不注入：会话建立失败是通道级
-        // 失败（重试后降级）；建会话后才发现的能力缺口是另一类事实——门户可能
-        // 只授权部分设备（如仅 pointer 而缺 keyboard），此时该后端对本次操作
-        // 不可用但仍是其它操作的候选，不得因此被摘除。
-        let s = self.ensure_connected_setup().await?;
-        let missing = match op {
-            Op::Key(_) | Op::Text(..) => s.keyboard_device().is_none().then_some("keyboard"),
-            Op::Move(..) => s
-                .absolute_pointer_device()
-                .is_none()
-                .then_some("absolute-pointer"),
-            Op::Click(_) => s.button_device().is_none().then_some("button"),
-            Op::Scroll(..) => s.scroll_device().is_none().then_some("scroll"),
-        };
-        match missing {
-            Some(cap) => Err(SetupFailure::CapabilityGap(format!(
-                "libei: no {cap} capability"
-            ))),
-            None => Ok(()),
-        }
+        self.ensure_ready_inner(op, self.setup_budget).await
+    }
+
+    async fn ensure_ready_within(
+        &self,
+        op: Op<'_>,
+        budget: std::time::Duration,
+    ) -> Result<(), SetupFailure> {
+        self.ensure_ready_inner(op, budget.min(self.setup_budget))
+            .await
     }
 
     async fn send_key(&self, combo: &KeyCombo) -> Result<()> {
@@ -1346,23 +1478,25 @@ impl InputService for LibeiInput {
 
     async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
         let s = self.ensure_connected().await?;
-        if let Some(device) = s.absolute_pointer_device() {
-            let pa = device
-                .pointer_absolute
-                .as_ref()
-                .expect("absolute_pointer_device carries pointer_absolute");
-            // EI 绝对指针使用设备坐标系的逻辑像素（与 region 同单位），
-            // 直接对应 CLI 的桌面逻辑坐标，不能再归一化。
-            pa.motion_absolute(x as f32, y as f32);
-            device.device.device().frame(0, Self::now_us());
-            s.inner.flush().map_err(flush_err)
+        let device = if self.gnome_absolute_pointer {
+            s.pointer_covering(x, y).ok_or_else(|| {
+                AgentShellError::BackendUnavailable(s.target_outside_regions_message(x, y))
+            })?
         } else {
-            // 能力缺失（本会话无绝对指针设备）——非「参数语义不满足」，
-            // 归 BackendUnavailable 而非 NotImplemented。
-            Err(AgentShellError::BackendUnavailable(
-                "libei: no absolute-pointer capability".into(),
-            ))
-        }
+            // 非 GNOME 会话延续原有语义：不按 EIS 区域广告拒绝目标。
+            s.absolute_pointer_device().ok_or_else(|| {
+                AgentShellError::BackendUnavailable("libei: no absolute-pointer capability".into())
+            })?
+        };
+        let pa = device
+            .pointer_absolute
+            .as_ref()
+            .expect("absolute_pointer_device carries pointer_absolute");
+        // EI 绝对指针使用设备坐标系的逻辑像素（与 region 同单位），
+        // 直接对应 CLI 的桌面逻辑坐标，不能再归一化。
+        pa.motion_absolute(x as f32, y as f32);
+        device.device.device().frame(0, Self::now_us());
+        s.inner.flush().map_err(flush_err)
     }
 
     async fn mouse_click(&self, button: MouseButton) -> Result<()> {
@@ -1561,7 +1695,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .map_err(|e| AgentShellError::Input(format!("libei runtime: {e}")))?
-                .block_on(async move { ei_handshake_and_negotiate(owned, deadline).await })
+                .block_on(async move { ei_handshake_and_negotiate(owned, deadline, false).await })
         });
         let joined = tokio::time::timeout(std::time::Duration::from_secs(2), worker)
             .await
@@ -2155,6 +2289,8 @@ mod tests {
     enum EisLayout {
         Combined,
         Split,
+        SplitDisplays,
+        GappedDisplays,
         KeyboardOnly,
     }
 
@@ -2162,7 +2298,7 @@ mod tests {
     enum EisRecord {
         Key(u32, bool),
         Button(u32, bool),
-        Motion(f32, f32),
+        Motion(String, f32, f32),
         Scroll(f32, f32),
         StartEmulating,
     }
@@ -2197,8 +2333,43 @@ mod tests {
                     | caps(DeviceCapability::PointerAbsolute)
                     | caps(DeviceCapability::Button)
                     | caps(DeviceCapability::Scroll),
-                |_| {},
+                |device| {
+                    device.device().region(0, 0, 1920, 1080, 1.0);
+                },
             )],
+            EisLayout::GappedDisplays => vec![seat.add_device(
+                Some("combined"),
+                reis::eis::device::DeviceType::Virtual,
+                caps(DeviceCapability::Keyboard)
+                    | caps(DeviceCapability::PointerAbsolute)
+                    | caps(DeviceCapability::Button)
+                    | caps(DeviceCapability::Scroll),
+                |device| {
+                    device.device().region(0, 0, 1920, 1080, 1.0);
+                    device.device().region(2000, 0, 1920, 1080, 1.0);
+                },
+            )],
+            EisLayout::SplitDisplays => vec![
+                seat.add_device(
+                    Some("primary"),
+                    reis::eis::device::DeviceType::Virtual,
+                    caps(DeviceCapability::Keyboard)
+                        | caps(DeviceCapability::PointerAbsolute)
+                        | caps(DeviceCapability::Button)
+                        | caps(DeviceCapability::Scroll),
+                    |device| {
+                        device.device().region(0, 0, 1920, 1080, 1.0);
+                    },
+                ),
+                seat.add_device(
+                    Some("secondary"),
+                    reis::eis::device::DeviceType::Virtual,
+                    caps(DeviceCapability::PointerAbsolute) | caps(DeviceCapability::Button),
+                    |device| {
+                        device.device().region(2000, 0, 1920, 1080, 1.0);
+                    },
+                ),
+            ],
             EisLayout::Split => vec![
                 seat.add_device(
                     Some("keyboard"),
@@ -2212,7 +2383,9 @@ mod tests {
                     caps(DeviceCapability::PointerAbsolute)
                         | caps(DeviceCapability::Button)
                         | caps(DeviceCapability::Scroll),
-                    |_| {},
+                    |device| {
+                        device.device().region(0, 0, 1920, 1080, 1.0);
+                    },
                 ),
             ],
             EisLayout::KeyboardOnly => vec![seat.add_device(
@@ -2248,7 +2421,11 @@ mod tests {
                 ));
             }
             EisRequest::PointerMotionAbsolute(motion) => {
-                rec.push(EisRecord::Motion(motion.dx_absolute, motion.dy_absolute));
+                rec.push(EisRecord::Motion(
+                    motion.device.name().unwrap_or("").to_string(),
+                    motion.dx_absolute,
+                    motion.dy_absolute,
+                ));
             }
             EisRequest::ScrollDelta(scroll) => {
                 rec.push(EisRecord::Scroll(scroll.dx, scroll.dy));
@@ -2383,13 +2560,25 @@ mod tests {
         setup_budget: std::time::Duration,
         records: EisRecords,
     ) -> (TestBus, zbus::Connection, LibeiInput) {
+        libei_fixture_for(inner, layout, session_budget, setup_budget, records, false).await
+    }
+
+    async fn libei_fixture_for(
+        inner: SharedPortal,
+        layout: EisLayout,
+        session_budget: std::time::Duration,
+        setup_budget: std::time::Duration,
+        records: EisRecords,
+        gnome_absolute_pointer: bool,
+    ) -> (TestBus, zbus::Connection, LibeiInput) {
         let bus = TestBus::start();
         install_eis_peer(&inner, layout, &records);
         let portal = spawn_portal_service(&bus, Arc::clone(&inner)).await;
         let input =
             LibeiInput::from_bus_with_budgets(bus.connect().await, session_budget, setup_budget)
                 .await
-                .expect("libei probe must accept the mock portal");
+                .expect("libei probe must accept the mock portal")
+                .with_gnome_absolute_pointer(gnome_absolute_pointer);
         (bus, portal, input)
     }
 
@@ -2513,12 +2702,12 @@ mod tests {
         input.type_text("aZ", 1).await.expect("type shifted letter");
 
         let rec = wait_for_records(&records, |r| {
-            r.contains(&EisRecord::Motion(120.0, 340.0))
+            r.contains(&EisRecord::Motion("pointer".into(), 120.0, 340.0))
                 && r.contains(&EisRecord::Scroll(3.0, 0.0))
                 && r.iter().filter(|e| matches!(e, EisRecord::Key(..))).count() >= 6
         })
         .await;
-        assert!(rec.contains(&EisRecord::Motion(120.0, 340.0)));
+        assert!(rec.contains(&EisRecord::Motion("pointer".into(), 120.0, 340.0)));
         assert!(rec.contains(&EisRecord::Button(0x110, true)));
         assert!(rec.contains(&EisRecord::Button(0x110, false)));
         assert!(rec.contains(&EisRecord::Scroll(0.0, -2.0)));
@@ -2557,6 +2746,406 @@ mod tests {
         input.send_key(&combo).await.expect("named key injection");
         let rec = wait_for_records(&records, |r| r.contains(&EisRecord::Key(1, false))).await;
         assert!(rec.contains(&EisRecord::Key(1, true)));
+    }
+
+    #[tokio::test]
+    async fn eis_absolute_pointer_rejects_gaps_and_outer_edges_without_injecting() {
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture_for(
+            Arc::clone(&inner),
+            EisLayout::GappedDisplays,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            Arc::clone(&records),
+            true,
+        )
+        .await;
+
+        // 两个区域 [0,1920) 与 [2000,3920)，高均为 [0,1080)：覆盖间隙、右边界、
+        // 下边界与负坐标，任何一处都不能产生移动或按钮。
+        let rejected = [
+            (1920, 420),
+            (1999, 1079),
+            (2000, 1080),
+            (3920, 500),
+            (-1, 100),
+            (100, -1),
+        ];
+        for (x, y) in rejected {
+            let move_err = input
+                .mouse_move(x, y)
+                .await
+                .expect_err("out-of-region move must fail");
+            assert!(
+                matches!(
+                    &move_err,
+                    AgentShellError::BackendUnavailable(m)
+                        if m.contains("outside the EIS absolute-pointer regions")
+                ),
+                "move ({x},{y}): {move_err:?}"
+            );
+            let click_err = input
+                .mouse_click_at(x, y, MouseButton::Left)
+                .await
+                .expect_err("out-of-region click must fail");
+            assert!(
+                matches!(
+                    &click_err,
+                    AgentShellError::BackendUnavailable(m)
+                        if m.contains("outside the EIS absolute-pointer regions")
+                ),
+                "click ({x},{y}): {click_err:?}"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        {
+            let rec = records.lock().expect("eis records");
+            assert!(
+                rec.iter()
+                    .all(|r| !matches!(r, EisRecord::Motion(..) | EisRecord::Button(..))),
+                "rejected targets must inject no motion or button: {rec:?}"
+            );
+        }
+
+        // 合法目标仍各命中一次：边界内含点与第二块屏幕内点。
+        input
+            .mouse_move(1500, 1079)
+            .await
+            .expect("in-region move on first display");
+        input
+            .mouse_click_at(2500, 500, MouseButton::Left)
+            .await
+            .expect("in-region click on second display");
+        let rec = wait_for_records(&records, |r| {
+            r.contains(&EisRecord::Motion("combined".into(), 1500.0, 1079.0))
+                && r.contains(&EisRecord::Motion("combined".into(), 2500.0, 500.0))
+                && r.contains(&EisRecord::Button(0x110, false))
+        })
+        .await;
+        let motions: Vec<&EisRecord> = rec
+            .iter()
+            .filter(|r| matches!(r, EisRecord::Motion(..)))
+            .collect();
+        assert_eq!(
+            motions,
+            vec![
+                &EisRecord::Motion("combined".into(), 1500.0, 1079.0),
+                &EisRecord::Motion("combined".into(), 2500.0, 500.0),
+            ],
+            "only the legal targets may reach the EIS peer"
+        );
+        assert!(rec.contains(&EisRecord::Button(0x110, true)));
+        assert!(rec.contains(&EisRecord::Button(0x110, false)));
+    }
+
+    #[tokio::test]
+    async fn eis_pointer_selects_device_covering_target() {
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture_for(
+            Arc::clone(&inner),
+            EisLayout::SplitDisplays,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            Arc::clone(&records),
+            true,
+        )
+        .await;
+
+        // 第一台设备 "primary" 只覆盖 [0,1920)；第二台 "secondary" 覆盖
+        // [2000,3920)。目标落在第二块屏幕时必须选到覆盖它的设备，不能因
+        // 第一台不覆盖就拒绝合法点。
+        input
+            .ensure_ready(Op::ClickAt(2500, 500, MouseButton::Left))
+            .await
+            .expect("second device covers the target");
+        input
+            .mouse_click_at(2500, 500, MouseButton::Left)
+            .await
+            .expect("click routed to covering device");
+        let rec = wait_for_records(&records, |r| {
+            r.contains(&EisRecord::Motion("secondary".into(), 2500.0, 500.0))
+                && r.contains(&EisRecord::Button(0x110, false))
+        })
+        .await;
+        assert!(rec.contains(&EisRecord::Motion("secondary".into(), 2500.0, 500.0)));
+
+        input
+            .ensure_ready(Op::ClickAt(1500, 100, MouseButton::Left))
+            .await
+            .expect("first device covers the target");
+        input
+            .mouse_click_at(1500, 100, MouseButton::Left)
+            .await
+            .expect("click on first device");
+        let rec = wait_for_records(&records, |r| {
+            r.contains(&EisRecord::Motion("primary".into(), 1500.0, 100.0))
+        })
+        .await;
+        assert!(rec.contains(&EisRecord::Motion("primary".into(), 1500.0, 100.0)));
+
+        // 两台设备的区域并集之外：建立期就报能力缺口（让位给后备），
+        // 直接注入也零事件。
+        let before = records.lock().expect("eis records").len();
+        let err = input
+            .ensure_ready(Op::ClickAt(1920, 420, MouseButton::Left))
+            .await
+            .expect_err("no EIS device covers the gap");
+        assert!(
+            matches!(err, SetupFailure::CapabilityGap(ref m)
+                if m.contains("outside the EIS absolute-pointer regions")),
+            "got: {err:?}"
+        );
+        assert!(
+            input
+                .mouse_click_at(1920, 420, MouseButton::Left)
+                .await
+                .is_err(),
+            "direct click on uncovered target must fail"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            records.lock().expect("eis records").len(),
+            before,
+            "an uncovered target must inject no motion or button"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_gnome_libei_keeps_unrestricted_region_behavior() {
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, input) = libei_fixture(
+            Arc::clone(&inner),
+            EisLayout::GappedDisplays,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            Arc::clone(&records),
+        )
+        .await;
+
+        // 非 GNOME 会话不应用 GNOME 的区域拒绝规则：原先 EIS 发送即成功的
+        // 行为保持不变（含区域空隙与外边界）。
+        input
+            .ensure_ready(Op::Move(1920, 420))
+            .await
+            .expect("non-GNOME setup does not reject target regions");
+        input
+            .mouse_move(1920, 420)
+            .await
+            .expect("non-GNOME move keeps previous semantics");
+        input
+            .mouse_click_at(1920, 420, MouseButton::Left)
+            .await
+            .expect("non-GNOME click keeps previous semantics");
+        let rec = wait_for_records(&records, |r| {
+            r.contains(&EisRecord::Motion("combined".into(), 1920.0, 420.0))
+                && r.contains(&EisRecord::Button(0x110, false))
+        })
+        .await;
+        assert!(rec.contains(&EisRecord::Motion("combined".into(), 1920.0, 420.0)));
+    }
+
+    #[tokio::test]
+    async fn gnome_dispatcher_falls_back_when_eis_does_not_cover_target() {
+        use agent_shell_core::types::{DesktopLayout, LayoutMode, Rect};
+
+        let inner = shared_portal();
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, libei) = libei_fixture_for(
+            Arc::clone(&inner),
+            EisLayout::GappedDisplays,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            Arc::clone(&records),
+            true,
+        )
+        .await;
+        let layout_source: crate::uinput::DesktopLayoutSource = Arc::new(|_| {
+            Ok(DesktopLayout {
+                serial: 7,
+                mode: LayoutMode::Logical,
+                monitors: vec![
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 4000,
+                        height: 1080,
+                    },
+                    Rect {
+                        x: 4000,
+                        y: 0,
+                        width: 1000,
+                        height: 1080,
+                    },
+                ],
+            })
+        });
+        let (uinput, uinput_events) =
+            crate::uinput::UinputInput::test_recording_with_layout(layout_source);
+        let dispatcher = crate::dispatcher::InputDispatcher::from_candidates(
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            vec![Box::new(libei), Box::new(uinput)],
+        )
+        .await;
+
+        // EIS 覆盖 [0,1920) 与 [2000,3920)，目标 (4500,500) 只有后备覆盖：
+        // EIS 在注入前让位，后备完成点击，EIS 零事件。
+        let used = dispatcher
+            .click_at_used(4500, 500, MouseButton::Left)
+            .await
+            .expect("fallback covers the target");
+        assert_eq!(used, "uinput");
+        let inputs = crate::uinput::UinputInput::test_recorded_inputs(&uinput_events);
+        assert_eq!(
+            inputs.iter().filter(|(kind, _, _)| *kind == 1).count(),
+            2,
+            "uinput must submit the button press and release: {inputs:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            records
+                .lock()
+                .expect("eis records")
+                .iter()
+                .all(|r| !matches!(r, EisRecord::Motion(..) | EisRecord::Button(..))),
+            "EIS must yield before injecting when its devices do not cover the target"
+        );
+
+        // 两条通道都不覆盖：非零报因、零注入、不重放。
+        let before_events = inputs.len();
+        let err = dispatcher
+            .click_at(6000, 600, MouseButton::Left)
+            .await
+            .expect_err("neither channel covers the target");
+        assert!(
+            matches!(&err, AgentShellError::BackendUnavailable(m)
+                if m.contains("outside the EIS absolute-pointer regions")
+                    && m.contains("outside the active desktop layout")),
+            "both channel reasons must be reported: {err:?}"
+        );
+        assert_eq!(
+            crate::uinput::UinputInput::test_recorded_inputs(&uinput_events).len(),
+            before_events,
+            "no fallback event may be injected for an uncovered target"
+        );
+        assert!(
+            records
+                .lock()
+                .expect("eis records")
+                .iter()
+                .all(|r| !matches!(r, EisRecord::Motion(..) | EisRecord::Button(..))),
+            "uncovered targets inject nothing on either channel"
+        );
+    }
+
+    struct BudgetExhaustingFallback;
+
+    #[async_trait]
+    impl InputService for BudgetExhaustingFallback {
+        fn name(&self) -> &'static str {
+            "uinput"
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+        fn gnome_absolute_pointer_eligible(&self) -> bool {
+            true
+        }
+        async fn ensure_ready(&self, _op: Op<'_>) -> std::result::Result<(), SetupFailure> {
+            // 旧实现不向候选下传剩余预算：这里会拖过操作预算，让外层通用超时
+            // 覆盖待授权主回执。
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Err(SetupFailure::CapabilityGap(
+                "unbudgeted fallback layout read".into(),
+            ))
+        }
+        async fn ensure_ready_within(
+            &self,
+            _op: Op<'_>,
+            budget: std::time::Duration,
+        ) -> std::result::Result<(), SetupFailure> {
+            tokio::time::sleep(budget).await;
+            Err(SetupFailure::CapabilityGap(format!(
+                "uinput: Mutter DisplayConfig layout read timed out within {}ms",
+                budget.as_millis()
+            )))
+        }
+        async fn send_key(&self, _combo: &KeyCombo) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str, _delay_ms: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_move(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_click(&self, _button: MouseButton) -> Result<()> {
+            Ok(())
+        }
+        async fn mouse_scroll(&self, _dx: i32, _dy: i32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_receipt_survives_fallback_layout_budget_exhaustion_without_replay() {
+        let inner = shared_portal();
+        inner.lock().unwrap().start = StepMode::Silent;
+        let records: EisRecords = Arc::new(StdMutex::new(Vec::new()));
+        let (_bus, _portal, libei) = libei_fixture_for(
+            Arc::clone(&inner),
+            EisLayout::Combined,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(60),
+            Arc::clone(&records),
+            true,
+        )
+        .await;
+        let mut dispatcher = crate::dispatcher::InputDispatcher::from_candidates(
+            agent_shell_core::types::DesktopEnvironment::GNOME,
+            vec![Box::new(libei), Box::new(BudgetExhaustingFallback)],
+        )
+        .await;
+        dispatcher.set_op_budget_for_test(std::time::Duration::from_millis(150));
+
+        let started = std::time::Instant::now();
+        let err = dispatcher
+            .click_at(800, 420, MouseButton::Left)
+            .await
+            .expect_err("fallback layout read exhausts the remaining budget");
+        assert!(
+            matches!(&err, AgentShellError::Permission(m)
+                if m.contains("授权未在本次命令预算内确认")
+                    && m.contains("auxiliary diagnostics")
+                    && m.contains("uinput: Mutter DisplayConfig layout read timed out")),
+            "pending authorization stays primary with fallback cause: {err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "pending receipt must return within the operation budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            dispatcher.pending_authorization_name().await,
+            Some("libei"),
+            "the original portal authorization request must stay resumable"
+        );
+        assert_eq!(
+            portal_calls(&inner),
+            (1, 1, 1, 0),
+            "budget exhaustion must not re-create or replay the portal request"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            records
+                .lock()
+                .expect("eis records")
+                .iter()
+                .all(|r| !matches!(r, EisRecord::Motion(..) | EisRecord::Button(..))),
+            "no late button or motion may be injected after budget exhaustion"
+        );
     }
 
     #[tokio::test]

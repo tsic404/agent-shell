@@ -63,6 +63,101 @@ impl Rect {
     }
 }
 
+// ───────────────────────── 桌面布局类型 ─────────────────────────
+
+/// Mutter DisplayConfig 的布局模式（`layout-mode` 属性）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutMode {
+    /// 逻辑布局模式：矩形为逻辑单位，宽高已按各逻辑显示器 scale 缩放。
+    #[default]
+    Logical,
+    /// 物理布局模式：矩形为物理像素，不做缩放除法。
+    Physical,
+}
+
+/// 读取或推导桌面布局失败的原因。
+///
+/// 读取失败（D-Bus/会话不可达）与布局无效（缺失或矛盾）是两类事实，调用方
+/// 必须分别归因，不得猜测几何。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutError {
+    /// 从会话读取 DisplayConfig 状态失败。
+    Read(String),
+    /// 返回的布局缺失或自相矛盾。
+    Invalid(String),
+}
+
+impl std::fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(msg) => write!(f, "layout read failed: {msg}"),
+            Self::Invalid(msg) => write!(f, "invalid layout: {msg}"),
+        }
+    }
+}
+
+/// 同一配置序号下的桌面活动布局。
+///
+/// `monitors` 为各活动逻辑显示器的矩形（左/上边含，右/下边不含），单位随
+/// `mode`：逻辑布局为逻辑单位，物理布局为物理像素。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopLayout {
+    /// Mutter DisplayConfig 配置序号；布局变化会递增。
+    pub serial: u32,
+    /// 布局模式。
+    pub mode: LayoutMode,
+    /// 活动逻辑显示器矩形。
+    pub monitors: Vec<Rect>,
+}
+
+impl DesktopLayout {
+    /// 目标是否落在活动矩形并集内（左/上含，右/下不含）。
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let x = i64::from(x);
+        let y = i64::from(y);
+        self.monitors.iter().any(|m| {
+            x >= i64::from(m.x)
+                && x < i64::from(m.x) + i64::from(m.width)
+                && y >= i64::from(m.y)
+                && y < i64::from(m.y) + i64::from(m.height)
+        })
+    }
+
+    /// 所有活动矩形的外接矩形；无有效矩形时为 None。
+    pub fn bounds(&self) -> Option<Rect> {
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
+        let mut any = false;
+        for m in &self.monitors {
+            if m.width <= 0 || m.height <= 0 {
+                continue;
+            }
+            let x0 = i64::from(m.x);
+            let y0 = i64::from(m.y);
+            let x1 = x0 + i64::from(m.width);
+            let y1 = y0 + i64::from(m.height);
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x1);
+            max_y = max_y.max(y1);
+            any = true;
+        }
+        if !any {
+            return None;
+        }
+        let width = i32::try_from(max_x - min_x).ok()?;
+        let height = i32::try_from(max_y - min_y).ok()?;
+        Some(Rect {
+            x: i32::try_from(min_x).ok()?,
+            y: i32::try_from(min_y).ok()?,
+            width,
+            height,
+        })
+    }
+}
+
 // ───────────────────────── 窗口类型 ─────────────────────────
 
 /// 窗口信息（窗口列表/查询/事件的统一数据结构）。

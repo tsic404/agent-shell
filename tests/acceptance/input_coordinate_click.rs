@@ -2,14 +2,17 @@
 //!
 //! - 场景：`input click --at X,Y` / `--button` / 不带 `--at`
 //! - 判据：指针到位并触发点击；默认位置行为一致
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-input-03`
+//! - 执行：`cargo test -p agent-shell-acceptance --test input-coordinate-click`
 //!
 //! 判定面是真实 daemon 的 `input.send`（真实 dispatch → 真实 dispatcher → 候选链），
 //! 候选链由夹具给出：链形复刻实测的 KDE Wayland 未绑定原生会话——无 ABS 轴的
 //! ydotool（active）+ 有桌面几何的 uinput 直写。据此断言：`--at` 按绝对坐标能力位
 //! 二次筛链（移动落到位、点击留给 active）、能力缺口不摘除候选、整链无该能力时
 //! 错误点名能力并携带原因、坏 `--at` 载荷不被当作「未指定坐标」（CLI 的
-//! `at: null` 形态与超出 32 位像素域的坐标各有用例锚定）。
+//! `at: null` 形态与超出 32 位像素域的坐标各有用例锚定）。GNOME Wayland 补充
+//! 场景验证 T·选择与回执：ydotool/xdotool 即使声明绝对轴也被排除，由合格的
+//! uinput 承接同一候选的移动与点击且回执为 uinput；仅按钮的 uinput 不声明
+//! `Move`，无坐标点击仍走原 active 候选并回报其名。
 //!
 //! 环境变量是进程级状态（夹具的 `headless_session`），本目标保持单个 `#[tokio::test]`。
 
@@ -30,6 +33,7 @@ use serde_json::{json, Value};
 struct RecordingBackend {
     name: &'static str,
     abs_capable: bool,
+    gnome_eligible: bool,
     calls: Arc<Mutex<Vec<String>>>,
 }
 
@@ -37,11 +41,13 @@ impl RecordingBackend {
     fn boxed(
         name: &'static str,
         abs_capable: bool,
+        gnome_eligible: bool,
         calls: &Arc<Mutex<Vec<String>>>,
     ) -> Box<dyn InputService> {
         Box::new(Self {
             name,
             abs_capable,
+            gnome_eligible,
             calls: Arc::clone(calls),
         })
     }
@@ -64,8 +70,12 @@ impl InputService for RecordingBackend {
         true
     }
 
+    fn gnome_absolute_pointer_eligible(&self) -> bool {
+        self.gnome_eligible
+    }
+
     fn supports(&self, op: Op<'_>) -> bool {
-        self.abs_capable || !matches!(op, Op::Move(..))
+        self.abs_capable || !matches!(op, Op::Move(..) | Op::ClickAt(..))
     }
 
     async fn ensure_ready(&self, _op: Op<'_>) -> Result<(), SetupFailure> {
@@ -89,6 +99,11 @@ impl InputService for RecordingBackend {
 
     async fn mouse_click(&self, button: MouseButton) -> Result<()> {
         self.record(format!("click {button:?}"));
+        Ok(())
+    }
+
+    async fn mouse_click_at(&self, x: i32, y: i32, button: MouseButton) -> Result<()> {
+        self.record(format!("click_at {x},{y} {button:?}"));
         Ok(())
     }
 
@@ -122,8 +137,8 @@ async fn coordinate_click_routes_by_absolute_pointer_capability() {
         .set_input_chain(
             DesktopEnvironment::KDE,
             vec![
-                RecordingBackend::boxed("ydotool", false, &calls),
-                RecordingBackend::boxed("uinput", true, &calls),
+                RecordingBackend::boxed("ydotool", false, false, &calls),
+                RecordingBackend::boxed("uinput", true, false, &calls),
             ],
         )
         .await;
@@ -199,8 +214,8 @@ async fn coordinate_click_routes_by_absolute_pointer_capability() {
         .set_input_chain(
             DesktopEnvironment::KDE,
             vec![
-                RecordingBackend::boxed("ydotool", false, &no_abs),
-                RecordingBackend::boxed("uinput", false, &no_abs),
+                RecordingBackend::boxed("ydotool", false, false, &no_abs),
+                RecordingBackend::boxed("uinput", false, false, &no_abs),
             ],
         )
         .await;
@@ -272,5 +287,89 @@ async fn coordinate_click_routes_by_absolute_pointer_capability() {
     assert!(
         recorded(&no_abs).is_empty(),
         "坏载荷不得触发任何注入（否则即为「看起来成功、实际点错位置」）"
+    );
+
+    // ── 场景 6：GNOME Wayland 候选选择（T·选择）──
+    // ydotool/xdotool 即使声明绝对轴也不得承接；合格的 uinput 同一候选完成
+    // 移动与点击。
+    let gnome_calls = Arc::new(Mutex::new(Vec::new()));
+    fixture
+        .set_input_chain(
+            DesktopEnvironment::GNOME,
+            vec![
+                RecordingBackend::boxed("ydotool", true, false, &gnome_calls),
+                RecordingBackend::boxed("xdotool", true, false, &gnome_calls),
+                RecordingBackend::boxed("uinput", true, true, &gnome_calls),
+            ],
+        )
+        .await;
+    let result = fixture
+        .call_ok(
+            method::INPUT_SEND,
+            Some(click_payload("left", Some(json!([800, 420])))),
+        )
+        .await;
+    assert_eq!(
+        recorded(&gnome_calls),
+        ["uinput: click_at 800,420 Left"],
+        "only a certified candidate may handle the move and click"
+    );
+    assert_eq!(
+        result["backend"], "uinput",
+        "the receipt must name the candidate that actually injected the GNOME click"
+    );
+    assert_eq!(
+        fixture.input_backend_name(),
+        Some("ydotool"),
+        "an excluded candidate stays active for operations without coordinates"
+    );
+    reset(&gnome_calls);
+    let result = fixture
+        .call_ok(method::INPUT_SEND, Some(click_payload("left", None)))
+        .await;
+    assert_eq!(
+        recorded(&gnome_calls),
+        ["ydotool: click Left"],
+        "a click without coordinates keeps using the original active candidate"
+    );
+    assert_eq!(result["backend"], "ydotool");
+
+    // 仅按钮的 uinput 不能声明 Move；无其他合格候选时须报因且不注入。
+    let buttons_only = Arc::new(Mutex::new(Vec::new()));
+    fixture
+        .set_input_chain(
+            DesktopEnvironment::GNOME,
+            vec![
+                RecordingBackend::boxed("ydotool", true, false, &buttons_only),
+                RecordingBackend::boxed("uinput", false, true, &buttons_only),
+            ],
+        )
+        .await;
+    let error = fixture
+        .call_err(
+            method::INPUT_SEND,
+            Some(click_payload("left", Some(json!([800, 420])))),
+        )
+        .await;
+    assert_eq!(error.code, RpcErrorCode::BackendUnavailable as i32);
+    assert!(
+        error.message.contains("absolute-pointer")
+            && error
+                .message
+                .contains("ydotool: excluded from GNOME Wayland"),
+        "the error must keep both exclusion and capability reasons: {}",
+        error.message
+    );
+    assert!(
+        recorded(&buttons_only).is_empty(),
+        "a buttons-only uinput must not receive a coordinate click"
+    );
+    fixture
+        .call_ok(method::INPUT_SEND, Some(click_payload("right", None)))
+        .await;
+    assert_eq!(
+        recorded(&buttons_only),
+        ["ydotool: click Right"],
+        "a click without coordinates stays available"
     );
 }

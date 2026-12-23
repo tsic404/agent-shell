@@ -2,7 +2,7 @@
 //!
 //! - 场景：`input key <combo>` 的修饰键组合、别名等价与非法键名
 //! - 判据：组合键触发对应动作；非法键名明确报错且非静默丢弃
-//! - 执行：`cargo test -p agent-shell-acceptance --test TC-input-01`
+//! - 执行：`cargo test -p agent-shell-acceptance --test input-key-and-portal-session`
 //!
 //! 判定面是真实 `input.send` → `input::prepare` → 真实 dispatcher → 候选链。
 //! 候选链由记录型夹具给出；"目标应用收到动作"的桌面侧观察需要真实会话，
@@ -313,8 +313,8 @@ async fn split_eis_devices_are_aggregated_for_all_input_paths() {
 }
 
 /// 整条命令预算取消复合命令时，pending portal 会话必须留在持久状态：
-/// `click --at` 首段降级成功后，第二段恢复 libei 被外层 4s 取消；用户随后
-/// 确认原弹窗，下一条命令接续同一会话完成建立，不重新授权。
+/// 非 GNOME 会话的 `click --at` 仍分两段，首段降级成功后，第二段恢复 libei
+/// 被外层 4s 取消；用户随后确认原弹窗，下一条命令接续同一会话完成建立，不重新授权。
 #[tokio::test]
 async fn cancelled_compound_command_keeps_pending_session_for_resume() {
     use acceptance::{serve_remote_desktop, FakeEis, RecordingInput, RemoteDesktopMock};
@@ -336,7 +336,7 @@ async fn cancelled_compound_command_keeps_pending_session_for_resume() {
     let mut fixture = Fixture::start().await;
     fixture
         .set_input_chain(
-            DesktopEnvironment::GNOME,
+            DesktopEnvironment::KDE,
             vec![Box::new(libei), Box::new(fallback.clone())],
         )
         .await;

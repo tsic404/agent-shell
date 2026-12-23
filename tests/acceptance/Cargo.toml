@@ -74,8 +74,8 @@ name = "TC-journey-03"
 path = "TC-journey-03.rs"
 
 [[test]]
-name = "TC-input-03"
-path = "TC-input-03.rs"
+name = "input-coordinate-click"
+path = "input_coordinate_click.rs"
 
 [[test]]
 name = "TC-tech-01"
@@ -186,8 +186,8 @@ name = "TC-workspaces-02"
 path = "TC-workspaces-02.rs"
 
 [[test]]
-name = "TC-input-01"
-path = "TC-input-01.rs"
+name = "input-key-and-portal-session"
+path = "input_key_and_portal_session.rs"
 
 [[test]]
 name = "TC-input-02"
