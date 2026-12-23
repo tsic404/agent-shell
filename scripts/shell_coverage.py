@@ -45,10 +45,20 @@ STRUCT_ONLY = {"{", "}", "fi", "done", "esac", "then", "else", ";;", ";&", "in"}
 FUNC_DEF = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{?$")
 CASE_PATTERN = re.compile(r"^[^()\s]+\)$")
 TRACE_LINE = re.compile(r"^\++(\d+):")
-STUB_COMMANDS = ["systemctl", "pkaction", "udevadm", "pkexec"]
+STUB_COMMANDS = [
+    "systemctl",
+    "pkaction",
+    "udevadm",
+    "pkexec",
+    "modprobe",
+    "loginctl",
+    "setpriv",
+    "id",
+]
 
 # 宿主 systemd 探测路径：沙箱副本改写为固定夹具，分支不再由宿主决定。
 HOST_SYSTEMD = "/run/systemd/system"
+HOST_UINPUT = "/dev/uinput"
 
 
 def shell_code_lines(path: str) -> list[int]:
@@ -68,15 +78,46 @@ def shell_code_lines(path: str) -> list[int]:
 
 def make_stubs(directory: str, log_path: str) -> None:
     """stub 记录收到的命令与参数；只吞副作用，不吞可核查的证据。"""
-    for name in STUB_COMMANDS:
+    log_line = f'printf \'%s %s\\n\' "${{0##*/}}" "$*" >> "{log_path}"\n'
+
+    def write(name: str, body: str) -> None:
         path = os.path.join(directory, name)
         with open(path, "w", encoding="utf-8") as handle:
-            handle.write(
-                "#!/bin/sh\n"
-                f'printf \'%s %s\\n\' "${{0##*/}}" "$*" >> "{log_path}"\n'
-                "exit 0\n"
-            )
+            handle.write("#!/bin/sh\n" + body)
         os.chmod(path, 0o755)
+
+    for name in STUB_COMMANDS:
+        write(name, log_line + "exit 0\n")
+
+    # udevadm info / loginctl / id 返回固定夹具值，让活动 seat 分支与 ACL
+    # 核对路径真实执行；其余命令只记录调用并成功。
+    write(
+        "udevadm",
+        log_line
+        + 'if [ "$1" = "info" ]; then\n    echo "ID_SEAT=seat0"\nfi\n'
+        + "exit 0\n",
+    )
+    write(
+        "loginctl",
+        log_line
+        + 'if [ "$1" = "show-seat" ]; then\n'
+        + '    echo "ActiveSession=c1"\n'
+        + 'elif [ "$1" = "show-session" ]; then\n'
+        + '    case "$*" in\n'
+        + '        *--property=User*) echo "User=1000" ;;\n'
+        + "    esac\n"
+        + '    case "$*" in\n'
+        + '        *--property=Active*) echo "Active=yes" ;;\n'
+        + "    esac\n"
+        + '    case "$*" in\n'
+        + '        *--property=Remote*) echo "Remote=no" ;;\n'
+        + "    esac\n"
+        + '    case "$*" in\n'
+        + '        *--property=Seat*) echo "Seat=seat0" ;;\n'
+        + "    esac\n"
+        + "fi\nexit 0\n",
+    )
+    write("id", log_line + 'echo "1000"\nexit 0\n')
 
 
 BASH = shutil.which("bash") or "/bin/bash"
@@ -155,9 +196,8 @@ def run_suite(root: str, stub_dir: str, home: str) -> dict[str, set[int]]:
         if not present and matched:
             failures.append(f"{label} 不应调用 [{command}]，实际 {calls}")
 
-    def hook_copy(name: str, with_systemd: bool) -> str:
-        """把 Debian 钩子复制到沙箱，宿主 systemd 路径换成固定夹具。"""
-        source = os.path.join(root, "packaging/debian", name)
+    def hook_copy(source: str, name: str, with_systemd: bool) -> str:
+        """把随包钩子复制到沙箱，宿主 systemd 与设备路径换成固定夹具。"""
         with open(source, encoding="utf-8") as handle:
             text = handle.read()
         if text.count(HOST_SYSTEMD) == 0:
@@ -167,6 +207,11 @@ def run_suite(root: str, stub_dir: str, home: str) -> dict[str, set[int]]:
         if with_systemd:
             os.makedirs(fixture, exist_ok=True)
         rewritten = text.replace(HOST_SYSTEMD, fixture)
+        if HOST_UINPUT in text:
+            dev_fixture = os.path.join(home, f"uinput-{marker}")
+            with open(dev_fixture, "w", encoding="utf-8") as handle:
+                handle.write("")
+            rewritten = rewritten.replace(HOST_UINPUT, dev_fixture)
         copy_path = os.path.join(home, f"{name}-{marker}")
         with open(copy_path, "w", encoding="utf-8") as handle:
             handle.write(rewritten)
@@ -187,7 +232,7 @@ def run_suite(root: str, stub_dir: str, home: str) -> dict[str, set[int]]:
         marker = "systemd-present" if with_systemd else "systemd-absent"
         for hook, argument in (("postinst", "configure"), ("prerm", "remove")):
             original = os.path.join(root, "packaging/debian", hook)
-            copy_path = hook_copy(hook, with_systemd)
+            copy_path = hook_copy(original, hook, with_systemd)
             for package, expected_commands in packages.items():
                 label = f"{marker}:{hook}:{package}"
                 calls = sample(
@@ -206,22 +251,63 @@ def run_suite(root: str, stub_dir: str, home: str) -> dict[str, set[int]]:
                         "systemctl disable agent-shell-rootd.service",
                         with_systemd,
                     )
+                if hook == "postinst" and package == "agent-shell":
+                    expect(label, calls, "modprobe uinput", with_systemd)
+                    expect(
+                        label, calls, "udevadm control --reload-rules", with_systemd
+                    )
+                    if with_systemd and not any(
+                        entry.startswith("setpriv ") for entry in calls
+                    ):
+                        failures.append(
+                            f"{label} 未以活动 seat UID 打开设备，实际 {calls}"
+                        )
+                elif hook == "postinst":
+                    expect(label, calls, "modprobe uinput", False)
 
     arch_install = os.path.join(root, "packaging/arch/agent-shell.install")
-    for hook, command in (
-        ("post_install", "systemctl --global enable agent-shell-daemon.service"),
-        ("post_upgrade", "systemctl --global enable agent-shell-daemon.service"),
-        ("pre_remove", "systemctl --global disable agent-shell-daemon.service"),
+    arch_copy = hook_copy(arch_install, "agent-shell.install", True)
+    for hook, expected in (
+        (
+            "post_install",
+            [
+                "systemctl --global enable agent-shell-daemon.service",
+                "modprobe uinput",
+                "udevadm control --reload-rules",
+                "udevadm trigger --subsystem-match=misc --sysname-match=uinput",
+                "udevadm settle",
+                "loginctl show-seat seat0 --property=ActiveSession",
+            ],
+        ),
+        (
+            "post_upgrade",
+            [
+                "systemctl --global enable agent-shell-daemon.service",
+                "modprobe uinput",
+                "udevadm control --reload-rules",
+                "udevadm trigger --subsystem-match=misc --sysname-match=uinput",
+                "udevadm settle",
+                "loginctl show-seat seat0 --property=ActiveSession",
+            ],
+        ),
+        ("pre_remove", ["systemctl --global disable agent-shell-daemon.service"]),
     ):
         label = f"arch:{hook}"
         calls = sample(
             label,
             arch_install,
-            ["-c", f'. "$1"; {hook}', "bash", arch_install],
+            ["-c", f'. "$1"; {hook}', "bash", arch_copy],
             0,
         )
-        if calls != [command]:
-            failures.append(f"{label} 期望只调用 [{command}]，实际 {calls}")
+        if hook == "pre_remove":
+            if calls != expected:
+                failures.append(f"{label} 期望只调用 {expected}，实际 {calls}")
+        else:
+            for command in expected:
+                if command not in calls:
+                    failures.append(f"{label} 未调用 [{command}]，实际 {calls}")
+            if not any(entry.startswith("setpriv ") for entry in calls):
+                failures.append(f"{label} 未以活动 seat UID 打开设备，实际 {calls}")
 
     # 真实 rootd-pkexec 会 exec /usr/bin/agent-shell-rootd；在副本里把该绝对
     # 路径换成 stub，行号不变，宿主真实二进制绝不会被调用。

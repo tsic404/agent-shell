@@ -92,10 +92,12 @@ AC-123 贡献命中。新增同类用例时同步登记。
   coverage 数据时 `js_coverage.py` 退出 2，gate 失败，不报达标。
 - **随包脚本行口径**：可执行行排除空行、注释、纯结构行（`{`/`}`/`fi`/`done`/
   `esac`/`then`/`else`/`;;`）、函数定义头与 case 模式行；`bash -x` 的
-  `PS4='+${LINENO}: '` trace 给出命中行。systemctl/pkaction/udevadm/pkexec
-  由 stub 顶替并记录收到的命令与参数；Debian 钩子的 `/run/systemd/system`
-  在沙箱副本中改写为固定夹具，有/无 systemd 两轮分别断言调用的命令，Arch
-  三个钩子逐个执行、逐个断言，任一钩子失败或缺采样都判不可判定。
+  `PS4='+${LINENO}: '` trace 给出命中行。systemctl/pkaction/udevadm/pkexec/
+  modprobe/loginctl/setpriv/id 由 stub 顶替并记录收到的命令与参数（udevadm
+  info、loginctl、id 返回固定活动 seat 夹具值）；钩子里的
+  `/run/systemd/system` 与 `/dev/uinput` 在沙箱副本中改写为固定夹具，有/无
+  systemd 两轮分别断言调用的命令，Arch 三个钩子逐个执行、逐个断言，任一钩子
+  失败或缺采样都判不可判定。
 - **每次新鲜数据**：只删除本入口上一次的产物（`lcov.*.info`、`js.lcov`、
   `shell.lcov`、`summary.json`、`report.txt`、`manifest.json`、
   `js-coverage/`），自定义 `COVERAGE_DIR` 里的无关文件与锁文件保留；每轮测试

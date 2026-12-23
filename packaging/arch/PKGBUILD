@@ -11,11 +11,23 @@ license=('MIT')
 # 恒走 BE（--no-default-features）：构建不编译 portal-screencast，无需 PipeWire
 # dev 头，故 makedepends 不列 pipewire（运行时依赖仍见 package_agent-shell）。
 makedepends=('cargo' 'pkg-config' 'systemd' 'polkit')
-source=("agent-shell::git+$url")
+
+# 构建输入固定为外层 checkout 的提交：makepkg 从该提交取源码，不使用仓库
+# 默认分支的最新提交，从而保证外层 checkout 与包内产物可追溯到同一版本。
+_pkgdir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+_repo_root="$(cd "$_pkgdir/../.." && pwd)"
+_commit="${AGENT_SHELL_SOURCE_COMMIT:-$(git -C "$_repo_root" -c safe.directory="$_repo_root" rev-parse HEAD 2>/dev/null || true)}"
+if [ -z "$_commit" ]; then
+    echo "PKGBUILD: cannot determine source commit from $_repo_root (run from a git checkout)" >&2
+    exit 1
+fi
+source=("agent-shell::git+$url#commit=$_commit")
 sha256sums=('SKIP')
 
 build() {
     cd "$srcdir/agent-shell"
+    # 无 .git 时也能在二进制里报告来源修订（§20.7）。
+    export AGENT_SHELL_GIT_COMMIT="$(printf '%s' "$_commit" | cut -c1-7)"
     # D2 编译策略：release profile lto + strip（Cargo.toml [profile.release]）。
     # 恒走 BE：--no-default-features（portal-screencast 关闭，capture 走
     # Screenshot/X11 降级链）。portal-screencast 依赖 libspa-sys 0.10.1 的 bindgen
@@ -29,7 +41,7 @@ build() {
 package_agent-shell() {
     pkgdesc="Agent Shell — Linux desktop agent shell (daemon + CLI + MCP)"
     # pipewire：portal-screencast feature（默认）所需（ScreenCast 流式路径运行时库）。
-    depends=('systemd' 'xdg-desktop-portal' 'pipewire' 'hicolor-icon-theme')
+    depends=('systemd' 'xdg-desktop-portal' 'pipewire' 'hicolor-icon-theme' 'acl' 'kmod' 'util-linux')
     optdepends=('ydotool: input injection fallback (/dev/uinput)'
                 'gnome-shell: GNOME Shell Extension host')
     # 安装钩子在安装/升级时全局启用 user 单元（AC-113：无需手工 enable）。
@@ -47,9 +59,12 @@ package_agent-shell() {
     # X-KDE-Wayland-Interfaces 的客户端通告）
     install -Dm644 daemon/org.agentshell.Daemon.desktop \
         "$pkgdir/usr/share/applications/org.agentshell.Daemon.desktop"
-    # udev rules for ydotool /dev/uinput（§20.3 权限模型）
+    # udev rules for /dev/uinput（C-163：uaccess + logind 会话 ACL，不建组）
     install -Dm644 packaging/debian/60-agent-shell-uinput.rules \
         "$pkgdir/usr/lib/udev/rules.d/60-agent-shell-uinput.rules"
+    # 启动时加载 uinput（C-163：模块加载产生设备后规则自动应用）
+    install -Dm644 packaging/modules-load.d/agent-shell-uinput.conf \
+        "$pkgdir/usr/lib/modules-load.d/agent-shell-uinput.conf"
     # GNOME Shell Extension（§8.1 系统级部署；用户级启用走 `agent-shell extension enable`）
     install -Dm644 components/compositor/mutter/src/extension.js \
         "$pkgdir/usr/share/gnome-shell/extensions/agent-shell-bridge@tsic.top/extension.js"

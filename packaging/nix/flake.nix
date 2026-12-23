@@ -7,6 +7,31 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, ... }:
+    let
+      # C-163 的 Nix 系统集成：规则经 services.udev.packages 交付（编号 60 早于
+      # 73-seat-late.rules，uaccess 才会被消费；services.udev.extraRules 会落到
+      # 99-local.rules，不能使用），boot.kernelModules 在启动时加载 uinput。
+      # 模块同时交付 CLI 与用户服务；激活脚本在 udevd 之后重载/触发规则并核对
+      # 活动本地 seat UID 的有效访问权限，失败使激活非零。
+      agentShellModule = { lib, pkgs, ... }:
+        let
+          pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.agent-shell;
+          activate = pkgs.writeShellScript "agent-shell-uinput-activate"
+            (builtins.readFile ./agent-shell-uinput-activate.sh);
+        in
+        {
+          boot.kernelModules = [ "uinput" ];
+          services.udev.packages = [ pkg ];
+          environment.systemPackages = [ pkg ];
+          systemd.packages = [ pkg ];
+          systemd.user.services.agent-shell-daemon.wantedBy = [ "graphical-session.target" ];
+          # 新规则由 etc 激活脚本落盘，udevd 阶段先执行；两者之后才重载/触发/验权。
+          system.activationScripts.agent-shell-uinput = lib.stringAfter [ "udevd" "etc" ] ''
+            export PATH=${lib.makeBinPath [ pkgs.kmod pkgs.systemd pkgs.util-linux pkgs.coreutils pkgs.bash ]}:''${PATH:-}
+            ${activate} || exit 1
+          '';
+        };
+    in
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -43,6 +68,11 @@
 
           inherit buildInputs;
 
+          # 无 .git 的 Nix 沙箱构建也要把来源修订写进二进制（§20.7）。
+          env = {
+            AGENT_SHELL_GIT_COMMIT = self.shortRev or self.dirtyShortRev or "unknown";
+          };
+
           # D2 编译策略：release profile lto + strip
           # （Cargo.toml [profile.release] 已定义，cargo build --release 自动应用）
 
@@ -66,7 +96,8 @@
               --replace-fail '/usr/bin/agent-shell-daemon' "$out/bin/agent-shell-daemon"
             install -Dm644 daemon/org.agentshell.Daemon.desktop \
               $out/share/applications/org.agentshell.Daemon.desktop
-            # udev rules for ydotool /dev/uinput（§20.3 权限模型）
+            # udev rules for /dev/uinput（C-163：uaccess + logind 会话 ACL，不建组；
+            # 编号 60 早于 73-seat-late.rules，由 services.udev.packages 交付）
             install -Dm644 packaging/debian/60-agent-shell-uinput.rules \
               $out/lib/udev/rules.d/60-agent-shell-uinput.rules
             # GNOME Shell Extension（§8.1 系统级部署；用户级启用走 `agent-shell extension enable`）
@@ -99,6 +130,10 @@
             systemdMinimal
             pkg-config
           ];
+
+          env = {
+            AGENT_SHELL_GIT_COMMIT = self.shortRev or self.dirtyShortRev or "unknown";
+          };
 
           buildPhase = ''
             runHook preBuild
@@ -139,5 +174,9 @@
         devShells.default = pkgs.mkShell {
           inherit buildInputs;
         };
-      });
+      })
+    // {
+      nixosModules.default = agentShellModule;
+      nixosModules.agent-shell = agentShellModule;
+    };
 }

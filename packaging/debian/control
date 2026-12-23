@@ -10,7 +10,7 @@ Standards-Version: 4.6.0
 Package: agent-shell
 Architecture: amd64 arm64
 # pipewire：portal-screencast feature（默认）所需（ScreenCast 流式路径运行时库）。
-Depends: systemd, xdg-desktop-portal, pipewire
+Depends: systemd, xdg-desktop-portal, pipewire, acl, kmod, udev, util-linux
 Description: Agent Shell — Linux desktop agent shell
  Agent Shell is a desktop automation framework providing window management,
  input injection, screenshot capture, and accessibility integration across
@@ -21,8 +21,8 @@ Description: Agent Shell — Linux desktop agent shell
  .
  systemd user service: agent-shell-daemon.service (graphical-session.target).
  .
- udev rules: 60-agent-shell-uinput.rules grants /dev/uinput to the `uinput`
- group for ydotool input injection fallback (§20.3 权限模型).
+ udev rules: 60-agent-shell-uinput.rules grants /dev/uinput access to the
+ active local seat user through udev uaccess and logind session ACL (C-163).
 
 Package: agent-shell-rootd
 Architecture: amd64 arm64

@@ -8,6 +8,7 @@
 - 146 个唯一 C/AC 锚点，清单内无重复误计、无遗漏（锚点复用处按行为分列，不另编号）。
 - 证据类型：`（单测）` 为各 crate 内联 `#[test]`/`#[tokio::test]`；`（验收/集成）` 为 `tests/acceptance` 的原生测试目标。清单状态按公开测试行为断言判读，不以目标名称或退出码代替。
 - 后续冻结锚点 `tsic/agent-shell-design@20be7193a857c35d040205124ed860e2704480ad` 的 C-162（MCP 会话内并发）不在上述 160 项清单内；在 M-1 映射表补一行正向追溯，不改动上面的清单计数与编号。
+- 后续冻结锚点 `tsic/agent-shell-design@b203eaef1101ddf745c08119887c9cde9d1634a0` 的 C-163（安装侧建立 uinput 访问）不在上述 160 项清单内；在 M-4 映射表补一行正向追溯，不改动上面的清单计数与编号。
 
 ## 偏差登记：C-026 未加载分支
 
@@ -103,6 +104,7 @@
 | C-119 输入法 | 已实现 | TC-system-08 | `daemon/src/ime_session.rs::ime_type_text_ascii_commits_verbatim_and_marks_verified`（单测）<br>`daemon/src/ime_session.rs::ime_engine_set_then_current_reads_back`（单测）<br>`tests/acceptance/TC-system-08.rs::ime_engines_and_text_verification_flags`（验收/集成） | 引擎跨命令保留；返回提交文本与验证标志，ASCII 为真、非 ASCII 为假。 |
 | C-119 非 ASCII 验证成功 | 明确不在本期 | — | —（无单测，见证据说明） | 设计明确本版只保证提交、不保证非 ASCII 验证；不将验证标志为假升级为成功。 |
 | C-161 跨命令授权 | 已实现 | TC-input-01 | `tests/acceptance/input_key_and_portal_session.rs::delayed_portal_authorization_resumes_the_same_session`（验收/集成）<br>`tests/acceptance/TC-input-07.rs::pending_authorization_survives_commands_and_keeps_its_own_budget`（验收/集成）<br>`tests/acceptance/input_pending_authorization.rs::pending_authorization_reports_receipt_and_health_across_confirmation_timings`（验收/集成） | 常驻首条待确认、后续复用授权；Pending 可安全让位且命令结果与健康行分开表达；确认前后两种时序均不重放、实际注入成功才切活动后端；预算耗尽撤回后健康行不再报待确认、后续命令重发；瞬态退出撤销请求。 |
+| C-163 安装侧 uinput 访问 | 已实现 | — | `packaging/check.test.sh`（静态断言与负向输入）<br>`packaging/arch/pkgbuild.test.sh`（Arch 钩子/产物）<br>`packaging/debian/postinst.test.sh`（deb 钩子）<br>`packaging/debian/build-deb-arch.test.sh`（deb 产物） | 三渠道交付编号 60 的 `uaccess` 规则、启动加载配置与安装/激活核对；不建组、不改 mode/ACL；失败按阶段非零；静态模式 `complete=false`，真实 GNOME Wayland 运行取证由 QA 执行。 |
 | AC-30 按键动作 | 已实现 | TC-input-01 | `tests/acceptance/input_key_and_portal_session.rs::modifier_combo_reaches_backend_and_illegal_tokens_fail_loudly`（验收/集成）<br>`components/input/src/keymap.rs::press_sequence_orders_modifiers_before_keys`（单测） | 应用收到按键且动作可观察；非法键名非零退出。 |
 | AC-31 普通文本输入 | 已实现 | TC-input-02 | `tests/acceptance/TC-input-02.rs::text_is_forwarded_verbatim_and_empty_input_is_defined`（验收/集成）<br>`router/src/executor/tests.rs::type_text_falls_back_to_input_when_a11y_set_text_fails`（单测） | 编辑器显示逐字一致文本；空串与特殊字符不崩溃。 |
 | AC-32 指针点击 | 已实现 | TC-input-03 | `tests/acceptance/input_coordinate_click.rs::coordinate_click_routes_by_absolute_pointer_capability`（验收/集成）<br>`daemon/src/input.rs::click_at_parses_two_element_array_only`（单测） | 点击指定位置或当前位置；有坐标与无坐标不可混同；后端失败不冒充点中。 |

@@ -1,8 +1,135 @@
 #!/bin/sh
 # postinst — agent-shell / agent-shell-rootd
 #
-# 安装后：重载 systemd + polkit + udev 规则（§20.2 打包）
+# 安装后：重载 systemd + polkit；agent-shell 包按 C-163 建立 /dev/uinput
+# 访问（加载 uinput、重载并应用 udev uaccess 规则、等待设备事件处理，再核对
+# 活动本地 seat UID 的有效打开权限；失败按阶段非零退出，保留 dpkg 失败状态）。
+# 无运行中的 logind（chroot / debootstrap）留给首次本地登录。
 set -e
+
+uinput_apply_and_verify() {
+    if [ ! -d /run/systemd/system ]; then
+        echo "agent-shell: offline install; uinput access activates on first local desktop login" >&2
+        return 0
+    fi
+
+    if ! command -v modprobe >/dev/null 2>&1 || ! modprobe uinput; then
+        echo "agent-shell: uinput setup failed at module-load stage" >&2
+        return 1
+    fi
+
+    if ! command -v udevadm >/dev/null 2>&1; then
+        echo "agent-shell: uinput setup failed at udev stage: udevadm not found" >&2
+        return 1
+    fi
+    udevadm control --reload-rules || {
+        echo "agent-shell: uinput setup failed at udev stage: reload-rules" >&2
+        return 1
+    }
+    udevadm trigger --subsystem-match=misc --sysname-match=uinput || {
+        echo "agent-shell: uinput setup failed at udev stage: trigger" >&2
+        return 1
+    }
+    udevadm settle || {
+        echo "agent-shell: uinput setup failed at udev stage: settle" >&2
+        return 1
+    }
+    if [ ! -e /dev/uinput ]; then
+        echo "agent-shell: uinput setup failed at udev stage: /dev/uinput missing" >&2
+        return 1
+    fi
+
+    if ! command -v loginctl >/dev/null 2>&1; then
+        echo "agent-shell: uinput setup failed at session stage: loginctl not found" >&2
+        return 1
+    fi
+    if ! udev_info=$(udevadm info --query=property --name=/dev/uinput 2>&1); then
+        echo "agent-shell: uinput setup failed at udev stage: udevadm info failed: $udev_info" >&2
+        return 1
+    fi
+    seat=
+    while IFS='=' read -r key value; do
+        if [ "$key" = "ID_SEAT" ] && [ -n "$value" ]; then
+            seat=$value
+        fi
+    done <<EOF
+$udev_info
+EOF
+    [ -n "$seat" ] || seat=seat0
+
+    if ! seat_info=$(loginctl show-seat "$seat" --property=ActiveSession 2>&1); then
+        echo "agent-shell: uinput setup failed at session stage: loginctl show-seat $seat: $seat_info" >&2
+        return 1
+    fi
+    case "$seat_info" in
+        *ActiveSession=*) ;;
+        *)
+            echo "agent-shell: uinput setup failed at session stage: unexpected loginctl show-seat output: $seat_info" >&2
+            return 1
+            ;;
+    esac
+    session=
+    while IFS='=' read -r key value; do
+        if [ "$key" = "ActiveSession" ]; then
+            session=$value
+        fi
+    done <<EOF
+$seat_info
+EOF
+    if [ -z "$session" ]; then
+        echo "agent-shell: no active local session on seat $seat; uinput access activates on next local desktop login" >&2
+        return 0
+    fi
+
+    if ! session_info=$(loginctl show-session "$session" \
+        --property=User --property=Active --property=Remote --property=Seat 2>&1); then
+        echo "agent-shell: uinput setup failed at session stage: loginctl show-session $session: $session_info" >&2
+        return 1
+    fi
+    uid=
+    active=
+    remote=
+    session_seat=
+    while IFS='=' read -r key value; do
+        case "$key" in
+            User) uid=$value ;;
+            Active) active=$value ;;
+            Remote) remote=$value ;;
+            Seat) session_seat=$value ;;
+        esac
+    done <<EOF
+$session_info
+EOF
+    case "$uid" in
+        ''|*[!0-9]*)
+            echo "agent-shell: uinput setup failed at session stage: session $session has no valid User property" >&2
+            return 1
+            ;;
+    esac
+    if [ -z "$active" ] || [ -z "$remote" ] || [ -z "$session_seat" ]; then
+        echo "agent-shell: uinput setup failed at session stage: session $session is missing Active/Remote/Seat properties" >&2
+        return 1
+    fi
+    if [ "$active" != "yes" ] || [ "$remote" != "no" ] || [ "$session_seat" != "$seat" ]; then
+        echo "agent-shell: no active local session on seat $seat; uinput access activates on next local desktop login" >&2
+        return 0
+    fi
+
+    if ! command -v setpriv >/dev/null 2>&1; then
+        echo "agent-shell: uinput setup failed at acl stage: setpriv not found" >&2
+        return 1
+    fi
+    if ! gid=$(id -g "$uid" 2>/dev/null) || [ -z "$gid" ]; then
+        echo "agent-shell: uinput setup failed at acl stage: no primary group for active seat UID $uid" >&2
+        return 1
+    fi
+    if ! setpriv --reuid="$uid" --regid="$gid" --clear-groups sh -c 'exec 3<>/dev/uinput' 2>/dev/null; then
+        echo "agent-shell: uinput setup failed at acl stage: active seat UID $uid cannot open /dev/uinput" >&2
+        return 1
+    fi
+    echo "agent-shell: uinput access verified for active seat $seat UID $uid" >&2
+    return 0
+}
 
 case "$1" in
     configure)
@@ -10,15 +137,9 @@ case "$1" in
         if command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload || true
         fi
-        # polkit policy 重载
+        # polkit policy 重载：polkitd 自动监视 actions 目录，无需显式 reload
         if command -v pkaction >/dev/null 2>&1; then
-            # polkitd 自动监视 actions 目录，无需显式 reload
             true
-        fi
-        # udev 规则重载（ydotool /dev/uinput, §20.3）
-        if command -v udevadm >/dev/null 2>&1; then
-            udevadm control --reload-rules || true
-            udevadm trigger --subsystem-match=input || true
         fi
         # rootd 系统单元启用——仅在 agent-shell-rootd 包安装时执行
         #（$DPKG_MAINTSCRIPT_PACKAGE 区分当前包，避免 agent-shell 包安装时
@@ -27,12 +148,14 @@ case "$1" in
             systemctl enable agent-shell-rootd.service || true
             # 不自动 start——由管理员按需启动（polkit 首次授权触发）
         fi
-        # user daemon 单元启用——仅在 agent-shell 包安装时执行
+        # agent-shell 包：启用 user 单元并建立 /dev/uinput 访问（C-163）
         #（--global enable 为所有用户在 graphical-session.target.wants 建立
-        #  符号链接；单元文件由 build-deb.sh 安装到 /usr/lib/systemd/user/，
-        #  使 Restart=on-failure 在图形会话常驻形态下生效）
-        if [ -d /run/systemd/system ] && [ "${DPKG_MAINTSCRIPT_PACKAGE:-}" = "agent-shell" ]; then
-            systemctl --global enable agent-shell-daemon.service || true
+        #  符号链接；uinput 规则由包安装到 /usr/lib/udev/rules.d/）
+        if [ "${DPKG_MAINTSCRIPT_PACKAGE:-}" = "agent-shell" ]; then
+            if [ -d /run/systemd/system ]; then
+                systemctl --global enable agent-shell-daemon.service || true
+            fi
+            uinput_apply_and_verify
         fi
         ;;
 esac
