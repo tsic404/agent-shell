@@ -218,6 +218,21 @@ check "真实 dpkg-deb：deb Architecture 为 amd64" \
     "$(dpkg-deb -f "$WORK/target-real"/agent-shell_*.deb Architecture)" \
     "amd64"
 
+# ── 用例 7：deb 产物包含 uaccess 规则、模块加载配置与 ACL 依赖 ──
+mkdir -p "$WORK/extract"
+dpkg-deb -x "$WORK/target-real"/agent-shell_*.deb "$WORK/extract"
+RULE="$WORK/extract/usr/lib/udev/rules.d/60-agent-shell-uinput.rules"
+MODULES="$WORK/extract/usr/lib/modules-load.d/agent-shell-uinput.conf"
+check "deb 安装 uaccess 规则" \
+    "$([ -f "$RULE" ] && echo present)" "present"
+check "deb 规则使用 uaccess 且不建组/不改 mode" \
+    "$(grep -c 'TAG+="uaccess"' "$RULE")/$(grep -cE 'GROUP=|MODE=' "$RULE")" "1/0"
+check "deb 安装 modules-load.d 配置加载 uinput" \
+    "$(grep -cx 'uinput' "$MODULES")" "1"
+DEB_DEPENDS="$(dpkg-deb -f "$WORK/target-real"/agent-shell_*.deb Depends)"
+check "deb Depends 含 systemd、acl、kmod、udev 与 util-linux" \
+    "$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'systemd')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'acl')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'kmod')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'udev')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'util-linux')" "1/1/1/1/1"
+
 echo
 echo "build-deb-arch.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

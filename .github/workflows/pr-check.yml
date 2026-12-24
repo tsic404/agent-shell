@@ -114,10 +114,46 @@ jobs:
         if: matrix.profile == 'default'
         run: |
           sh packaging/debian/build-deb-arch.test.sh
+          sh packaging/debian/postinst.test.sh
           bash packaging/arch/pkgbuild.test.sh
       - name: Build (Rust, no PipeWire dev headers)
         if: matrix.profile == 'no-pipewire'
         run: cargo build --release --workspace --no-default-features
+
+  # C-163 / TC-package-01 打包检查入口（静态模式）。真实内核、udev、logind 与
+  # GNOME Wayland 桌面会话的完整安装检查由 QA 在代表环境以 --mode full 执行；
+  # 静态模式的 0 只表示静态断言通过（complete=false），不能当作安装通过。
+  package-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust (pinned via rust-toolchain.toml)
+        # 版本唯一来自仓库根 rust-toolchain.toml（§9 C-100）；本步骤不声明任何版本（F6）。
+        run: |
+          channel=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel" || { echo "rust-toolchain.toml has no channel"; exit 1; }
+          rustup toolchain install "$channel" --profile minimal --no-self-update \
+            --component rustfmt,clippy
+          active=$(rustup show active-toolchain)
+          printf 'active toolchain: %s（由本仓声明文件覆盖：rust-toolchain.toml）\n' "$active"
+          rustup show active-toolchain | grep -qF "$channel-" || \
+            { echo "ERROR: active toolchain does not match pinned channel $channel"; exit 1; }
+
+      - name: Static packaging consistency (arch/deb/nix)
+        run: bash packaging/check.sh --mode static --channel all
+
+      - name: Packaging check self-test (negative inputs and exit semantics)
+        run: bash packaging/check.test.sh
+
+      - name: NixOS activation behavior
+        run: bash packaging/nix/activate.test.sh
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: NixOS system module evaluation (locked nixpkgs)
+        run: bash packaging/nix/eval-module.sh
 
   # AC-123 单测行覆盖率门禁：复用 scripts/coverage.sh（与本地同一入口）。
   # 先跑裁决器自检（80/100 通过、7999/10000 失败、未加载文件不可判定），

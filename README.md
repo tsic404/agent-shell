@@ -26,6 +26,8 @@ cargo build --release --workspace --no-default-features
 - `packaging/debian/build-deb.sh` — dpkg-deb（agent-shell + agent-shell-rootd）
 - `packaging/arch/PKGBUILD` — Arch Linux
 - `packaging/nix/flake.nix` — Nix flakes
+- `packaging/check.sh` — 三渠道打包检查入口（静态/完整安装模式，见 `docs/dev/packaging.md`）
+- 版本化安装入口与发行说明见 `docs/releases/0.1.0.md`
 
 三个脚本默认走 BE（`--no-default-features`）：`PKGBUILD`（Arch）恒走 BE——
 portal-screencast 依赖 libspa-sys 0.10.1 的 `_libspa_rs` shim 符号与 release LTO

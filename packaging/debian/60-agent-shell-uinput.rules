@@ -1,6 +1,7 @@
-# udev rules for agent-shell — ydotool /dev/uinput access (§20.3 权限模型)
+# udev rules for agent-shell — /dev/uinput access (C-163)
 #
-# /dev/uinput 走 udev 规则 `uinput` 组：ydotool / uinput 直写输入后端依赖此设备。
-# daemon 不直接持 root——输入注入经 libei(portal) → ydotool/uinput 直写(/dev/uinput) → XTest 降级链。
+# 由 udev `uaccess` 与 logind 活动本地 seat 用户的动态 ACL 授权，不建专用组、
+# 不改设备属组与基础 mode。编号 60 早于 seat 规则 73-seat-late.rules，后者在
+# 处理 uaccess 标签时才写入会话 ACL；编号不得晚于它。
 
-KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="uinput", MODE="0660", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

@@ -69,6 +69,10 @@ for bin in agent-shell-daemon agent-shell agent-shell-mcp agent-shell-rootd; do
     fi
 done
 if [ "$NEED_BUILD" = "1" ]; then
+    if [ -z "${AGENT_SHELL_GIT_COMMIT:-}" ]; then
+        AGENT_SHELL_GIT_COMMIT="$(git -C "$ROOT_DIR" -c safe.directory="$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
+    fi
+    export AGENT_SHELL_GIT_COMMIT
     FEATURES_FLAGS="--no-default-features"
     case "$ARCH" in
         arm64|aarch64)
@@ -100,7 +104,8 @@ install_bin() {
 # ── agent-shell 包（daemon + cli + mcp） ──
 PKG1="$BUILD_DIR/agent-shell"
 mkdir -p "$PKG1/DEBIAN" "$PKG1/usr/bin" "$PKG1/usr/lib/systemd/user" \
-         "$PKG1/usr/lib/udev/rules.d" "$PKG1/usr/share/applications"
+         "$PKG1/usr/lib/udev/rules.d" "$PKG1/usr/lib/modules-load.d" \
+         "$PKG1/usr/share/applications"
 install_bin agent-shell-daemon "$PKG1/usr/bin/agent-shell-daemon"
 install_bin agent-shell "$PKG1/usr/bin/agent-shell"
 install_bin agent-shell-mcp "$PKG1/usr/bin/agent-shell-mcp"
@@ -110,6 +115,8 @@ install -Dm644 "$ROOT_DIR/daemon/org.agentshell.Daemon.desktop" \
     "$PKG1/usr/share/applications/org.agentshell.Daemon.desktop"
 install -Dm644 "$SCRIPT_DIR/60-agent-shell-uinput.rules" \
     "$PKG1/usr/lib/udev/rules.d/60-agent-shell-uinput.rules"
+install -Dm644 "$ROOT_DIR/packaging/modules-load.d/agent-shell-uinput.conf" \
+    "$PKG1/usr/lib/modules-load.d/agent-shell-uinput.conf"
 # postinst / prerm
 install -Dm755 "$SCRIPT_DIR/postinst" "$PKG1/DEBIAN/postinst"
 install -Dm755 "$SCRIPT_DIR/prerm" "$PKG1/DEBIAN/prerm"
@@ -119,12 +126,12 @@ Package: agent-shell
 Architecture: $ARCH
 Version: $VERSION
 Maintainer: Agent Shell <agent-shell@example.com>
-Depends: systemd, xdg-desktop-portal, pipewire
+Depends: systemd, xdg-desktop-portal, pipewire, acl, kmod, udev, util-linux
 Description: Agent Shell — Linux desktop agent shell
  Agent Shell is a desktop automation framework.
  .
  systemd user service: agent-shell-daemon.service.
- udev rules: /dev/uinput for ydotool input injection.
+ udev rules: /dev/uinput access for the active local seat user (uaccess + ACL).
 EOF
 
 # ── agent-shell-rootd 包（rootd + polkit + pkexec） ──
