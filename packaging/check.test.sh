@@ -673,13 +673,26 @@ cat > "$FULL_BIN/chown" <<'EOF'
 printf 'chown %s\n' "$*" >> "${CALL_LOG:-/dev/null}"
 exit 0
 EOF
-for tool in git cargo pkg-config systemctl; do
+for tool in git cargo pkg-config; do
     cat > "$FULL_BIN/$tool" <<'EOF'
 #!/bin/sh
 printf '%s %s\n' "${0##*/}" "$*" >> "${CALL_LOG:-/dev/null}"
 exit 0
 EOF
 done
+cat > "$FULL_BIN/systemctl" <<'EOF'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "${CALL_LOG:-/dev/null}"
+case "$*" in
+    *"show-environment"*)
+        if [ -n "${STUB_USER_ENV_FILE:-}" ] && [ -f "$STUB_USER_ENV_FILE" ]; then
+            cat "$STUB_USER_ENV_FILE"
+        fi
+        exit 0
+        ;;
+esac
+exit 0
+EOF
 cat > "$FULL_BIN/modprobe" <<'EOF'
 #!/bin/sh
 printf 'modprobe %s\n' "$*" >> "${CALL_LOG:-/dev/null}"
@@ -720,7 +733,8 @@ if [ "$1" = "show-session" ]; then
     case "$*" in *--property=Remote*) echo "Remote=${STUB_REMOTE:-no}" ;; esac
     case "$*" in *--property=Seat*) echo "Seat=${STUB_SESSION_SEAT:-seat0}" ;; esac
     case "$*" in *--property=Type*) echo "Type=${STUB_TYPE:-wayland}" ;; esac
-    case "$*" in *--property=Desktop*) echo "Desktop=${STUB_DESKTOP:-GNOME}" ;; esac
+    case "$*" in *--property=Desktop*) echo "Desktop=${STUB_DESKTOP-GNOME}" ;; esac
+    case "$*" in *--property=Leader*) echo "Leader=${STUB_LEADER:-}" ;; esac
     exit 0
 fi
 exit 0
@@ -1060,18 +1074,35 @@ sed -e "s#/run/systemd/system#$WORK/systemd#g" \
     -e "s#^deb_cli_disk=.*#deb_cli_disk=$INSTALLED_CLI#" \
     -e "s#^arch_rule_disk=.*#arch_rule_disk=$INSTALLED_RULE#" \
     -e "s#^deb_rule_disk=.*#deb_rule_disk=$INSTALLED_RULE#" \
+    -e "s#^full_proc_root=.*#full_proc_root=$WORK/full-proc#" \
+    -e "s#^full_runtime_root=.*#full_runtime_root=$WORK/full-runtime#" \
     -e "s#/run/current-system#$CURRENT_SYSTEM#g" \
     "$SCRIPT_DIR/check.sh" > "$CHECK_FULL"
 chmod +x "$CHECK_FULL"
 
+FULL_PROC="$WORK/full-proc"
+FULL_RUNTIME="$WORK/full-runtime"
+
 reset_full_fixture() {
-    rm -rf "$FULL_ROOT" "$NIX_PKG" "$NIX_SYSTEM_CAND" "$NIX_SYSTEM_OLD" "$CURRENT_SYSTEM" "$EXTERNAL_MARKER"
+    rm -rf "$FULL_ROOT" "$NIX_PKG" "$NIX_SYSTEM_CAND" "$NIX_SYSTEM_OLD" "$CURRENT_SYSTEM" "$EXTERNAL_MARKER" \
+        "$FULL_PROC" "$FULL_RUNTIME"
     mkdir -p "$FULL_ROOT/usr/bin" "$FULL_ROOT/usr/lib/udev/rules.d" \
-        "$NIX_PKG/bin" "$NIX_PKG/lib/udev/rules.d" "$NIX_SYSTEM_CAND" "$NIX_SYSTEM_OLD"
+        "$NIX_PKG/bin" "$NIX_PKG/lib/udev/rules.d" "$NIX_SYSTEM_CAND" "$NIX_SYSTEM_OLD" \
+        "$FULL_PROC" "$FULL_RUNTIME"
     cp "$CANDIDATE_CLI_SRC" "$NIX_PKG/bin/agent-shell"
     chmod 755 "$NIX_PKG/bin/agent-shell"
     cp "$CANDIDATE_RULE_SRC" "$NIX_PKG/lib/udev/rules.d/60-agent-shell-uinput.rules"
     cp "$CANDIDATE_RULE_SRC" "$EXTERNAL_RULE"
+}
+
+write_proc_environ() {
+    proc_dir=$FULL_PROC/$1
+    shift
+    mkdir -p "$proc_dir"
+    : > "$proc_dir/environ"
+    for entry in "$@"; do
+        printf '%s\0' "$entry" >> "$proc_dir/environ"
+    done
 }
 
 reset_full_env() {
@@ -1483,6 +1514,97 @@ check "完整模式合法无会话报告 logind NOT_RUN" \
 check "完整模式合法无会话 verdict=NOT_RUN" \
     "$(assert_has "$out" 'verdict=NOT_RUN')" "present"
 
+# GDM 不向 pam_systemd 传 desktop=，logind Desktop 为空；活动会话环境的
+# XDG_* 变量仍描述实际桌面，完整模式须据此识别 GNOME Wayland。
+reset_full_fixture
+reset_full_env
+write_proc_environ 700 XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome XDG_SESSION_TYPE=wayland
+out="$WORK/full-gdm-leader-env.out"
+rc=$(STUB_DESKTOP="" STUB_LEADER=700 STUB_SEAT_SESSION=963 run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-gdm-leader-env")
+check "GDM 空 Desktop 从会话领导者环境识别 GNOME Wayland 并全通过" "$rc" "0"
+check "GDM 空 Desktop 报告 desktop-session PASS" \
+    "$(assert_has "$out" 'assertion=desktop-session result=PASS')" "present"
+check "GDM 空 Desktop 报告 installation=RUN complete=true verdict=PASS" \
+    "$(assert_has "$out" 'installation=RUN complete=true verdict=PASS')" "present"
+check "GDM 空 Desktop 证据记录会话环境" \
+    "$(grep -c 'xdg_current_desktop=GNOME' "$WORK/ev-gdm-leader-env/arch-evidence.txt")" "1"
+
+reset_full_fixture
+reset_full_env
+write_proc_environ 802 XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland
+printf '999\n' > "$FULL_PROC/802/sessionid"
+write_proc_environ 801 XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome XDG_SESSION_TYPE=wayland
+printf '963\n' > "$FULL_PROC/801/sessionid"
+out="$WORK/full-gdm-session-env.out"
+rc=$(STUB_DESKTOP="" STUB_SEAT_SESSION=963 run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-gdm-session-env")
+check "GDM 空 Desktop 仅从活动 logind 会话进程环境识别 GNOME Wayland" "$rc" "0"
+check "GDM 空 Desktop 同会话进程报告 desktop-session PASS" \
+    "$(assert_has "$out" 'assertion=desktop-session result=PASS')" "present"
+check "GDM 空 Desktop 同会话进程报告 complete=true" \
+    "$(assert_has "$out" 'installation=RUN complete=true verdict=PASS')" "present"
+
+reset_full_fixture
+reset_full_env
+mkdir -p "$FULL_RUNTIME/1000"
+printf 'XDG_CURRENT_DESKTOP=GNOME\nXDG_SESSION_DESKTOP=gnome\nXDG_SESSION_TYPE=wayland\n' > "$WORK/user-manager-env"
+out="$WORK/full-user-manager-env.out"
+rc=$(STUB_DESKTOP="" STUB_USER_ENV_FILE="$WORK/user-manager-env" run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-user-manager-env")
+check "GDM 空 Desktop 从用户管理器环境识别 GNOME Wayland 并全通过" "$rc" "0"
+check "GDM 空 Desktop 用户管理器环境报告 desktop-session PASS" \
+    "$(assert_has "$out" 'assertion=desktop-session result=PASS')" "present"
+
+reset_full_fixture
+reset_full_env
+write_proc_environ 830 XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome XDG_SESSION_TYPE=wayland
+printf 'Name:\tgnome-shell\nUid:\t1000\t1000\t1000\t1000\n' > "$FULL_PROC/830/status"
+out="$WORK/full-uid-env.out"
+rc=$(STUB_DESKTOP="" run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-uid-env")
+check "GDM 空 Desktop 从同 UID 进程环境识别 GNOME Wayland 并全通过" "$rc" "0"
+check "GDM 空 Desktop 同 UID 进程报告 desktop-session PASS" \
+    "$(assert_has "$out" 'assertion=desktop-session result=PASS')" "present"
+
+reset_full_fixture
+reset_full_env
+write_proc_environ 810 XDG_CURRENT_DESKTOP=KDE XDG_SESSION_DESKTOP=KDE XDG_SESSION_TYPE=wayland
+printf '963\n' > "$FULL_PROC/810/sessionid"
+out="$WORK/full-kde-wayland.out"
+rc=$(STUB_DESKTOP="" STUB_LEADER=810 STUB_SEAT_SESSION=963 run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-kde-wayland")
+check "完整模式非 GNOME Wayland 非零" \
+    "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+check "完整模式非 GNOME Wayland 报告 desktop-session NOT_RUN" \
+    "$(assert_has "$out" 'assertion=desktop-session result=NOT_RUN')" "present"
+check "完整模式非 GNOME Wayland 不执行安装" \
+    "$(assert_has "$out" 'installation=NOT_RUN complete=false verdict=NOT_RUN')" "present"
+
+reset_full_fixture
+reset_full_env
+out="$WORK/full-gnome-x11.out"
+rc=$(STUB_TYPE=x11 STUB_DESKTOP=GNOME run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-gnome-x11")
+check "完整模式 GNOME X11 非零" \
+    "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+check "完整模式 GNOME X11 报告 desktop-session NOT_RUN" \
+    "$(assert_has "$out" 'assertion=desktop-session result=NOT_RUN')" "present"
+
+reset_full_fixture
+reset_full_env
+write_proc_environ 820 XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome XDG_SESSION_TYPE=wayland
+printf '963\n' > "$FULL_PROC/820/sessionid"
+out="$WORK/full-no-session-env.out"
+rc=$(STUB_SEAT_SESSION="" STUB_LEADER=820 run_full "$out" --channel arch \
+    --click-coordinates 150,150 --evidence-dir "$WORK/ev-no-session-env")
+check "完整模式无活动会话报告 logind NOT_RUN 而非 FAIL" \
+    "$(assert_has "$out" 'assertion=logind-session result=NOT_RUN')" "present"
+check "完整模式无活动会话且会话环境为 GNOME 仍报 desktop-session NOT_RUN" \
+    "$(assert_has "$out" 'assertion=desktop-session result=NOT_RUN')" "present"
+check "完整模式无活动会话且会话环境为 GNOME 不执行安装" \
+    "$(assert_has "$out" 'installation=NOT_RUN complete=false verdict=NOT_RUN')" "present"
+
 reset_full_fixture
 reset_full_env
 out="$WORK/full-wrong-version.out"
@@ -1540,6 +1662,8 @@ sed -e "s#/run/systemd/system#$WORK/systemd-offline#g" \
     -e "s#^deb_cli_disk=.*#deb_cli_disk=$INSTALLED_CLI#" \
     -e "s#^arch_rule_disk=.*#arch_rule_disk=$INSTALLED_RULE#" \
     -e "s#^deb_rule_disk=.*#deb_rule_disk=$INSTALLED_RULE#" \
+    -e "s#^full_proc_root=.*#full_proc_root=$WORK/full-proc#" \
+    -e "s#^full_runtime_root=.*#full_runtime_root=$WORK/full-runtime#" \
     -e "s#/run/current-system#$CURRENT_SYSTEM#g" \
     "$FULL_REPO/packaging/check.sh" > "$CHECK_OFFLINE"
 chmod +x "$CHECK_OFFLINE"

@@ -910,15 +910,115 @@ full_evidence() {
     full_evidence_lines="$full_evidence_lines[$label]"$'\n'"$text"$'\n'
 }
 
+full_proc_root=/proc
+full_runtime_root=/run/user
+
+full_merge_session_env() {
+    case "$1" in
+        XDG_CURRENT_DESKTOP=*)
+            if [ -z "$FULL_XDG_CURRENT_DESKTOP" ]; then
+                FULL_XDG_CURRENT_DESKTOP=${1#XDG_CURRENT_DESKTOP=}
+            fi
+            ;;
+        XDG_SESSION_DESKTOP=*)
+            if [ -z "$FULL_XDG_SESSION_DESKTOP" ]; then
+                FULL_XDG_SESSION_DESKTOP=${1#XDG_SESSION_DESKTOP=}
+            fi
+            ;;
+        XDG_SESSION_TYPE=*)
+            if [ -z "$FULL_XDG_SESSION_TYPE" ]; then
+                FULL_XDG_SESSION_TYPE=${1#XDG_SESSION_TYPE=}
+            fi
+            ;;
+    esac
+}
+
+full_merge_proc_environ() {
+    env_file=$1
+    [ -r "$env_file" ] || return 0
+    while IFS= read -r -d '' env_entry; do
+        full_merge_session_env "$env_entry"
+    done < "$env_file"
+}
+
+full_session_env_complete() {
+    [ -n "$FULL_XDG_CURRENT_DESKTOP" ] && \
+    [ -n "$FULL_XDG_SESSION_DESKTOP" ] && \
+    [ -n "$FULL_XDG_SESSION_TYPE" ]
+}
+
+# GDM 的 PAM 配置不向 pam_systemd 传 desktop=，logind 的 Desktop 属性因此为空；
+# 会话环境里的 XDG_* 变量仍描述实际桌面，依次从会话领导者、同 logind 会话的
+# 进程、活动用户的 systemd 用户管理器和同 UID 进程读取，避免把无会话或非 GNOME
+# 会话误判为 GNOME Wayland。
+full_collect_session_env() {
+    FULL_XDG_CURRENT_DESKTOP=
+    FULL_XDG_SESSION_DESKTOP=
+    FULL_XDG_SESSION_TYPE=
+    if [ -n "$FULL_LEADER" ]; then
+        case "$FULL_LEADER" in
+            *[!0-9]*) ;;
+            *) full_merge_proc_environ "$full_proc_root/$FULL_LEADER/environ" ;;
+        esac
+    fi
+    if ! full_session_env_complete && [ -d "$full_proc_root" ]; then
+        for proc_dir in "$full_proc_root"/[0-9]*; do
+            [ -d "$proc_dir" ] || continue
+            [ -r "$proc_dir/sessionid" ] || continue
+            proc_session=
+            IFS= read -r proc_session < "$proc_dir/sessionid" || true
+            [ "$proc_session" = "$FULL_SESSION" ] || continue
+            full_merge_proc_environ "$proc_dir/environ"
+            full_session_env_complete && break
+        done
+    fi
+    if ! full_session_env_complete && [ -n "$FULL_UID" ] && \
+       [ -d "$full_runtime_root/$FULL_UID" ] && command -v setpriv >/dev/null 2>&1; then
+        user_gid=$(id -g "$FULL_UID" 2>/dev/null || true)
+        if [ -n "$user_gid" ]; then
+            user_env_output=$(XDG_RUNTIME_DIR="$full_runtime_root/$FULL_UID" \
+                setpriv --reuid="$FULL_UID" --regid="$user_gid" --clear-groups \
+                systemctl --user show-environment 2>/dev/null || true)
+            while IFS= read -r env_entry; do
+                full_merge_session_env "$env_entry"
+            done <<EOF
+$user_env_output
+EOF
+        fi
+    fi
+    if ! full_session_env_complete && [ -d "$full_proc_root" ]; then
+        for proc_dir in "$full_proc_root"/[0-9]*; do
+            [ -r "$proc_dir/status" ] || continue
+            proc_uid=
+            while IFS= read -r status_line; do
+                case "$status_line" in
+                    Uid:*)
+                        set -- $status_line
+                        proc_uid=${2:-}
+                        break
+                        ;;
+                esac
+            done < "$proc_dir/status"
+            [ "$proc_uid" = "$FULL_UID" ] || continue
+            full_merge_proc_environ "$proc_dir/environ"
+            full_session_env_complete && break
+        done
+    fi
+}
+
 full_active_session() {
     FULL_SEAT=seat0
     FULL_SESSION=
+    FULL_LEADER=
     FULL_UID=
     FULL_ACTIVE=
     FULL_REMOTE=
     FULL_SESSION_SEAT=
     FULL_TYPE=
     FULL_DESKTOP=
+    FULL_XDG_CURRENT_DESKTOP=
+    FULL_XDG_SESSION_DESKTOP=
+    FULL_XDG_SESSION_TYPE=
     FULL_QUERY_STATE=none
     FULL_QUERY_DETAIL=
     if [ ! -d /run/systemd/system ]; then
@@ -977,11 +1077,12 @@ EOF
     fi
     if ! session_info=$(loginctl show-session "$FULL_SESSION" \
         --property=User --property=Active --property=Remote --property=Seat \
-        --property=Type --property=Desktop 2>&1); then
+        --property=Type --property=Desktop --property=Leader 2>&1); then
         FULL_QUERY_STATE=error
         FULL_QUERY_DETAIL="loginctl show-session $FULL_SESSION failed: $session_info"
         return 1
     fi
+    FULL_LEADER=
     FULL_UID=
     FULL_ACTIVE=
     FULL_REMOTE=
@@ -990,6 +1091,7 @@ EOF
     FULL_DESKTOP=
     while IFS='=' read -r key value; do
         case "$key" in
+            Leader) FULL_LEADER=$value ;;
             User) FULL_UID=$value ;;
             Active) FULL_ACTIVE=$value ;;
             Remote) FULL_REMOTE=$value ;;
@@ -1017,6 +1119,7 @@ EOF
         FULL_QUERY_DETAIL="active session $FULL_SESSION is not a local active session on seat $FULL_SEAT"
         return 1
     fi
+    full_collect_session_env
     FULL_QUERY_STATE=ok
     return 0
 }
@@ -1472,10 +1575,33 @@ full_channel() {
 
     if full_active_session; then
         assert_pass logind-session "active local session $FULL_SESSION UID $FULL_UID on seat $FULL_SEAT"
-        if [ "$FULL_TYPE" = "wayland" ] && printf '%s' "$FULL_DESKTOP" | grep -qi 'gnome'; then
-            assert_pass desktop-session "GNOME Wayland session ($FULL_TYPE, $FULL_DESKTOP)"
+        full_evidence "session-env" \
+            "leader=${FULL_LEADER:-<none>}"$'\n'"xdg_current_desktop=${FULL_XDG_CURRENT_DESKTOP:-<none>}"$'\n'"xdg_session_desktop=${FULL_XDG_SESSION_DESKTOP:-<none>}"$'\n'"xdg_session_type=${FULL_XDG_SESSION_TYPE:-<none>}"
+        effective_type=$FULL_TYPE
+        if [ -z "$effective_type" ]; then
+            effective_type=$FULL_XDG_SESSION_TYPE
+        fi
+        desktop_value=$FULL_DESKTOP
+        desktop_source=logind
+        if ! printf '%s' "$FULL_DESKTOP" | grep -qi 'gnome'; then
+            if printf '%s' "$FULL_XDG_CURRENT_DESKTOP" | grep -qi 'gnome'; then
+                desktop_value=$FULL_XDG_CURRENT_DESKTOP
+                desktop_source=XDG_CURRENT_DESKTOP
+            elif printf '%s' "$FULL_XDG_SESSION_DESKTOP" | grep -qi 'gnome'; then
+                desktop_value=$FULL_XDG_SESSION_DESKTOP
+                desktop_source=XDG_SESSION_DESKTOP
+            else
+                desktop_source=none
+            fi
+        fi
+        if [ "$effective_type" = "wayland" ] && [ "$desktop_source" != "none" ]; then
+            if [ "$desktop_source" = "logind" ]; then
+                assert_pass desktop-session "GNOME Wayland session ($effective_type, $desktop_value)"
+            else
+                assert_pass desktop-session "GNOME Wayland session ($effective_type, $desktop_source=$desktop_value)"
+            fi
         else
-            assert_not_run desktop-session "active session is not GNOME Wayland (type=$FULL_TYPE desktop=$FULL_DESKTOP)"
+            assert_not_run desktop-session "active session is not GNOME Wayland (type=${effective_type:-<none>} desktop=${FULL_DESKTOP:-<empty>} xdg_current_desktop=${FULL_XDG_CURRENT_DESKTOP:-<empty>} xdg_session_desktop=${FULL_XDG_SESSION_DESKTOP:-<empty>})"
             env_ok=0
         fi
     else
@@ -1534,7 +1660,8 @@ full_channel() {
         device_state=$(ls -ln /dev/uinput 2>&1 || true)
         acl_state=$(command -v getfacl >/dev/null 2>&1 && getfacl -p /dev/uinput 2>&1 || true)
         session_state=$(loginctl show-session "$FULL_SESSION" \
-            --property=User --property=Active --property=Remote --property=Seat 2>&1 || true)
+            --property=User --property=Active --property=Remote --property=Seat \
+            --property=Type --property=Desktop --property=Leader 2>&1 || true)
         rule_state=
         for rule_candidate in \
             /usr/lib/udev/rules.d/60-agent-shell-uinput.rules \

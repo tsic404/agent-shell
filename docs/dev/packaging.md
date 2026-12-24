@@ -83,6 +83,13 @@ sudo bash packaging/check.sh --mode full --channel nix \
   无活动会话混淆。注意：本入口的 `click` 断言只验证真实 `agent-shell input
   click --at X,Y` 命令执行退出 0，目标应用的一次命中由独立运行验收（U）
   核实，不得从 `complete=true` 推定。
+- 桌面会话判定：活动本地 seat 会话须为 Wayland（取 logind `Type`，缺失时取
+  `XDG_SESSION_TYPE`），桌面由 logind `Desktop` 或活动会话环境的
+  `XDG_CURRENT_DESKTOP` / `XDG_SESSION_DESKTOP` 确认包含 GNOME。GDM 不向
+  `pam_systemd` 传 `desktop=`，
+  `Desktop` 可能为空，此时从会话领导者、同 logind 会话进程、活动用户的
+  systemd 用户管理器或同 UID 进程的环境读取 `XDG_*`；未找到活动本地会话或
+  非 GNOME Wayland 时 `desktop-session` 报 `NOT_RUN`，不进入安装。
 
 ### 静态断言
 
@@ -189,6 +196,8 @@ CR（目标闭合引号后插入 `0x0d`，或整份文件改 CRLF）。
 - 渠道裁决：`channel=<arch|deb|nix> mode=<static|full> scope=<static-only|full-install> installation=<NOT_RUN|RUN> complete=<false|true> verdict=<PASS|FAIL|NOT_RUN>`
 - 断言明细：`assertion=<id> result=<PASS|FAIL|NOT_RUN> detail=<...>`
 - 总裁决：`overall mode=... scope=... installation=... complete=... verdict=...`
+- 完整模式原始证据另含 `session-env`（会话领导者 PID 与读到的 `XDG_*` 值）
+  与 `logind`（含 `Type`/`Desktop`/`Leader`），用于复核 `desktop-session` 判定。
 
 退出码：
 
