@@ -233,6 +233,23 @@ DEB_DEPENDS="$(dpkg-deb -f "$WORK/target-real"/agent-shell_*.deb Depends)"
 check "deb Depends 含 systemd、acl、kmod、udev 与 util-linux" \
     "$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'systemd')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'acl')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'kmod')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'udev')/$(printf '%s\n' "$DEB_DEPENDS" | grep -cw 'util-linux')" "1/1/1/1/1"
 
+# ── 用例 8：rootd deb 的 polkit 依赖在 Debian 13 可满足 ──
+# trixie 已移除 policykit-1，polkit 守护进程由 polkitd 提供；断言首选 polkitd，
+# 且 debian/control 的 rootd 声明与构建产物一致。
+ROOTD_DEPENDS="$(dpkg-deb -f "$WORK/target-real"/agent-shell-rootd_*.deb Depends)"
+check "rootd deb Depends 含 systemd" \
+    "$(printf '%s\n' "$ROOTD_DEPENDS" | grep -cw 'systemd')" "1"
+ROOTD_POLKIT_CLAUSE="$(printf '%s\n' "$ROOTD_DEPENDS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E 'polkit|policykit' | head -n1)"
+check "rootd deb 的 polkit 依赖首选 Debian 13 提供的 polkitd" \
+    "$(printf '%s\n' "$ROOTD_POLKIT_CLAUSE" | cut -d'|' -f1 | tr -d ' ')" "polkitd"
+ROOTD_CONTROL_DEPENDS="$(awk '
+    /^Package:/ { in_rootd = ($2 == "agent-shell-rootd") }
+    in_rootd && /^Depends:/ { sub(/^Depends:[[:space:]]*/, ""); print; exit }
+' "$SCRIPT_DIR/control")"
+ROOTD_CONTROL_POLKIT_CLAUSE="$(printf '%s\n' "$ROOTD_CONTROL_DEPENDS" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -E 'polkit|policykit' | head -n1)"
+check "control 的 rootd polkit 依赖与 deb 产物一致" \
+    "$ROOTD_CONTROL_POLKIT_CLAUSE" "$ROOTD_POLKIT_CLAUSE"
+
 echo
 echo "build-deb-arch.test.sh: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
