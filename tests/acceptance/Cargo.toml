@@ -7,8 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "agent-shell 验收用例的可执行形式：设计仓 03-acceptance.md 的用例标识与本目录文件一一对应"
 
-# 用例 = 测试目标：一个 TC 一个 `TC-<id>.rs`（包根，路径即设计仓写明的
-# `tests/acceptance/<TC-id>`）+ `[[test]]` 显式声明。测试腿启用状态由构建元数据
+# 用例 = 测试目标：一个设计用例一个行为命名的测试目标（包根源文件 +
+# `[[test]]` 显式声明），文件头追溯注释保留设计用例编号。测试腿启用状态由构建元数据
 # 确认（`harness` 缺省 true，`test: true`）；本清单**不关闭自动测试发现**
 # （`autotests` 显式 true，TC-tech-03 判据：包清单不得以 `autotests = false`
 # 关闭发现、目标不得被声明为不参与测试腿）。
@@ -58,208 +58,208 @@ zvariant.workspace = true
 agent-shell-rootd = { path = "../../rootd" }
 
 [[test]]
-name = "TC-events-01"
-path = "TC-events-01.rs"
+name = "window_events_emit_matching_and_skip_filtered"
+path = "window_events_emit_matching_and_skip_filtered.rs"
 
 [[test]]
-name = "TC-journey-01"
-path = "TC-journey-01.rs"
+name = "journey_runs_steps_in_order_and_verdict_matches_results"
+path = "journey_runs_steps_in_order_and_verdict_matches_results.rs"
 
 [[test]]
-name = "TC-journey-02"
-path = "TC-journey-02.rs"
+name = "journey_records_environment_and_renders_report"
+path = "journey_records_environment_and_renders_report.rs"
 
 [[test]]
-name = "TC-journey-03"
-path = "TC-journey-03.rs"
+name = "journey_rounds_repeat_without_host_residue"
+path = "journey_rounds_repeat_without_host_residue.rs"
 
 [[test]]
 name = "input-coordinate-click"
 path = "input_coordinate_click.rs"
 
 [[test]]
-name = "TC-tech-01"
-path = "TC-tech-01.rs"
+name = "test_targets_are_visible_in_default_test_leg"
+path = "test_targets_are_visible_in_default_test_leg.rs"
 
 [[test]]
-name = "TC-tech-02"
-path = "TC-tech-02.rs"
+name = "test_sources_avoid_skip_markers_and_file_level_cfg"
+path = "test_sources_avoid_skip_markers_and_file_level_cfg.rs"
 
 [[test]]
-name = "TC-tech-03"
-path = "TC-tech-03.rs"
+name = "package_manifest_keeps_autotests_enabled"
+path = "package_manifest_keeps_autotests_enabled.rs"
 
 [[test]]
-name = "TC-tech-04"
-path = "TC-tech-04.rs"
+name = "workspace_keeps_package_in_default_members"
+path = "workspace_keeps_package_in_default_members.rs"
 
 [[test]]
-name = "TC-tech-05"
-path = "TC-tech-05.rs"
+name = "ci_rust_step_runs_targets_and_all_pass"
+path = "ci_rust_step_runs_targets_and_all_pass.rs"
 
 [[test]]
-name = "TC-tech-06"
-path = "TC-tech-06.rs"
+name = "brightness_failure_classes_are_covered_end_to_end"
+path = "brightness_failure_classes_are_covered_end_to_end.rs"
 
 [[test]]
-name = "TC-tech-07"
-path = "TC-tech-07.rs"
+name = "fallback_verdict_branch_is_discriminating"
+path = "fallback_verdict_branch_is_discriminating.rs"
 
 [[test]]
-name = "TC-tech-08"
-path = "TC-tech-08.rs"
+name = "undecidable_verdict_branch_is_discriminating"
+path = "undecidable_verdict_branch_is_discriminating.rs"
 
 [[test]]
-name = "TC-tech-09"
-path = "TC-tech-09.rs"
+name = "user_service_unit_starts_daemon_by_execstart"
+path = "user_service_unit_starts_daemon_by_execstart.rs"
 
 [[test]]
-name = "TC-doctor-01"
-path = "TC-doctor-01.rs"
+name = "doctor_report_lists_top_level_rows_in_order"
+path = "doctor_report_lists_top_level_rows_in_order.rs"
 
 [[test]]
-name = "TC-doctor-02"
-path = "TC-doctor-02.rs"
+name = "doctor_lists_kwin_compositor_sublines_in_order"
+path = "doctor_lists_kwin_compositor_sublines_in_order.rs"
 
 [[test]]
-name = "TC-doctor-03"
-path = "TC-doctor-03.rs"
+name = "doctor_detection_matches_desktop_and_session_type"
+path = "doctor_detection_matches_desktop_and_session_type.rs"
 
 [[test]]
-name = "TC-doctor-04"
-path = "TC-doctor-04.rs"
+name = "doctor_capture_row_states_binding_and_notes"
+path = "doctor_capture_row_states_binding_and_notes.rs"
 
 [[test]]
-name = "TC-doctor-05"
-path = "TC-doctor-05.rs"
+name = "doctor_input_row_reports_selected_backend_and_reason"
+path = "doctor_input_row_reports_selected_backend_and_reason.rs"
 
 [[test]]
-name = "TC-doctor-06"
-path = "TC-doctor-06.rs"
+name = "doctor_accessibility_row_reports_ready_or_unreachable"
+path = "doctor_accessibility_row_reports_ready_or_unreachable.rs"
 
 [[test]]
-name = "TC-doctor-07"
-path = "TC-doctor-07.rs"
+name = "doctor_version_row_matches_package_and_commit"
+path = "doctor_version_row_matches_package_and_commit.rs"
 
 [[test]]
 name = "health-report-slots"
 path = "health_report_slots.rs"
 
 [[test]]
-name = "TC-windows-01"
-path = "TC-windows-01.rs"
+name = "windows_list_projects_fields_and_empty_desktop"
+path = "windows_list_projects_fields_and_empty_desktop.rs"
 
 [[test]]
-name = "TC-windows-02"
-path = "TC-windows-02.rs"
+name = "windows_list_matches_substring_exact_regex_and_glob"
+path = "windows_list_matches_substring_exact_regex_and_glob.rs"
 
 [[test]]
-name = "TC-windows-03"
-path = "TC-windows-03.rs"
+name = "windows_focus_updates_state_and_missing_target_fails"
+path = "windows_focus_updates_state_and_missing_target_fails.rs"
 
 [[test]]
-name = "TC-windows-04"
-path = "TC-windows-04.rs"
+name = "windows_move_updates_geometry_and_handles_boundary_coordinates"
+path = "windows_move_updates_geometry_and_handles_boundary_coordinates.rs"
 
 [[test]]
-name = "TC-windows-05"
-path = "TC-windows-05.rs"
+name = "windows_resize_updates_geometry_and_handles_zero_and_negative"
+path = "windows_resize_updates_geometry_and_handles_zero_and_negative.rs"
 
 [[test]]
-name = "TC-windows-06"
-path = "TC-windows-06.rs"
+name = "windows_minimize_and_restore_round_trip"
+path = "windows_minimize_and_restore_round_trip.rs"
 
 [[test]]
-name = "TC-windows-07"
-path = "TC-windows-07.rs"
+name = "windows_wait_succeeds_and_times_out"
+path = "windows_wait_succeeds_and_times_out.rs"
 
 [[test]]
-name = "TC-windows-08"
-path = "TC-windows-08.rs"
+name = "windows_info_projects_details_and_missing_target_fails"
+path = "windows_info_projects_details_and_missing_target_fails.rs"
 
 [[test]]
-name = "TC-workspaces-01"
-path = "TC-workspaces-01.rs"
+name = "workspaces_list_projects_fields_and_single_workspace"
+path = "workspaces_list_projects_fields_and_single_workspace.rs"
 
 [[test]]
-name = "TC-workspaces-02"
-path = "TC-workspaces-02.rs"
+name = "workspaces_switch_resolves_index_id_and_name"
+path = "workspaces_switch_resolves_index_id_and_name.rs"
 
 [[test]]
 name = "input-key-and-portal-session"
 path = "input_key_and_portal_session.rs"
 
 [[test]]
-name = "TC-input-02"
-path = "TC-input-02.rs"
+name = "input_type_sends_text_characters_and_empty_string"
+path = "input_type_sends_text_characters_and_empty_string.rs"
 
 [[test]]
-name = "TC-input-04"
-path = "TC-input-04.rs"
+name = "input_scroll_moves_forward_and_backward"
+path = "input_scroll_moves_forward_and_backward.rs"
 
 [[test]]
-name = "TC-input-05"
-path = "TC-input-05.rs"
+name = "input_backend_chain_gates_xwayland_and_reports_unavailable"
+path = "input_backend_chain_gates_xwayland_and_reports_unavailable.rs"
 
 [[test]]
-name = "TC-input-06"
-path = "TC-input-06.rs"
+name = "input_key_grammar_accepts_vocabulary_and_canonical_string"
+path = "input_key_grammar_accepts_vocabulary_and_canonical_string.rs"
 
 [[test]]
-name = "TC-input-07"
-path = "TC-input-07.rs"
+name = "input_pending_authorization_continues_across_commands"
+path = "input_pending_authorization_continues_across_commands.rs"
 
 [[test]]
-name = "TC-input-08"
-path = "TC-input-08.rs"
+name = "input_falls_back_to_transient_service_without_daemon"
+path = "input_falls_back_to_transient_service_without_daemon.rs"
 
 [[test]]
 name = "input-pending-authorization"
 path = "input_pending_authorization.rs"
 
 [[test]]
-name = "TC-capture-01"
-path = "TC-capture-01.rs"
+name = "fullscreen_capture_writes_png_and_rejects_unwritable_path"
+path = "fullscreen_capture_writes_png_and_rejects_unwritable_path.rs"
 
 [[test]]
-name = "TC-capture-01-screenshot-late"
-path = "TC-capture-01-screenshot-late.rs"
+name = "capture_discards_png_written_after_confirm_budget"
+path = "capture_discards_png_written_after_confirm_budget.rs"
 
 [[test]]
-name = "TC-capture-01-gnome-confirm"
-path = "TC-capture-01-gnome-confirm.rs"
+name = "capture_completes_pending_gnome_request_with_same_request"
+path = "capture_completes_pending_gnome_request_with_same_request.rs"
 
 [[test]]
-name = "TC-capture-01-gnome-allow"
-path = "TC-capture-01-gnome-allow.rs"
+name = "capture_keeps_gnome_confirm_pending_until_user_allows"
+path = "capture_keeps_gnome_confirm_pending_until_user_allows.rs"
 
 [[test]]
-name = "TC-capture-01-gnome-budget"
-path = "TC-capture-01-gnome-budget.rs"
+name = "capture_confirm_wait_respects_three_budgets"
+path = "capture_confirm_wait_respects_three_budgets.rs"
 required-features = ["portal-test-hooks"]
 
 [[test]]
-name = "TC-capture-01-gnome-min-wait"
-path = "TC-capture-01-gnome-min-wait.rs"
+name = "capture_confirm_budget_never_sends_second_screenshot"
+path = "capture_confirm_budget_never_sends_second_screenshot.rs"
 
 [[test]]
-name = "TC-capture-01-screencast"
-path = "TC-capture-01-screencast.rs"
+name = "screencast_timeout_releases_portal_and_falls_back_to_screenshot"
+path = "screencast_timeout_releases_portal_and_falls_back_to_screenshot.rs"
 required-features = ["portal-screencast"]
 
 [[test]]
-name = "TC-capture-01-screencast-subscribe"
-path = "TC-capture-01-screencast-subscribe.rs"
+name = "screencast_releases_sources_when_response_subscription_is_slow"
+path = "screencast_releases_sources_when_response_subscription_is_slow.rs"
 required-features = ["portal-test-hooks"]
 
 [[test]]
-name = "TC-capture-01-screencast-cleanup"
-path = "TC-capture-01-screencast-cleanup.rs"
+name = "screencast_close_exit_and_drop_share_one_cleanup_deadline"
+path = "screencast_close_exit_and_drop_share_one_cleanup_deadline.rs"
 required-features = ["portal-test-hooks"]
 
 [[test]]
-name = "TC-capture-02"
-path = "TC-capture-02.rs"
+name = "window_capture_works_only_on_x11_and_parses_window_id"
+path = "window_capture_works_only_on_x11_and_parses_window_id.rs"
 
 [[test]]
 name = "area-capture-crops-exact-region"
@@ -270,136 +270,136 @@ name = "output-encoding-follows-backend"
 path = "output_encoding_follows_backend.rs"
 
 [[test]]
-name = "TC-capture-05"
-path = "TC-capture-05.rs"
+name = "capture_routes_wayland_and_x11_chains_and_reports_no_backend"
+path = "capture_routes_wayland_and_x11_chains_and_reports_no_backend.rs"
 
 [[test]]
-name = "TC-atspi-01"
-path = "TC-atspi-01.rs"
+name = "atspi_status_reports_reachable_and_unreachable_sessions"
+path = "atspi_status_reports_reachable_and_unreachable_sessions.rs"
 
 [[test]]
-name = "TC-atspi-02"
-path = "TC-atspi-02.rs"
+name = "atspi_query_all_counts_and_projects_element_fields"
+path = "atspi_query_all_counts_and_projects_element_fields.rs"
 
 [[test]]
-name = "TC-atspi-03"
-path = "TC-atspi-03.rs"
+name = "atspi_find_normalizes_role_aliases_and_combines_filters"
+path = "atspi_find_normalizes_role_aliases_and_combines_filters.rs"
 
 [[test]]
-name = "TC-atspi-04"
-path = "TC-atspi-04.rs"
+name = "atspi_action_targets_element_by_bus_and_path"
+path = "atspi_action_targets_element_by_bus_and_path.rs"
 
 [[test]]
-name = "TC-atspi-05"
-path = "TC-atspi-05.rs"
+name = "atspi_unavailable_and_failed_action_report_backend_errors"
+path = "atspi_unavailable_and_failed_action_report_backend_errors.rs"
 
 [[test]]
-name = "TC-events-02"
-path = "TC-events-02.rs"
+name = "event_replay_preserves_order_and_applies_filter"
+path = "event_replay_preserves_order_and_applies_filter.rs"
 
 [[test]]
-name = "TC-events-03"
-path = "TC-events-03.rs"
+name = "event_script_starts_lazily_on_first_subscribe"
+path = "event_script_starts_lazily_on_first_subscribe.rs"
 
 [[test]]
-name = "TC-events-04"
-path = "TC-events-04.rs"
+name = "doctor_event_row_reflects_kwin_script_state"
+path = "doctor_event_row_reflects_kwin_script_state.rs"
 
 [[test]]
-name = "TC-events-05"
-path = "TC-events-05.rs"
+name = "event_payloads_follow_rpc_contract_shape"
+path = "event_payloads_follow_rpc_contract_shape.rs"
 
 [[test]]
-name = "TC-system-01"
-path = "TC-system-01.rs"
+name = "brightness_query_set_and_reject_out_of_range"
+path = "brightness_query_set_and_reject_out_of_range.rs"
 
 [[test]]
-name = "TC-system-02"
-path = "TC-system-02.rs"
+name = "file_pick_and_trash_placeholders_leave_no_side_effects"
+path = "file_pick_and_trash_placeholders_leave_no_side_effects.rs"
 
 [[test]]
-name = "TC-system-03"
-path = "TC-system-03.rs"
+name = "mime_query_returns_defaults_and_set_stays_placeholder"
+path = "mime_query_returns_defaults_and_set_stays_placeholder.rs"
 
 [[test]]
-name = "TC-system-04"
-path = "TC-system-04.rs"
+name = "touchpad_status_lists_devices_and_set_stays_placeholder"
+path = "touchpad_status_lists_devices_and_set_stays_placeholder.rs"
 
 [[test]]
-name = "TC-system-05"
-path = "TC-system-05.rs"
+name = "keyboard_layout_lists_and_set_stays_placeholder"
+path = "keyboard_layout_lists_and_set_stays_placeholder.rs"
 
 [[test]]
-name = "TC-system-06"
-path = "TC-system-06.rs"
+name = "secret_placeholders_keep_no_plaintext_on_disk"
+path = "secret_placeholders_keep_no_plaintext_on_disk.rs"
 
 [[test]]
-name = "TC-system-07"
-path = "TC-system-07.rs"
+name = "shortcut_bind_canonicalizes_combo_and_writes_backend"
+path = "shortcut_bind_canonicalizes_combo_and_writes_backend.rs"
 
 [[test]]
-name = "TC-system-08"
-path = "TC-system-08.rs"
+name = "ime_engine_list_current_and_text_verification"
+path = "ime_engine_list_current_and_text_verification.rs"
 
 [[test]]
-name = "TC-system-09"
-path = "TC-system-09.rs"
+name = "daemon_status_reports_runtime_and_portal_sessions"
+path = "daemon_status_reports_runtime_and_portal_sessions.rs"
 
 [[test]]
-name = "TC-system-10"
-path = "TC-system-10.rs"
+name = "placeholder_methods_return_uniform_receipt"
+path = "placeholder_methods_return_uniform_receipt.rs"
 
 [[test]]
-name = "TC-rootd-01"
-path = "TC-rootd-01.rs"
+name = "rootd_reports_service_status_and_restarts_unit"
+path = "rootd_reports_service_status_and_restarts_unit.rs"
 
 [[test]]
-name = "TC-rootd-02"
-path = "TC-rootd-02.rs"
+name = "rootd_journal_query_filters_and_returns_empty"
+path = "rootd_journal_query_filters_and_returns_empty.rs"
 
 [[test]]
-name = "TC-rootd-03"
-path = "TC-rootd-03.rs"
+name = "rootd_sysctl_reads_sets_and_restores_value"
+path = "rootd_sysctl_reads_sets_and_restores_value.rs"
 
 [[test]]
-name = "TC-rootd-04"
-path = "TC-rootd-04.rs"
+name = "rootd_package_install_reports_job_status_and_denial"
+path = "rootd_package_install_reports_job_status_and_denial.rs"
 
 [[test]]
-name = "TC-rootd-05"
-path = "TC-rootd-05.rs"
+name = "rootd_mount_validates_arguments_and_forwards_command"
+path = "rootd_mount_validates_arguments_and_forwards_command.rs"
 
 [[test]]
-name = "TC-rootd-06"
-path = "TC-rootd-06.rs"
+name = "rootd_hostname_validates_and_forwards_hostnamectl"
+path = "rootd_hostname_validates_and_forwards_hostnamectl.rs"
 
 [[test]]
-name = "TC-rootd-07"
-path = "TC-rootd-07.rs"
+name = "rootd_rejects_unauthorized_callers_and_allows_granted"
+path = "rootd_rejects_unauthorized_callers_and_allows_granted.rs"
 
 [[test]]
-name = "TC-rootd-08"
-path = "TC-rootd-08.rs"
+name = "rootd_interface_whitelists_methods_and_reports_errors"
+path = "rootd_interface_whitelists_methods_and_reports_errors.rs"
 
 [[test]]
-name = "TC-toolchain-01"
-path = "TC-toolchain-01.rs"
+name = "toolchain_version_declared_only_in_root_file"
+path = "toolchain_version_declared_only_in_root_file.rs"
 
 [[test]]
-name = "TC-toolchain-02"
-path = "TC-toolchain-02.rs"
+name = "ci_takes_install_versions_from_declared_file"
+path = "ci_takes_install_versions_from_declared_file.rs"
 
 [[test]]
-name = "TC-toolchain-03"
-path = "TC-toolchain-03.rs"
+name = "manifest_rust_version_matches_toolchain_declaration"
+path = "manifest_rust_version_matches_toolchain_declaration.rs"
 
 [[test]]
-name = "TC-toolchain-04"
-path = "TC-toolchain-04.rs"
+name = "older_toolchain_fails_and_pinned_toolchain_builds"
+path = "older_toolchain_fails_and_pinned_toolchain_builds.rs"
 
 [[test]]
-name = "TC-toolchain-05"
-path = "TC-toolchain-05.rs"
+name = "ci_logs_show_effective_toolchain_line"
+path = "ci_logs_show_effective_toolchain_line.rs"
 
 [[test]]
 name = "mcp-projection"
