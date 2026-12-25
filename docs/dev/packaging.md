@@ -22,6 +22,27 @@
 mode、不改写管理员 ACL 策略。无运行中的 logind（chroot / debootstrap /
 `nixos-install`）时安装成功，首次本地桌面登录后自动获权。
 
+## 构建特性与 PipeWire 门槛
+
+默认构建启用 `portal-screencast`（portal ScreenCast 的 PipeWire 流式截图路径），
+需要 PipeWire 开发头 `>= 0.3.37`（`libpipewire-0.3-dev`）。`libspa-sys` 0.10.1 的
+`type-info.c` 无条件引用 `spa_type_param_bitorder` 等 0.3.37 才引入的符号，旧头
+发行版——DDE 20 / UOS 20（libspa 0.3.15）、Debian bullseye（0.3.19）——默认特性
+直编会失败，须用 `cargo build --release --workspace --no-default-features`：关闭
+`portal-screencast`，capture 回退到 portal Screenshot 与 X11 降级链
+（`modules/capture/Cargo.toml` 的 `portal-screencast` feature）。
+
+三个渠道脚本的默认特性：
+
+- `PKGBUILD`（Arch）恒走 BE（`--no-default-features`）：`portal-screencast` 依赖
+  `libspa-sys` 0.10.1 的 `_libspa_rs` shim 符号与 release LTO 交互，在部分 Arch 类
+  机器链接期报 undefined `spa_*_libspa_rs`（pre-existing 上游问题，与 libpipewire
+  版本无关），故不启用。
+- `build-deb.sh` 仅在 `libpipewire-0.3 >= 0.3.37` 时启用 `portal-screencast`；
+  arm64（company-04 UOS）头版本上报不可靠，无视门槛强制 BE。
+- `flake.nix` 不探测 host 头，按 nixpkgs 自带 pipewire 的版本门槛判定
+  （nixos-unstable 为 1.x，恒启用 `portal-screencast`）。
+
 ## 打包检查入口
 
 ```sh

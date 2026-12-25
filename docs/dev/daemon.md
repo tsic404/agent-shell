@@ -1,0 +1,37 @@
+# 常驻服务（agent-shell-daemon）
+
+本页登记随包用户单元 `agent-shell-daemon.service` 的启动形态与生命周期语义；
+端点、启停与日志命令见仓库 [README](../../README.md#常驻服务)。
+
+## 启动与启用
+
+安装包附带 user 单元 `agent-shell-daemon.service`（`graphical-session.target`），
+Arch 与 Debian 包在安装/升级时以 `systemctl --global enable` 启用该单元——装完
+即随桌面会话启动，无需手工 `systemctl --user enable`。单元以显式套接字形态拉起
+常驻 daemon：
+
+```sh
+agent-shell-daemon --socket %t/agent-shell.sock \
+  --lock-path %t/agent-shell-daemon.lock --idle-timeout-secs 1800
+```
+
+## 端点与单实例锁
+
+- 端点：`$XDG_RUNTIME_DIR/agent-shell.sock`——客户端用 `--socket` 或
+  `AGENT_SHELL_SOCKET` 指向它接入常驻实例。
+- 单实例锁：`$XDG_RUNTIME_DIR/agent-shell-daemon.lock`——独立命名空间，不占用
+  会话级锁，未指定端点的 CLI 仍可派生瞬态 daemon。
+
+## 停服与退出
+
+- 停服/启服：`systemctl --user stop|start agent-shell-daemon`。停服（SIGTERM/SIGINT）
+  走与空闲退出同一收尾——先按 dev/ino 复核回收端点，再在预算内释放组件，以 0 退出：
+  `Restart=on-failure` 不会把一次停服当成崩溃重启。装配期（等待后端探测）与执行中
+  的请求都不拖延停服：组件释放最多等 5 秒，超时同样以 0 退出、锁随进程退出释放。
+  收尾优先走异步软收尾；由独立看门狗线程兜底——即使同步阻塞（如 KDE Wayland 的
+  registry 往返、同步文件读取）占住执行器，信号仍能在期限内触发端点回收与退出，
+  `start` 重新绑定同一端点。看门狗线程起不来按启动错误退出，不占用端点。
+- 空闲 30 分钟无连接即退出（契约行为）；未被接管的致命信号（SIGKILL）与默认处置
+  的致命信号（SIGQUIT/SIGABRT 等）跳过析构，留下的端点文件由下次启动的连通性
+  探测回收。
+- 日志进 journal：`journalctl --user -u agent-shell-daemon`。
