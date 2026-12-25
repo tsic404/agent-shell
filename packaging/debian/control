@@ -24,9 +24,11 @@ Description: Agent Shell — Linux desktop agent shell
  udev rules: 60-agent-shell-uinput.rules grants /dev/uinput access to the
  active local seat user through udev uaccess and logind session ACL (C-163).
 
+# Debian 13 起 policykit-1 拆为 polkitd 等包；首选 polkitd，并保留 policykit-1
+# 兼容仍只有旧包的发行版（bullseye / UOS 20 / DDE 20）。
 Package: agent-shell-rootd
 Architecture: amd64 arm64
-Depends: policykit-1, systemd
+Depends: polkitd | policykit-1, systemd
 Description: Agent Shell rootd — privileged proxy (systemd system unit)
  Agent Shell rootd is the privileged proxy daemon (§23.2/§23.4): a thin
  stateless agent exposing a whitelisted D-Bus interface on the system bus,

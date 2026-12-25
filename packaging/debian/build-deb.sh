@@ -152,12 +152,14 @@ install -Dm644 "$SCRIPT_DIR/../com.agentshell.policy" \
     "$PKG2/usr/share/polkit-1/actions/com.agentshell.policy"
 install -Dm755 "$SCRIPT_DIR/postinst" "$PKG2/DEBIAN/postinst"
 install -Dm755 "$SCRIPT_DIR/prerm" "$PKG2/DEBIAN/prerm"
+# Debian 13 起 policykit-1 拆为 polkitd 等包；首选 polkitd，并保留 policykit-1
+# 兼容仍只有旧包的发行版（bullseye / UOS 20 / DDE 20）。
 cat > "$PKG2/DEBIAN/control" <<EOF
 Package: agent-shell-rootd
 Architecture: $ARCH
 Version: $VERSION
 Maintainer: Agent Shell <agent-shell@example.com>
-Depends: policykit-1, systemd
+Depends: polkitd | policykit-1, systemd
 Description: Agent Shell rootd — privileged proxy (systemd system unit)
  Agent Shell rootd: thin privileged proxy, whitelisted D-Bus + polkit.
  Independently installable — absent rootd degrades to user-only ops.
