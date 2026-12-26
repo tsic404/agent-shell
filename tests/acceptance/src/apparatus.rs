@@ -18,18 +18,19 @@ pub const ACCEPTANCE_PATH: &str = "tests/acceptance";
 
 /// AC-111 取证目标名单（TC-tech 家族）。
 ///
-/// 折叠判别力用例（TC-tech-07/08）在名单内：AC-112 的反证由它们承担，且「受
-/// AC-111 的执行判据约束」——可见性、测试腿启用与 CI 执行行的取证必须覆盖它们。
-pub const TC_TECH_TARGETS: &[&str] = &[
-    "TC-tech-01",
-    "TC-tech-02",
-    "TC-tech-03",
-    "TC-tech-04",
-    "TC-tech-05",
-    "TC-tech-06",
-    "TC-tech-07",
-    "TC-tech-08",
-    "TC-tech-09",
+/// 名单值是行为命名的测试目标名；折叠判别力用例（TC-tech-07/08）在名单内：
+/// AC-112 的反证由它们承担，且「受 AC-111 的执行判据约束」——可见性、测试腿
+/// 启用与 CI 执行行的取证必须覆盖它们。
+pub const TECH_TARGETS: &[&str] = &[
+    "test_targets_are_visible_in_default_test_leg",
+    "test_sources_avoid_skip_markers_and_file_level_cfg",
+    "package_manifest_keeps_autotests_enabled",
+    "workspace_keeps_package_in_default_members",
+    "ci_rust_step_runs_targets_and_all_pass",
+    "brightness_failure_classes_are_covered_end_to_end",
+    "fallback_verdict_branch_is_discriminating",
+    "undecidable_verdict_branch_is_discriminating",
+    "user_service_unit_starts_daemon_by_execstart",
 ];
 
 /// 判据分支的结局：未通过不等于跳过。
@@ -96,10 +97,10 @@ pub enum Evidence {
     BuildMetadata(String),
     /// 测试目标运行日志（目标名 + 日志全文）。
     RunLog { target: String, text: String },
-    /// 取证目标家族（名单声明 + 用例目标全集）。
+    /// 取证目标家族（名单声明 + 发现的 (目标名, 文件头用例标识) 对）。
     TargetFamily {
         declared: Vec<String>,
-        discovered: Vec<String>,
+        discovered: Vec<(String, String)>,
     },
 }
 
@@ -373,10 +374,11 @@ fn source_with(line: &str) -> Evidence {
 
 // ── TC-tech-02：取证目标家族 ──
 
-/// 判定：取证目标名单等于家族全集（TC-tech-02）。
+/// 判定：取证目标名单等于家族全集，且用例标识与目标一一对应（TC-tech-02）。
 ///
 /// 名单是单点收敛：删去任一成员，该目标退出其余判据的取证范围，逐项判据却
 /// 全部通过。家族全集来自环节内的用例目标本身，名单与它不一致即判不完整。
+/// 目标与文件头用例标识必须一一对应：同一用例标识落到多个目标同样判失败。
 pub fn judge_target_family(evidence: &Evidence) -> Verdict {
     let Evidence::TargetFamily {
         declared,
@@ -385,14 +387,20 @@ pub fn judge_target_family(evidence: &Evidence) -> Verdict {
     else {
         return Verdict::Fail("取证事实不是取证目标家族".into());
     };
+    if let Some(reason) = duplicate_case_identifier(discovered) {
+        return Verdict::Fail(reason);
+    }
     let mut declared_sorted = declared.clone();
     declared_sorted.sort();
-    let mut discovered_sorted = discovered.clone();
-    discovered_sorted.sort();
-    if declared_sorted == discovered_sorted {
+    let mut discovered_targets: Vec<String> = discovered
+        .iter()
+        .map(|(target, _)| target.clone())
+        .collect();
+    discovered_targets.sort();
+    if declared_sorted == discovered_targets {
         return Verdict::Pass;
     }
-    let missing: Vec<&str> = discovered_sorted
+    let missing: Vec<&str> = discovered_targets
         .iter()
         .map(String::as_str)
         .filter(|case| !declared_sorted.iter().any(|entry| entry.as_str() == *case))
@@ -401,7 +409,7 @@ pub fn judge_target_family(evidence: &Evidence) -> Verdict {
         .iter()
         .map(String::as_str)
         .filter(|case| {
-            !discovered_sorted
+            !discovered_targets
                 .iter()
                 .any(|entry| entry.as_str() == *case)
         })
@@ -414,56 +422,116 @@ pub fn judge_target_family(evidence: &Evidence) -> Verdict {
     ))
 }
 
+/// 同一用例标识落到多个目标即判失败，并报出重复的标识与两个目标。
+fn duplicate_case_identifier(discovered: &[(String, String)]) -> Option<String> {
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for (target, case_id) in discovered {
+        if let Some((_, first_target)) = seen
+            .iter()
+            .find(|(seen_case_id, _)| *seen_case_id == case_id.as_str())
+        {
+            return Some(format!(
+                "取证目标家族含重复用例标识 {case_id}：目标 {first_target} 与 {target} 声明同一用例"
+            ));
+        }
+        seen.push((case_id.as_str(), target.as_str()));
+    }
+    None
+}
+
 /// 反证：一致必须放行；缺成员、含家族外成员、名单为空与重复成员必须判失败，
-/// 且失败原因指认对应分支。
+/// 且失败原因指认对应分支；两个目标声明同一用例标识也必须判失败并报出标识。
 fn control_target_family(judge: &Judge) -> Result<(), String> {
     fn family(cases: &[&str]) -> Vec<String> {
         cases.iter().map(|case| (*case).to_string()).collect()
     }
-    let all = ["TC-tech-01", "TC-tech-02", "TC-tech-07"];
+    fn targets_with_ids(cases: &[(&str, &str)]) -> Vec<(String, String)> {
+        cases
+            .iter()
+            .map(|(target, case_id)| ((*target).to_string(), (*case_id).to_string()))
+            .collect()
+    }
+    let all = [
+        "test_targets_are_visible_in_default_test_leg",
+        "test_sources_avoid_skip_markers_and_file_level_cfg",
+        "fallback_verdict_branch_is_discriminating",
+    ];
+    let all_discovered = targets_with_ids(&[
+        (all[0], "TC-tech-01"),
+        (all[1], "TC-tech-02"),
+        (all[2], "TC-tech-07"),
+    ]);
     must_pass(
         judge,
         Evidence::TargetFamily {
             declared: family(&all),
-            discovered: family(&all),
+            discovered: all_discovered.clone(),
         },
         "名单与家族全集一致时",
     )?;
     must_fail_matching(
         judge,
         Evidence::TargetFamily {
-            declared: family(&["TC-tech-01", "TC-tech-02"]),
-            discovered: family(&all),
+            declared: family(&[
+                "test_targets_are_visible_in_default_test_leg",
+                "test_sources_avoid_skip_markers_and_file_level_cfg",
+            ]),
+            discovered: all_discovered.clone(),
         },
         "名单缺家族成员时",
-        "缺 [\"TC-tech-07\"]，多 []",
+        "缺 [\"fallback_verdict_branch_is_discriminating\"]，多 []",
     )?;
     must_fail_matching(
         judge,
         Evidence::TargetFamily {
-            declared: family(&["TC-tech-01", "TC-tech-02", "TC-tech-07", "TC-tech-09"]),
-            discovered: family(&all),
+            declared: family(&[
+                "test_targets_are_visible_in_default_test_leg",
+                "test_sources_avoid_skip_markers_and_file_level_cfg",
+                "fallback_verdict_branch_is_discriminating",
+                "user_service_unit_starts_daemon_by_execstart",
+            ]),
+            discovered: all_discovered.clone(),
         },
         "名单含家族外成员时",
-        "缺 []，多 [\"TC-tech-09\"]",
+        "缺 []，多 [\"user_service_unit_starts_daemon_by_execstart\"]",
     )?;
     must_fail_matching(
         judge,
         Evidence::TargetFamily {
             declared: Vec::new(),
-            discovered: family(&all),
+            discovered: all_discovered.clone(),
         },
         "名单为空时",
-        "缺 [\"TC-tech-01\", \"TC-tech-02\", \"TC-tech-07\"]，多 []",
+        "缺 [\"fallback_verdict_branch_is_discriminating\", \
+         \"test_sources_avoid_skip_markers_and_file_level_cfg\", \
+         \"test_targets_are_visible_in_default_test_leg\"]，多 []",
     )?;
     must_fail_matching(
         judge,
         Evidence::TargetFamily {
-            declared: family(&["TC-tech-01", "TC-tech-02", "TC-tech-07", "TC-tech-07"]),
-            discovered: family(&all),
+            declared: family(&[
+                "test_targets_are_visible_in_default_test_leg",
+                "test_sources_avoid_skip_markers_and_file_level_cfg",
+                "fallback_verdict_branch_is_discriminating",
+                "fallback_verdict_branch_is_discriminating",
+            ]),
+            discovered: all_discovered.clone(),
         },
         "名单含重复成员时",
         "含重复成员",
+    )?;
+    must_fail_matching(
+        judge,
+        Evidence::TargetFamily {
+            declared: family(&all),
+            discovered: targets_with_ids(&[
+                (all[0], "TC-tech-01"),
+                (all[1], "TC-tech-02"),
+                (all[2], "TC-tech-02"),
+            ]),
+        },
+        "两个不同目标声明同一用例标识时",
+        "重复用例标识 TC-tech-02",
     )?;
     Ok(())
 }
@@ -664,30 +732,39 @@ fn control_package_manifest(judge: &Judge) -> Result<(), String> {
     )?;
     must_fail(
         judge,
-        Evidence::PackageManifest("[[test]]\nname = \"TC-tech-03\"\ntest = false\n".into()),
+        Evidence::PackageManifest(
+            "[[test]]\nname = \"package_manifest_keeps_autotests_enabled\"\ntest = false\n".into(),
+        ),
         "test = false 时",
     )?;
     must_fail(
         judge,
-        Evidence::PackageManifest("[[test]]\nname = \"TC-tech-03\"\ntest=false\n".into()),
+        Evidence::PackageManifest(
+            "[[test]]\nname = \"package_manifest_keeps_autotests_enabled\"\ntest=false\n".into(),
+        ),
         "无空格 test=false 时",
     )?;
     must_fail(
         judge,
-        Evidence::PackageManifest("[[test]]\nname = \"TC-tech-03\"\nharness = false\n".into()),
+        Evidence::PackageManifest(
+            "[[test]]\nname = \"package_manifest_keeps_autotests_enabled\"\nharness = false\n"
+                .into(),
+        ),
         "harness = false 时",
     )?;
     must_fail(
         judge,
         Evidence::PackageManifest(
-            "[[test]]\nname = \"TC-tech-03\"\nharness = false # 自管\n".into(),
+            "[[test]]\nname = \"package_manifest_keeps_autotests_enabled\"\nharness = false # 自管\n"
+                .into(),
         ),
         "行尾注释 harness = false 时",
     )?;
     must_pass(
         judge,
         Evidence::PackageManifest(
-            "[package]\nautotests = true\n\n[[test]]\nname = \"TC-tech-03\"\n".into(),
+            "[package]\nautotests = true\n\n[[test]]\nname = \"package_manifest_keeps_autotests_enabled\"\n"
+                .into(),
         ),
         "未关闭任何开关时",
     )?;
@@ -719,7 +796,7 @@ pub fn judge_test_leg(evidence: &Evidence) -> Verdict {
     let Some(targets) = package["targets"].as_array() else {
         return Verdict::Fail("被测包在构建元数据中缺 targets（不可判定）".into());
     };
-    for target in TC_TECH_TARGETS {
+    for target in TECH_TARGETS {
         let Some(entry) = targets.iter().find(|entry| entry["name"] == *target) else {
             return Verdict::Fail(format!("目标 {target} 不在构建元数据中（不可判定）"));
         };
@@ -742,7 +819,7 @@ fn control_test_leg(judge: &Judge) -> Result<(), String> {
         metadata_with(|targets| {
             targets
                 .into_iter()
-                .filter(|target| target["name"] != "TC-tech-03")
+                .filter(|target| target["name"] != "package_manifest_keeps_autotests_enabled")
                 .collect()
         }),
         "目标缺失于构建元数据时",
@@ -753,7 +830,7 @@ fn control_test_leg(judge: &Judge) -> Result<(), String> {
             targets
                 .into_iter()
                 .map(|mut target| {
-                    if target["name"] == "TC-tech-03" {
+                    if target["name"] == "package_manifest_keeps_autotests_enabled" {
                         target["test"] = Value::Bool(false);
                     }
                     target
@@ -772,7 +849,7 @@ fn control_test_leg(judge: &Judge) -> Result<(), String> {
 
 /// 构造被测包的元数据：目标集合由 `shape` 变换。
 fn metadata_with(shape: impl FnOnce(Vec<Value>) -> Vec<Value>) -> Evidence {
-    let targets: Vec<Value> = TC_TECH_TARGETS
+    let targets: Vec<Value> = TECH_TARGETS
         .iter()
         .map(|target| serde_json::json!({"name": target, "test": true}))
         .collect();
@@ -856,28 +933,36 @@ fn zero_case_segment(target: &str) -> String {
 fn control_log_evidence(judge: &Judge) -> Result<(), String> {
     let mixed = format!(
         "{}{}",
-        passing_segment("TC-tech-01"),
-        zero_case_segment("TC-tech-06")
+        passing_segment("test_targets_are_visible_in_default_test_leg"),
+        zero_case_segment("brightness_failure_classes_are_covered_end_to_end")
     );
     must_fail(
         judge,
-        log_evidence("TC-tech-06", &mixed),
+        log_evidence("brightness_failure_classes_are_covered_end_to_end", &mixed),
         "目标被过滤到零用例时",
     )?;
     must_pass(
         judge,
-        log_evidence("TC-tech-01", &mixed),
+        log_evidence("test_targets_are_visible_in_default_test_leg", &mixed),
         "目标通过且零忽略时",
     )?;
-    let failed = passing_segment("TC-tech-02").replace(
+    let failed = passing_segment("test_sources_avoid_skip_markers_and_file_level_cfg").replace(
         "test result: ok. 1 passed; 0 failed",
         "test result: FAILED. 0 passed; 1 failed",
     );
-    must_fail(judge, log_evidence("TC-tech-02", &failed), "目标出现失败时")?;
-    let ignored = passing_segment("TC-tech-04").replace(" 0 ignored", " 1 ignored");
     must_fail(
         judge,
-        log_evidence("TC-tech-04", &ignored),
+        log_evidence(
+            "test_sources_avoid_skip_markers_and_file_level_cfg",
+            &failed,
+        ),
+        "目标出现失败时",
+    )?;
+    let ignored = passing_segment("workspace_keeps_package_in_default_members")
+        .replace(" 0 ignored", " 1 ignored");
+    must_fail(
+        judge,
+        log_evidence("workspace_keeps_package_in_default_members", &ignored),
         "目标出现忽略用例时",
     )?;
     Ok(())
@@ -885,23 +970,26 @@ fn control_log_evidence(judge: &Judge) -> Result<(), String> {
 
 /// 反证：依据缺失（日志为空、无执行行、无结果行）必须判失败，不得折叠为跳过。
 fn control_log_evidence_absent(judge: &Judge) -> Result<(), String> {
-    must_fail(judge, log_evidence("TC-tech-02", ""), "日志为空时")?;
+    let target = "test_sources_avoid_skip_markers_and_file_level_cfg";
+    must_fail(judge, log_evidence(target, ""), "日志为空时")?;
     must_fail(
         judge,
-        log_evidence("TC-tech-02", "running 0 tests\n"),
+        log_evidence(target, "running 0 tests\n"),
         "日志无该目标执行行时",
     )?;
     must_fail(
         judge,
         log_evidence(
-            "TC-tech-02",
-            "     Running TC-tech-02.rs (target/debug/deps/TC-tech-02-cccc)\nrunning 1 test\n",
+            target,
+            &format!(
+                "     Running {target}.rs (target/debug/deps/{target}-cccc)\nrunning 1 test\n"
+            ),
         ),
         "执行段无 test result 行时",
     )?;
     must_pass(
         judge,
-        log_evidence("TC-tech-02", &passing_segment("TC-tech-02")),
+        log_evidence(target, &passing_segment(target)),
         "完整通过日志出现时",
     )?;
     Ok(())

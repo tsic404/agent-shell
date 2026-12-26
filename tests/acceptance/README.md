@@ -1,8 +1,9 @@
 # 验收用例目录
 
-本目录的 `TC-<id>.rs` 是设计仓 `03-acceptance.md` 契约用例的可执行形式：一个
-TC 一个测试目标（`TC-<id>.rs` + `Cargo.toml` 的 `[[test]]`），执行
-`cargo test -p agent-shell-acceptance --test <TC-id>`。夹具与隔离约束见 `src/lib.rs`。
+本目录的 `*.rs` 用例是设计仓 `03-acceptance.md` 契约用例的可执行形式：一个
+设计用例一个行为命名的测试目标（`<name>.rs` + `Cargo.toml` 的 `[[test]]`），
+执行 `cargo test -p agent-shell-acceptance --test <name>`。设计编号只保留在
+文件头的追溯注释与 `docs/dev/feature-map.md` 的引用里。夹具与隔离约束见 `src/lib.rs`。
 
 本清单不关闭自动测试发现（`autotests = true`，TC-tech-03 判据）；测试目标的启用
 状态由构建元数据确认（`cargo metadata` 的 `targets[].test == true`），TC-tech-01、
@@ -12,7 +13,7 @@ TC-tech-03、TC-tech-04 据此取证。
 
 | 类型 | 用例 | 执行入口 |
 |---|---|---|
-| 可隔离自动化测试 | 本目录全部 `TC-*.rs`、`a11y-click-fallback`、`mcp-projection`、`mcp-session-multiplex`、`input-pending-authorization`、`input-key-and-portal-session`、`input-coordinate-click`、`health-report-slots`、`area-capture-crops-exact-region`、`output-encoding-follows-backend` | CI 的 `cargo test --all-targets`；四个 `required-features` 目标由 `pr-check.yml` 按特性逐目标执行 |
+| 可隔离自动化测试 | 本目录全部用例目标（`*.rs` + `[[test]]` 声明） | CI 的 `cargo test --all-targets`；四个 `required-features` 目标由 `pr-check.yml` 按特性逐目标执行 |
 | 真实桌面运行验收 | 设计仓 `TC-uat-01` ~ `TC-uat-08` | 部署后从真实 UI／CLI／API 入口逐项取证；不要求实现仓载体 |
 
 `a11y-click-fallback` 不是任何设计用例的执行形式：它承载 AC-54／AC-55 的点按
@@ -57,11 +58,11 @@ AC-111 的判据分支与反证入口集中在 `src/apparatus.rs`：TC-tech-02/0
 ## 无执行形式的用例（豁免声明）
 
 缺陷提交判据（AC-94）落在验收协作流程，被测产品无从提供可执行面，在本目录以本
-声明代替执行形式；该用例不得因缺少 `TC-<id>.rs` 被记作缺测试证据。
+声明代替执行形式；该用例不得因缺少对应的行为命名测试目标被记作缺测试证据。
 
 | 用例 | 归属 | 无可执行面的判据 |
 |---|---|---|
-| TC-journey-03 内的 AC-94 | AC-94 | 缺陷报告按模板提交；声明见 `TC-journey-03.rs` 顶部文档块，与本表同口径 |
+| TC-journey-03 内的 AC-94 | AC-94 | 缺陷报告按模板提交；声明见 `journey_rounds_repeat_without_host_residue.rs` 顶部文档块，与本表同口径 |
 
 豁免既不计通过也不计失败：逐次裁决仍按 `03-acceptance.md` 的「验收范围与裁决」
 执行，本声明不改动用例语义与判据。
