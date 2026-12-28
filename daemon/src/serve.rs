@@ -1457,7 +1457,7 @@ mod tests {
             },
             title: "Hung".into(),
             app_id: "hung".into(),
-            pid: 42,
+            pid: Some(42),
             geometry: Rect {
                 x: 0,
                 y: 0,

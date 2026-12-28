@@ -14,6 +14,7 @@ use agent_shell_compositor_kwin::KWinCompositor;
 use agent_shell_compositor_mutter::{GnomePathKind, MutterCompositor};
 use agent_shell_core::component::{
     BackendCapabilities, CompositorComponent, DesktopComponent, SystemComponent,
+    WindowListProjection,
 };
 use agent_shell_core::types::{Rect, WindowInfo, WindowState, WorkspaceInfo};
 use agent_shell_power::{BrightnessController, BrightnessOps};
@@ -42,7 +43,7 @@ struct AcceptanceCompositor {
 /// GNOME 会话装 MutterCompositor（D-Bus Eval/Extension 双路径）。
 enum CompositorBackend {
     Kwin(Box<KWinCompositor>),
-    Dde(DdeCompositor),
+    Dde(Box<DdeCompositor>),
     Mutter(Box<MutterCompositor>),
     #[cfg(debug_assertions)]
     Acceptance(AcceptanceCompositor),
@@ -65,7 +66,7 @@ impl CompositorBackend {
     fn as_dyn(&self) -> &dyn CompositorComponent {
         match self {
             Self::Kwin(c) => c.as_ref(),
-            Self::Dde(c) => c,
+            Self::Dde(c) => c.as_ref(),
             Self::Mutter(c) => c.as_ref(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c.component.as_ref(),
@@ -127,7 +128,7 @@ impl CompositorBackend {
     }
 
     /// 事件源标注：KWin 会话按 Wayland/X11 细分；DDE 会话按合成器形态
-    /// 细分（deepin-kwin→KWinWayland / Treeland→Treeland / X11→X11Generic）；
+    /// 细分（Treeland→Treeland / X11→X11Generic）；
     /// Mutter 会话按窗口语义路径细分（Eval→MutterEval / Extension→MutterExtension）。
     fn event_source_kind(&self) -> event::EventSource {
         match self {
@@ -159,7 +160,7 @@ impl CompositorBackend {
     }
 
     /// 会话后端对应的 `WindowId` 环境标签。KWin 内部打 KDE 标签
-    /// （deepin-kwin 分支复用 KWin 亦同口径）；DDE 其余分支标 DDE；
+    /// （DDE X11 复用 KWin 实现亦同口径）；Treeland 标 DDE；
     /// Mutter 标 GNOME。
     fn de_type(&self) -> agent_shell_core::types::DesktopEnvironment {
         match self {
@@ -184,7 +185,6 @@ impl CompositorBackend {
                     && c.kwin_version().is_v6()
             }
             Self::Dde(c) => match &c.compositor {
-                Compositor::DeepinKwin(kwin) => kwin.kwin_version().is_v6(),
                 Compositor::X11(_) | Compositor::Treeland { .. } => false,
             },
             Self::Mutter(_) => true,
@@ -198,8 +198,9 @@ impl CompositorBackend {
     /// 取原始事件源（§18.2），区分三态：
     /// - KWin 会话：事件脚本启动成功 → [`RawSourceOutcome::Ready`]；失败
     ///   （/Scripting 未就绪、一次性队列已被占用）→ [`RawSourceOutcome::Failed`]。
-    /// - DDE Treeland / Mutter 未接线（T3b 范围外）→ [`RawSourceOutcome::Unavailable`]，
-    ///   daemon 保持查询差分兜底。
+    /// - DDE Treeland 事件由 `TreelandEventStream` 提供、Mutter 由语义桥提供
+    ///   （均非脚本式原始源）→ [`RawSourceOutcome::Unavailable`]，daemon 保持
+    ///   查询差分兜底。
     async fn raw_source_outcome(&self) -> RawSourceOutcome {
         match self {
             Self::Kwin(c) => match c.subscribe_raw().await {
@@ -223,9 +224,20 @@ impl CompositorBackend {
             },
         }
     }
+
+    /// 窗口列表投影能力：决定 `windows list` 哪些字段有真实来源（C-010）。
+    /// 无真实来源的字段以 `null` 交付，不得伪造默认值。
+    fn window_list_projection(&self) -> WindowListProjection {
+        match self {
+            Self::Kwin(c) => c.window_list_projection(),
+            Self::Dde(c) => c.window_list_projection(),
+            Self::Mutter(c) => c.window_list_projection(),
+            #[cfg(debug_assertions)]
+            Self::Acceptance(c) => c.component.window_list_projection(),
+        }
+    }
 }
-/// DDE 合成器形态 → 事件源标签（§18.1 映射；deepin-kwin 复用 org_kde
-/// 协议，与 KWinWayland 同源，不得误标 Treeland）。
+/// DDE 合成器形态 → 事件源标签（§18.1 映射）。
 ///
 /// `CompositorKind::X11 → EventSource::X11Generic` 是生产代码唯一构造点
 /// （测试在 `event/tests/events.rs` 另有直接构造）：该变体 `de_type()` 恒为
@@ -234,20 +246,17 @@ impl CompositorBackend {
 /// 不得复用 `X11Generic`。
 fn dde_event_source(kind: CompositorKind) -> event::EventSource {
     match kind {
-        CompositorKind::DeepinKwin => event::EventSource::KWinWayland,
         CompositorKind::Treeland => event::EventSource::Treeland,
         CompositorKind::X11 => event::EventSource::X11Generic,
     }
 }
 
-/// DDE 合成器形态 → `WindowId` 环境标签。deepin-kwin 与 X11 分支都复用
-/// KWin 实现（org_kde_* 协议 / EWMH-ICCCM + D-Bus 桥），内部 ID 一律打
-/// KDE 标签（同会话自洽）；Treeland 标 DDE。
+/// DDE 合成器形态 → `WindowId` 环境标签。X11 分支复用 KWin 实现
+/// （EWMH-ICCCM + D-Bus 桥），内部 ID 一律打 KDE 标签（同会话自洽）；
+/// Treeland 标 DDE。
 fn dde_de_type(kind: CompositorKind) -> agent_shell_core::types::DesktopEnvironment {
     match kind {
-        CompositorKind::DeepinKwin | CompositorKind::X11 => {
-            agent_shell_core::types::DesktopEnvironment::KDE
-        }
+        CompositorKind::X11 => agent_shell_core::types::DesktopEnvironment::KDE,
         CompositorKind::Treeland => agent_shell_core::types::DesktopEnvironment::DDE,
     }
 }
@@ -642,6 +651,7 @@ impl Daemon {
             .map_err(|e| e.to_string()),
             "dde" => DdeCompositor::connect()
                 .await
+                .map(Box::new)
                 .map(CompositorBackend::Dde)
                 .map(Some)
                 .map_err(|e| e.to_string()),
@@ -965,14 +975,27 @@ impl Daemon {
         native_id: &str,
     ) -> Result<WindowInfo, (agent_shell_rpc::RpcErrorCode, String)> {
         let (wins, _) = self.list_windows().await?;
-        wins.into_iter()
+        let window = wins
+            .into_iter()
             .find(|w| w.id.native_id == native_id)
             .ok_or_else(|| {
                 (
                     agent_shell_rpc::RpcErrorCode::NotFound,
                     format!("window not found: {native_id:?}"),
                 )
-            })
+            })?;
+        // C-010 / C-043：列表投影缺真值的字段只是占位值，单窗详情不能把它们
+        // 当窗口真实属性返回——能力缺口必须显式报错。
+        if self.window_list_projection() != WindowListProjection::ALL {
+            return Err((
+                agent_shell_rpc::RpcErrorCode::BackendUnavailable,
+                format!(
+                    "window detail unavailable: current compositor backend exposes no geometry \
+                     or window_type truth for {native_id:?}"
+                ),
+            ));
+        }
+        Ok(window)
     }
 
     /// 窗口写操作（写直通后端，确认实际结果后写入读回覆盖层）。
@@ -1089,7 +1112,7 @@ impl Daemon {
         let mut last: Option<WindowInfo> = None;
         let mut last_err: Option<String> = None;
         loop {
-            match comp.get_window_info(id).await {
+            match read_window_readback(comp, id).await {
                 Ok(info) => {
                     if window_write_confirmed(&before, &info, request, verify_move) {
                         return Ok(WindowWriteOutcome::Confirmed {
@@ -1314,7 +1337,7 @@ impl Daemon {
         let list = comp
             .list_workspaces()
             .await
-            .map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))?;
+            .map_err(map_window_backend_error)?;
         let target = resolve_workspace(&list, ws).ok_or_else(|| {
             (
                 agent_shell_rpc::RpcErrorCode::NotFound,
@@ -1323,7 +1346,7 @@ impl Daemon {
         })?;
         comp.activate_workspace(&target.id)
             .await
-            .map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))
+            .map_err(map_window_backend_error)
     }
 
     /// 工作区列表（无缓存——低频操作）。返回结构化 [`WorkspaceInfo`]，
@@ -1334,7 +1357,7 @@ impl Daemon {
         let comp = self.require_compositor()?;
         comp.list_workspaces()
             .await
-            .map_err(|e| (agent_shell_rpc::RpcErrorCode::BackendError, e.to_string()))
+            .map_err(map_window_backend_error)
     }
 
     /// 组件健康摘要（doctor 数据源之一）。
@@ -1370,6 +1393,14 @@ impl Daemon {
             .as_ref()
             .map(|c| c.as_dyn().lazy_capabilities())
             .unwrap_or(&[])
+    }
+
+    /// 窗口列表字段投影真值：无合成器时按全字段投影（调用方本就拿不到窗口）。
+    pub fn window_list_projection(&self) -> WindowListProjection {
+        self.compositor
+            .as_ref()
+            .map(|c| c.window_list_projection())
+            .unwrap_or(WindowListProjection::ALL)
     }
 
     /// 合成器通道的对外报告值（doctor 合成器行与 `info` 后端字段共用）。
@@ -1686,14 +1717,35 @@ async fn probe_window_state(
 ) -> LiveProbe {
     match window_presence_state(comp, id).await {
         WindowPresence::Absent => LiveProbe::Absent,
-        WindowPresence::Present => match comp.get_window_info(id).await {
+        WindowPresence::Present => match read_window_readback(comp, id).await {
             Ok(info) => LiveProbe::Present(Some(Box::new(info))),
             Err(_) => LiveProbe::Present(None),
         },
-        WindowPresence::Unknown(_) => match comp.get_window_info(id).await {
+        WindowPresence::Unknown(_) => match read_window_readback(comp, id).await {
             Ok(info) => LiveProbe::Present(Some(Box::new(info))),
             Err(_) => LiveProbe::Unknown,
         },
+    }
+}
+
+/// 单窗回读：后端不提供完整详情（`NotImplemented`，如 Treeland 协议无几何）
+/// 时退回列表快照——状态写的确认只需 states，不因缺几何真值而失败。
+async fn read_window_readback(
+    comp: &dyn CompositorComponent,
+    id: &agent_shell_core::types::WindowId,
+) -> agent_shell_core::error::Result<WindowInfo> {
+    use agent_shell_core::error::AgentShellError;
+    match comp.get_window_info(id).await {
+        Ok(info) => Ok(info),
+        Err(AgentShellError::NotImplemented(_)) => comp
+            .list_windows()
+            .await?
+            .into_iter()
+            .find(|w| w.id == *id)
+            .ok_or_else(|| {
+                AgentShellError::WindowNotFound(format!("window not found: {:?}", id.native_id))
+            }),
+        Err(e) => Err(e),
     }
 }
 
@@ -1968,10 +2020,6 @@ mod tests {
     #[test]
     fn dde_event_source_maps_all_kinds() {
         use agent_shell_backend_dde::CompositorKind as K;
-        assert_eq!(
-            dde_event_source(K::DeepinKwin),
-            event::EventSource::KWinWayland
-        );
         assert_eq!(dde_event_source(K::Treeland), event::EventSource::Treeland);
         assert_eq!(dde_event_source(K::X11), event::EventSource::X11Generic);
     }
@@ -1980,7 +2028,6 @@ mod tests {
     fn dde_de_type_maps_all_kinds() {
         use agent_shell_backend_dde::CompositorKind as K;
         use agent_shell_core::types::DesktopEnvironment as DE;
-        assert_eq!(dde_de_type(K::DeepinKwin), DE::KDE);
         assert_eq!(dde_de_type(K::X11), DE::KDE);
         assert_eq!(dde_de_type(K::Treeland), DE::DDE);
     }
@@ -2136,7 +2183,7 @@ mod tests {
             },
             title: "t".into(),
             app_id: "a".into(),
-            pid: 1,
+            pid: Some(1),
             geometry: Rect {
                 x: 0,
                 y: 0,
@@ -2249,7 +2296,7 @@ mod tests {
             },
             title: title.into(),
             app_id: "fake.app".into(),
-            pid: 4242,
+            pid: Some(4242),
             geometry: Rect {
                 x: 0,
                 y: 0,
@@ -2865,6 +2912,223 @@ mod tests {
             fake.clone(),
             agent_shell_core::types::DesktopEnvironment::KDE,
             event::EventSource::X11Generic,
+        );
+    }
+
+    fn treeland_globals() -> Vec<(&'static str, u32)> {
+        vec![
+            ("treeland_foreign_toplevel_manager_v1", 2),
+            ("treeland_window_management_v1", 1),
+            ("wl_seat", 1),
+        ]
+    }
+
+    /// 挂真实 `DdeCompositor`（Treeland 分支）到假 Treeland 服务端：
+    /// daemon 层的读写回读与能力缺口走生产 DDE 后端实现，而不是 mock 断言。
+    fn install_treeland_compositor(
+        d: &mut Daemon,
+        seeds: Vec<agent_shell_backend_dde::test_support::FakeToplevel>,
+    ) -> agent_shell_backend_dde::test_support::FakeTreelandController {
+        use agent_shell_backend_dde::test_support::fake_treeland;
+        use agent_shell_backend_dde::{Compositor, DdeCompositor, DdeVersion, TreelandBindings};
+        let (display, controller) = fake_treeland(treeland_globals(), seeds);
+        let bindings = TreelandBindings::probe(&display).expect("probe treeland bindings");
+        let compositor = DdeCompositor::with_parts(
+            Compositor::Treeland {
+                display_server: std::sync::Arc::new(display),
+                bindings,
+            },
+            DdeVersion::default(),
+        );
+        d.install_acceptance_compositor(
+            std::sync::Arc::new(compositor),
+            agent_shell_core::types::DesktopEnvironment::DDE,
+            event::EventSource::Treeland,
+        );
+        controller
+    }
+
+    #[tokio::test]
+    async fn treeland_window_ops_confirm_states_through_list_snapshot() {
+        // C-035 / C-043：Treeland 无单窗详情（get_window_info 恒 NotImplemented），
+        // daemon 的写后确认必须退回列表快照读 states，否则 minimize/restore 必败。
+        use agent_shell_backend_dde::test_support::{FakeToplevel, FakeTreelandRequest};
+        use agent_shell_rpc::WindowOpKind as K;
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let controller = install_treeland_compositor(
+            &mut d,
+            vec![FakeToplevel::new(
+                Some(11),
+                "Editor",
+                "deepin-editor",
+                Some(6000),
+            )],
+        );
+        d.window_write_confirm_window = Duration::from_millis(150);
+
+        d.window_op("11", K::Focus, 0, 0, 0, 0)
+            .await
+            .expect("focus");
+        d.window_op("11", K::Minimize, 0, 0, 0, 0)
+            .await
+            .expect("minimize");
+        let (wins, _) = d.list_windows().await.expect("list after minimize");
+        let info = wins
+            .iter()
+            .find(|w| w.id.native_id == "11")
+            .expect("window after minimize");
+        assert!(
+            info.states.contains(&WindowState::Minimized),
+            "minimize must be observable: {:?}",
+            info.states
+        );
+
+        d.window_op("11", K::Restore, 0, 0, 0, 0)
+            .await
+            .expect("restore");
+        let (wins, _) = d.list_windows().await.expect("list after restore");
+        let info = wins
+            .iter()
+            .find(|w| w.id.native_id == "11")
+            .expect("window after restore");
+        assert!(
+            !info.states.contains(&WindowState::Minimized),
+            "restore must be observable: {:?}",
+            info.states
+        );
+
+        d.window_op("11", K::Close, 0, 0, 0, 0)
+            .await
+            .expect("close");
+        let (wins, _) = d.list_windows().await.expect("list after close");
+        assert!(
+            wins.iter().all(|w| w.id.native_id != "11"),
+            "close must remove the window from list readback: {wins:?}"
+        );
+
+        let requests = controller.take_requests();
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, FakeTreelandRequest::Activate { .. })),
+            "{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, FakeTreelandRequest::SetMinimized { .. })),
+            "{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, FakeTreelandRequest::UnsetMinimized { .. })),
+            "{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, FakeTreelandRequest::Close { .. })),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn treeland_capability_gaps_are_reported_not_placeholders() {
+        // C-035 / C-043 / TC-doctor-08：Treeland 无详情/工作区通道，daemon 的
+        // windows.info、workspaces.* 与 windows.list --workspace 必须报能力不可用，
+        // 不能把列表占位字段当详情或把 workspace 过滤静默解释为空集。
+        use agent_shell_backend_dde::test_support::FakeToplevel;
+        let mut d = TestDaemon::start(Duration::from_secs(1)).await;
+        let _controller = install_treeland_compositor(
+            &mut d,
+            vec![FakeToplevel::new(
+                Some(11),
+                "Editor",
+                "deepin-editor",
+                Some(6000),
+            )],
+        );
+
+        let (code, message) = d.window_info("11").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        assert!(
+            message.contains("window detail unavailable"),
+            "got: {message}"
+        );
+
+        let (code, message) = d.list_workspaces().await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        assert!(message.contains("treeland"), "got: {message}");
+        let (code, message) = d.activate_workspace("1").await.unwrap_err();
+        assert_eq!(code, agent_shell_rpc::RpcErrorCode::BackendUnavailable);
+        assert!(message.contains("treeland"), "got: {message}");
+
+        let resp = crate::dispatch::dispatch(
+            &mut d,
+            &agent_shell_rpc::Request::new(
+                1,
+                agent_shell_rpc::method::WINDOW_INFO,
+                serde_json::json!({ "target": "11" }),
+            ),
+        )
+        .await;
+        let err = resp.error.expect("windows.info capability gap");
+        assert_eq!(
+            err.code,
+            agent_shell_rpc::RpcErrorCode::BackendUnavailable as i32
+        );
+        assert!(
+            err.message.contains("window detail unavailable"),
+            "got: {}",
+            err.message
+        );
+
+        let resp = crate::dispatch::dispatch(
+            &mut d,
+            &agent_shell_rpc::Request::new(
+                2,
+                agent_shell_rpc::method::WINDOWS_LIST,
+                serde_json::json!({ "workspace": "1" }),
+            ),
+        )
+        .await;
+        let err = resp.error.expect("workspace filter capability gap");
+        assert_eq!(
+            err.code,
+            agent_shell_rpc::RpcErrorCode::BackendUnavailable as i32
+        );
+        assert!(
+            err.message.contains("workspace_management"),
+            "got: {}",
+            err.message
+        );
+
+        let resp = crate::dispatch::dispatch(
+            &mut d,
+            &agent_shell_rpc::Request::new(
+                3,
+                agent_shell_rpc::method::WINDOWS_LIST,
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert!(
+            resp.error.is_none(),
+            "plain windows.list must succeed: {:?}",
+            resp.error
+        );
+        let windows = resp
+            .result
+            .as_ref()
+            .and_then(|r| r.get("windows"))
+            .and_then(|w| w.as_array())
+            .expect("windows array");
+        assert!(
+            windows
+                .iter()
+                .any(|w| w.get("native_id") == Some(&serde_json::json!("11"))),
+            "{windows:?}"
         );
     }
 

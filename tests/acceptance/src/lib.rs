@@ -477,7 +477,7 @@ fn window_info(native_id: &str) -> WindowInfo {
         id: window_id(native_id),
         title: format!("window-{native_id}"),
         app_id: "acceptance".into(),
-        pid: 1000,
+        pid: Some(1000),
         geometry,
         frame_geometry: geometry,
         states: vec![],

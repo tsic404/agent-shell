@@ -306,7 +306,7 @@ fn parse_clients(v: &Value) -> Vec<WindowInfo> {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                pid: c.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+                pid: c.get("pid").and_then(Value::as_u64).map(|p| p as u32),
                 geometry: geo,
                 frame_geometry: geo,
                 states,
@@ -679,7 +679,7 @@ mod tests {
         assert_eq!(w.id.native_id, "abc123");
         assert_eq!(w.title, "terminal");
         assert_eq!(w.app_id, "foot");
-        assert_eq!(w.pid, 1234);
+        assert_eq!(w.pid, Some(1234));
         assert_eq!(w.geometry.x, 100);
         assert_eq!(w.geometry.y, 200);
         assert_eq!(w.geometry.width, 800);
@@ -709,7 +709,7 @@ mod tests {
         let v = json!([{"address": "0x2", "mapped": true}]);
         let w = &parse_clients(&v)[0];
         assert_eq!(w.geometry, Rect::default());
-        assert_eq!(w.pid, 0);
+        assert_eq!(w.pid, None);
         assert!(w.states.is_empty());
     }
 

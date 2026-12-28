@@ -193,7 +193,7 @@ impl X11Compositor {
         let app_id = display
             .get_wm_class(window)?
             .unwrap_or_else(|| title.clone());
-        let pid = display.get_window_pid(window)?.unwrap_or(0);
+        let pid = display.get_window_pid(window)?;
         let geometry = display.get_window_geometry(window)?;
         let desktop = display.get_window_desktop(window)?;
         let states_atoms = display.get_window_states(window)?;
@@ -1029,7 +1029,7 @@ mod live_ewmh_tests {
             windows[0].app_id, "editor",
             "WM_CLASS 首个非空段（instance）"
         );
-        assert_eq!(windows[0].pid, 4242);
+        assert_eq!(windows[0].pid, Some(4242));
         assert_eq!(
             windows[0].geometry,
             Rect {
@@ -1061,7 +1061,7 @@ mod live_ewmh_tests {
             windows[1].app_id, "terminal",
             "WM_CLASS 首个非空段（instance）"
         );
-        assert_eq!(windows[1].pid, 777);
+        assert_eq!(windows[1].pid, Some(777));
         assert_eq!(windows[1].states, vec![WindowState::Normal]);
         assert_eq!(windows[1].window_type, WindowType::Unknown);
         assert!(

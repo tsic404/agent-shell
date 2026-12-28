@@ -408,7 +408,9 @@ pub struct WindowEntry {
     pub native_id: String,
     pub title: String,
     pub app_id: String,
-    pub pid: u32,
+    /// 进程 PID；后端协议未提供时为 None（C-010，序列化为 `null`）。
+    #[serde(default)]
+    pub pid: Option<u32>,
     /// 窗口几何信息（§17.2 要求 windows.list 含 geometry）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x: Option<i32>,
@@ -421,18 +423,19 @@ pub struct WindowEntry {
     /// 工作区标识（§17.2 要求 windows.list 含 workspace）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// 层叠顺序（z-order，越大越靠上）。
+    /// 层叠顺序（z-order，越大越靠上）；后端无真实来源时为 None（C-010）。
     #[serde(default)]
-    pub stacking_order: u32,
+    pub stacking_order: Option<u32>,
     /// 窗口状态集合（多状态可共存；PascalCase 串，与 `windows info` 对齐）。
     #[serde(default)]
     pub states: Vec<String>,
-    /// 窗口类型（EWMH 归一化；PascalCase 串，与 `windows info` 对齐）。
+    /// 窗口类型（EWMH 归一化；PascalCase 串，与 `windows info` 对齐）；
+    /// 后端无真实来源时为 None（C-010）。
     #[serde(default)]
-    pub window_type: String,
-    /// 是否置顶（keep-above）。
+    pub window_type: Option<String>,
+    /// 是否置顶（keep-above）；后端无真实来源时为 None（C-010）。
     #[serde(default)]
-    pub keep_above: bool,
+    pub keep_above: Option<bool>,
 }
 
 /// workspaces.list 条目：core `WorkspaceInfo` → 协议扁平 JSON。
@@ -999,7 +1002,20 @@ mod tests {
         });
         let w: WindowEntry = serde_json::from_value(item).expect("de");
         assert_eq!(w.native_id, "0x1200009");
-        assert_eq!(w.pid, 4242);
+        assert_eq!(w.pid, Some(4242));
+    }
+
+    /// 协议未提供 PID 时 daemon 输出 `null`：CLI 反序列化必须保留为空，不得落成 0。
+    #[test]
+    fn window_entry_deserializes_null_pid_as_none() {
+        let item = json!({
+            "native_id": "11",
+            "title": "Files",
+            "app_id": "deepin-files",
+            "pid": null
+        });
+        let w: WindowEntry = serde_json::from_value(item).expect("de");
+        assert_eq!(w.pid, None);
     }
 
     /// 旧 daemon 9 字段条目（无新增字段）反序列化：新字段落默认值，不硬失败。
@@ -1017,10 +1033,10 @@ mod tests {
             "workspace": null
         });
         let w: WindowEntry = serde_json::from_value(item).expect("de");
-        assert_eq!(w.stacking_order, 0);
+        assert_eq!(w.stacking_order, None);
         assert_eq!(w.states, Vec::<String>::new());
-        assert_eq!(w.window_type, "");
-        assert!(!w.keep_above);
+        assert_eq!(w.window_type, None);
+        assert_eq!(w.keep_above, None);
     }
 
     /// 新 daemon 条目携带 4 个新增字段，反序列化后逐字段保留（值形状与
@@ -1043,13 +1059,39 @@ mod tests {
             "keep_above": true
         });
         let w: WindowEntry = serde_json::from_value(item).expect("de");
-        assert_eq!(w.stacking_order, 3);
+        assert_eq!(w.stacking_order, Some(3));
         assert_eq!(
             w.states,
             vec!["Maximized".to_string(), "FullScreen".to_string()]
         );
-        assert_eq!(w.window_type, "Normal");
-        assert!(w.keep_above);
+        assert_eq!(w.window_type.as_deref(), Some("Normal"));
+        assert_eq!(w.keep_above, Some(true));
+    }
+
+    /// Treeland 条目：无真实来源的字段为 null，反序列化后保持 None 而非默认值。
+    #[test]
+    fn window_entry_preserves_null_for_unavailable_fields() {
+        let item = json!({
+            "native_id": "7",
+            "title": "Terminal",
+            "app_id": "deepin-terminal",
+            "pid": 4242,
+            "x": null,
+            "y": null,
+            "width": null,
+            "height": null,
+            "workspace": null,
+            "stacking_order": null,
+            "states": ["Normal"],
+            "window_type": null,
+            "keep_above": null
+        });
+        let w: WindowEntry = serde_json::from_value(item).expect("de");
+        assert_eq!(w.x, None);
+        assert_eq!(w.stacking_order, None);
+        assert_eq!(w.window_type, None);
+        assert_eq!(w.keep_above, None);
+        assert_eq!(w.states, vec!["Normal".to_string()]);
     }
 
     /// 响应外层 from_cache 仍可解析——它是查询结果级别字段，不属于逐项条目。

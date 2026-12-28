@@ -9,6 +9,11 @@ use serde_json::json;
 /// 必须原样完整输出；title/app_id 仍截断（仅作对齐显示，不参与定位）。
 const ID_COL_WIDTH: usize = 40;
 
+/// PID 展示文本：协议未提供时为 `-`（JSON 输出仍为 `null`，C-010）。
+pub fn pid_text(pid: Option<u32>) -> String {
+    pid.map_or_else(|| "-".to_string(), |p| p.to_string())
+}
+
 /// 窗口列表 table 行（daemon 返回条目）。
 pub fn windows_entries_table(wins: &[WindowEntry]) -> String {
     let mut out = format!(
@@ -21,7 +26,7 @@ pub fn windows_entries_table(wins: &[WindowEntry]) -> String {
             w.native_id,
             truncate(&w.title, 20),
             truncate(&w.app_id, 17),
-            w.pid,
+            pid_text(w.pid),
         ));
     }
     out
@@ -95,16 +100,16 @@ mod tests {
             native_id: native.into(),
             title: title.into(),
             app_id: "org.kde.kate".into(),
-            pid: 4242,
+            pid: Some(4242),
             x: None,
             y: None,
             width: None,
             height: None,
             workspace: None,
-            stacking_order: 0,
+            stacking_order: Some(0),
             states: vec![],
-            window_type: "Normal".into(),
-            keep_above: false,
+            window_type: Some("Normal".into()),
+            keep_above: Some(false),
         }
     }
 
@@ -140,6 +145,18 @@ mod tests {
     }
 
     #[test]
+    fn json_preserves_protocol_pid_and_emits_null_when_absent() {
+        let mut absent = sample("11", "Files");
+        absent.pid = None;
+        let mut present = sample("12", "Editor");
+        present.pid = Some(4242);
+        let j = windows_entries_json(&[absent, present]);
+        let v: serde_json::Value = serde_json::from_str(&j).expect("valid json");
+        assert_eq!(v[0]["pid"], serde_json::Value::Null);
+        assert_eq!(v[1]["pid"], 4242);
+    }
+
+    #[test]
     fn json_includes_stacking_and_type_fields() {
         // 新增字段恒在 JSON 输出中（后向兼容：旧 daemon 时落默认值）。
         let j = windows_entries_json(&[sample("abc-123", "Editor")]);
@@ -148,6 +165,21 @@ mod tests {
         assert_eq!(v[0]["states"], serde_json::json!([]));
         assert_eq!(v[0]["window_type"], "Normal");
         assert_eq!(v[0]["keep_above"], false);
+    }
+
+    #[test]
+    fn json_emits_null_for_fields_without_source() {
+        let mut w = sample("abc-123", "Editor");
+        w.x = None;
+        w.stacking_order = None;
+        w.window_type = None;
+        w.keep_above = None;
+        let j = windows_entries_json(&[w]);
+        let v: serde_json::Value = serde_json::from_str(&j).expect("valid json");
+        assert_eq!(v[0]["x"], serde_json::Value::Null);
+        assert_eq!(v[0]["stacking_order"], serde_json::Value::Null);
+        assert_eq!(v[0]["window_type"], serde_json::Value::Null);
+        assert_eq!(v[0]["keep_above"], serde_json::Value::Null);
     }
 
     #[test]

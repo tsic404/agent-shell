@@ -41,7 +41,7 @@ async fn info_returns_full_window_details_and_missing_target_is_explicit() {
     let mut fixture = Fixture::start().await;
 
     let mut info = window("w-1", "Editor", "org.kde.kate", 7, 8, 900, 700);
-    info.pid = 4321;
+    info.pid = Some(4321);
     info.frame_geometry = Rect {
         x: 3,
         y: 4,

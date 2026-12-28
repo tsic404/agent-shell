@@ -707,7 +707,7 @@ mod tests {
             id: window_id(native),
             title: format!("title-{native}"),
             app_id: "org.example.app".into(),
-            pid: 4242,
+            pid: Some(4242),
             geometry: Rect {
                 x: 1,
                 y: 2,

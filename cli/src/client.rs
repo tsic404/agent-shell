@@ -1243,7 +1243,7 @@ mod tests {
         let (wins, cache) = c.windows_list(None, None).await.expect("list");
         assert_eq!(wins.len(), 1);
         assert_eq!(wins[0].native_id, "w1");
-        assert_eq!(wins[0].window_type, "");
+        assert_eq!(wins[0].window_type, None);
         assert!(cache);
         c.windows_list(Some("Edit".into()), Some("exact"))
             .await

@@ -707,7 +707,7 @@ impl KWinCompositor {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            pid: v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+            pid: v.get("pid").and_then(Value::as_u64).map(|p| p as u32),
             geometry: rect("geometry"),
             frame_geometry: rect("frameGeometry"),
             states,
@@ -1008,7 +1008,7 @@ impl KWinCompositor {
     ) -> agent_shell_core::error::Result<WindowInfo> {
         let title = x11.get_window_name(window)?;
         let app_id = x11.get_wm_class(window)?.unwrap_or_else(|| title.clone());
-        let pid = x11.get_window_pid(window)?.unwrap_or(0);
+        let pid = x11.get_window_pid(window)?;
         let geometry = x11.get_window_geometry(window)?;
         let frame_geometry = x11.get_window_frame_geometry(window)?;
         let desktop = x11.get_window_desktop(window)?;
@@ -3202,7 +3202,7 @@ mod tests {
             },
             title: String::new(),
             app_id: String::new(),
-            pid: 0,
+            pid: None,
             geometry: content,
             frame_geometry: frame,
             states: vec![WindowState::Normal],
@@ -3967,7 +3967,7 @@ mod tests {
         assert_eq!(w.id, win_id("w-1"));
         assert_eq!(w.title, "Editor");
         assert_eq!(w.app_id, "code");
-        assert_eq!(w.pid, 4242);
+        assert_eq!(w.pid, Some(4242));
         assert_eq!(
             w.geometry,
             Rect {
@@ -4150,7 +4150,7 @@ mod tests {
         assert_eq!(windows[0].id, win_id("w-1"));
         assert_eq!(windows[0].title, "Terminal");
         assert_eq!(windows[0].app_id, "konsole");
-        assert_eq!(windows[0].pid, 42);
+        assert_eq!(windows[0].pid, Some(42));
         assert_eq!(
             windows[0].frame_geometry,
             Rect {
@@ -4762,7 +4762,7 @@ mod tests {
         assert_eq!(w.id.native_id, win.to_string());
         assert_eq!(w.title, "term");
         assert_eq!(w.app_id, "foot");
-        assert_eq!(w.pid, 4242);
+        assert_eq!(w.pid, Some(4242));
         assert_eq!(w.geometry.width, 100);
         assert_eq!(w.geometry.height, 50);
         assert_eq!(

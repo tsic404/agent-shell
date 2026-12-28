@@ -54,7 +54,7 @@ fn win(native_id: &str, title: &str, app_id: &str) -> WindowInfo {
         },
         title: title.into(),
         app_id: app_id.into(),
-        pid: 1000,
+        pid: Some(1000),
         geometry: Rect {
             x: 10,
             y: 20,

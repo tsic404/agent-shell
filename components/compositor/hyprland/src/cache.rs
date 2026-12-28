@@ -73,7 +73,7 @@ impl WindowCache {
             id,
             title: title.to_string(),
             app_id: class.to_string(),
-            pid: 0,
+            pid: None,
             geometry: Rect::default(),
             frame_geometry: Rect::default(),
             states: Vec::new(),
@@ -180,7 +180,7 @@ mod tests {
             id: window_id(ADDR),
             title: "Live".into(),
             app_id: "live".into(),
-            pid: 42,
+            pid: Some(42),
             geometry: Rect {
                 x: 10,
                 y: 20,
@@ -199,6 +199,6 @@ mod tests {
         };
         cache.replace_all(vec![live.clone()]);
         assert_eq!(cache.len(), 1, "快照替换清掉失效条目");
-        assert_eq!(cache.get(&window_id(ADDR)).unwrap().pid, 42);
+        assert_eq!(cache.get(&window_id(ADDR)).unwrap().pid, Some(42));
     }
 }

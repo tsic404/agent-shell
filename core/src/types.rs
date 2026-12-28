@@ -169,8 +169,9 @@ pub struct WindowInfo {
     pub title: String,
     /// 应用标识（Wayland app_id / X11 WM_CLASS）
     pub app_id: String,
-    /// 进程 PID
-    pub pid: u32,
+    /// 进程 PID；协议未提供时为 `None`，不得用占位整数伪造（C-010）
+    #[serde(default)]
+    pub pid: Option<u32>,
     /// 内容几何（窗口内部区域，不含装饰）
     pub geometry: Rect,
     /// 边框几何（含窗口装饰的外框）

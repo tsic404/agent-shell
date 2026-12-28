@@ -46,7 +46,7 @@ async fn list_reports_complete_fields_and_an_empty_desktop_is_not_an_error() {
     let mut fixture = Fixture::start().await;
 
     let mut first = window("w-1", "Terminal — Konsole", "konsole", 10, 20, 800, 600);
-    first.pid = 4242;
+    first.pid = Some(4242);
     first.workspace_id = Some(WorkspaceId {
         native_id: "ws-1".into(),
         de_type: DesktopEnvironment::KDE,
@@ -264,7 +264,7 @@ async fn gnome_eval_window_payload_projects_fields_and_stacking_order() {
     assert_eq!(first.id.de_type, DesktopEnvironment::GNOME);
     assert_eq!(first.title, "New Document (Draft) - Text Editor");
     assert_eq!(first.app_id, "org.gnome.TextEditor");
-    assert_eq!(first.pid, 619);
+    assert_eq!(first.pid, Some(619));
     assert_eq!(
         first.geometry,
         Rect {

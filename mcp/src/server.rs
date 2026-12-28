@@ -2307,7 +2307,7 @@ fn resolve_target(
     if let Some(pid) = args.get("pid").and_then(Value::as_u64) {
         let matches: Vec<&agent_shell_rpc::WindowEntry> = windows
             .iter()
-            .filter(|window| u64::from(window.pid) == pid)
+            .filter(|window| window.pid.map(u64::from) == Some(pid))
             .collect();
         if !matches.is_empty() {
             return pick(windows, format!("pid={pid}"), matches);
@@ -2755,16 +2755,16 @@ mod tests {
             native_id: native_id.into(),
             title: title.into(),
             app_id: app_id.into(),
-            pid,
+            pid: Some(pid),
             x: None,
             y: None,
             width: None,
             height: None,
             workspace: None,
-            stacking_order: 0,
+            stacking_order: Some(0),
             states: vec![],
-            window_type: "Normal".into(),
-            keep_above: false,
+            window_type: Some("Normal".into()),
+            keep_above: Some(false),
         }
     }
 

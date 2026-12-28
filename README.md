@@ -4,8 +4,11 @@
 含 `agent-shell` CLI、MCP 服务与随桌面会话启动的用户级常驻 daemon。
 
 支持 KDE、DDE、GNOME、Hyprland、Sway、X11 通用、wlroots Wayland 与 TTY 会话；
-其余桌面环境一律显式返回「不支持」。合成器装配只覆盖 KDE、DDE、GNOME 三种，
-其余会话的合成器槽为空，健康体检报「本会话不可用」。
+其余桌面环境一律显式返回「不支持」。DDE 的原生通道为 X11（不区分发行版本，不做运行时
+版本检查）与 25 版的 Treeland Wayland（按主机 `/etc/os-release` 的 `ID=deepin`、
+`VERSION_ID=25` 准入）；其余 DDE Wayland 版本在装配前显式拒绝并报
+「DDE Wayland 版本不受支持或无法确认」。合成器装配覆盖 KDE、DDE（X11 与 Treeland
+Wayland）、GNOME，其余会话的合成器槽为空，健康体检报「本会话不可用」。
 
 重要限制：源码默认构建需 PipeWire 开发头 `>= 0.3.37`（旧头用 `--no-default-features`）；
 Arch `PKGBUILD` 恒走 `--no-default-features`；`/dev/uinput` 访问由系统级安装建立，

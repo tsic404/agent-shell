@@ -332,7 +332,7 @@ mod tests {
             },
             title: format!("title-{native}"),
             app_id: "org.example".into(),
-            pid: 11,
+            pid: Some(11),
             geometry,
             frame_geometry: Rect::default(),
             states: vec![],

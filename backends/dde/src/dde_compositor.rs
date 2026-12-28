@@ -1,37 +1,44 @@
-//! DdeCompositor：Deepin 合成器组件（设计文档 §10.1–§10.4，`mod.rs` 职责）。
+//! DdeCompositor：Deepin 合成器组件（C-031 / C-035 / C-036 / ADR-002）。
 //!
-//! 复合装配（§10.4 / 决策 D9）：
+//! 复合装配：
 //!
 //! ```text
-//! pub enum Compositor { DeepinKwin(KWinCompositor), Treeland(Treeland), X11(KWinCompositor) }
-//! pub struct DdeCompositor { compositor: Compositor, dde: DdeApi, version: DdeVersion }
+//! pub enum Compositor { Treeland { display_server, bindings }, X11(KWinCompositor) }
+//! pub struct DdeCompositor { compositor: Compositor, version: DdeVersion, admission: Option<AdmissionReport> }
 //! ```
 //!
-//! - **窗口管理**全部委托给 `compositor` 分支后端：
-//!   deepin-kwin → 复用 [`KWinCompositor`] 双通道（org_kde_* 协议基础 +
-//!   Scripting 补充，不重写）；Treeland → treeland_* 私有协议通道
-//!   （T3b 事件聚合落地前窗口查询显式 NotImplemented）；X11 → 复用
-//!   [`KWinCompositor::new_x11`]（EWMH/ICCCM + org.kde.KWin D-Bus 桥）。
+//! - **Wayland**：仅 Treeland 通道。装配前先按 `/etc/os-release` 做版本准入
+//!   （仅 `ID=deepin` 且 `VERSION_ID=25`）；必需窗口通道协议
+//!   `treeland_foreign_toplevel_manager_v1` 绑定失败属通道故障（C-034），
+//!   不是版本不受支持。
+//! - **X11**：复用 [`KWinCompositor::new_x11`]（EWMH/ICCCM + org.kde.KWin
+//!   D-Bus 桥），不做运行时版本检查（C-031）。
 //! - **DDE 系统服务**（音量/显示/电源/通知/壁纸）走 `DdeApi`——会话无关，
 //!   Wayland/X11 共享；版本路由见 [`crate::version`]。
 //!
-//! 检测顺序由 core::de_detection 保证「先判 DDE 再判 KDE」（deepin-kwin
-//! 注册 org.kde.KWin 但 XDG_CURRENT_DESKTOP=Deepin）；本组件只在已确认
-//! DDE 后装配，`name()` 返回静态标识 `"dde-compositor"`——具体分支细节
-//! （deepin-kwin / Treeland / X11）由 [`DdeCompositor::doctor_lines_async`]
-//! 呈现。
+//! deepin-kwin Wayland 不属于 DDE 支持通道（C-035）：`classify()` 不再命中
+//! `org_kde_plasma_window_management`，Wayland 会话也不会因 XWayland 的
+//! `DISPLAY` 回退到 X11。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use zbus::Connection;
 
-use crate::compositor::{detect_compositor, CompositorKind};
-use crate::treeland::{doctor_line as treeland_doctor_line, TreelandBindings};
+#[cfg(feature = "dde-treeland")]
+use crate::admission;
+use crate::admission::AdmissionReport;
+use crate::compositor::CompositorKind;
+use crate::treeland::{
+    doctor_line as treeland_doctor_line, to_window_info, ToplevelInfo, ToplevelOps,
+    TreelandBindings, TreelandEventStream,
+};
 use crate::version::{candidates_for, DdeVersion, SERVICE_FAMILIES};
 use agent_shell_compositor_kwin::KWinCompositor;
 use agent_shell_core::component::{
     BackendCapabilities, ComponentHealth, ComponentType, CompositorComponent, DesktopComponent,
+    WindowListProjection,
 };
 use agent_shell_core::error::{AgentShellError, Result};
 use agent_shell_core::event::EventStream;
@@ -40,11 +47,13 @@ use agent_shell_core::types::{
 };
 use agent_shell_displayserver_wayland::WaylandDisplayServer;
 
-/// DDE 合成器分支后端（§10.4 复合形态）。
+/// 状态读回轮询次数与间隔：请求发送后刷新缓存并确认目标状态。
+const READBACK_ATTEMPTS: u32 = 3;
+const READBACK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// DDE 合成器分支后端。
 pub enum Compositor {
-    /// deepin-kwin：复用 KWin 双通道（当前 DDE 25 的实际路径）。
-    DeepinKwin(Box<KWinCompositor>),
-    /// Treeland：treeland_* 私有协议通道（未来首选，迁移中）。
+    /// Treeland：DDE v25 Wayland 的唯一支持通道。
     Treeland {
         /// 共享 Wayland 基类通道（保活连接与 globals）。
         display_server: Arc<WaylandDisplayServer>,
@@ -58,7 +67,6 @@ pub enum Compositor {
 impl std::fmt::Debug for Compositor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DeepinKwin(_) => f.write_str("DeepinKwin(KWinCompositor)"),
             Self::Treeland {
                 display_server,
                 bindings,
@@ -76,7 +84,6 @@ impl Compositor {
     /// 分支形态标签（doctor 输出）。
     pub fn kind(&self) -> CompositorKind {
         match self {
-            Self::DeepinKwin(_) => CompositorKind::DeepinKwin,
             Self::Treeland { .. } => CompositorKind::Treeland,
             Self::X11(_) => CompositorKind::X11,
         }
@@ -89,42 +96,31 @@ pub struct DdeCompositor {
     pub compositor: Compositor,
     /// DDE 版本探测结果（20 vs 25 服务名路由记录）。
     pub version: DdeVersion,
+    /// Treeland 通道的版本准入记录（doctor 展示字段来源）。
+    pub admission: Option<AdmissionReport>,
 }
 
 impl DdeCompositor {
-    /// 全自动装配：检测合成器形态 → 构造对应分支 → 探测 dde-api 服务族。
+    /// 全自动装配：按会话类型分流 → 分支装配（Wayland 先版本准入）→
+    /// 探测 dde-api 服务族。
     ///
-    /// 任一 Wayland 协议通道部分失败都保持可用（回退语义）；两条通道全
-    /// 不可用才报 BackendUnavailable。DdeApi 服务族探测失败只记入
-    /// [`DdeVersion`]（health 表达），不让系统服务缺席拖垮窗口管理。
+    /// 仅「版本不受支持」与「对应特性未编译」返回错误（C-031 / ADR-002）；
+    /// 通道故障（必需协议未绑定、连接失败）由 daemon 表达为合成器不可用
+    /// 并保留根因（C-034）。DdeApi 服务族探测失败只记入 [`DdeVersion`]
+    /// （health 表达），不让系统服务缺席拖垮窗口管理。
     pub async fn connect() -> Result<Self> {
-        let kind = detect_compositor().await.ok_or_else(|| {
-            AgentShellError::BackendUnavailable(
-                "no usable DDE compositor channel detected".to_string(),
-            )
-        })?;
-        let compositor = match kind {
-            CompositorKind::DeepinKwin => {
-                Compositor::DeepinKwin(Box::new(KWinCompositor::new_wayland().await?))
-            }
-            CompositorKind::Treeland => {
-                let ds = tokio::task::spawn_blocking(WaylandDisplayServer::connect)
-                    .await
-                    .map_err(|e| {
-                        AgentShellError::BackendUnavailable(format!("wayland task: {e}"))
-                    })??;
-                let bindings = TreelandBindings::probe(&ds)?;
-                Compositor::Treeland {
-                    display_server: Arc::new(ds),
-                    bindings,
-                }
-            }
-            CompositorKind::X11 => Compositor::X11(Box::new(KWinCompositor::new_x11().await?)),
+        // 版本准入先于协议连接（C-031）：不能先探测 Wayland 协议再查准入，
+        // 否则不合规的 DDE Wayland 会被折成「无通道」并绕过「版本不受支持」，
+        // 已准入会话的协议缺失也会丢失具体根因。
+        let (compositor, admission) = match crate::assemble::SessionType::from_env() {
+            crate::assemble::SessionType::Wayland => connect_treeland().await?,
+            crate::assemble::SessionType::X11 => (connect_x11().await?, None),
         };
         let version = probe_service_families().await;
         Ok(Self {
             compositor,
             version,
+            admission,
         })
     }
 
@@ -133,12 +129,24 @@ impl DdeCompositor {
         Self {
             compositor,
             version,
+            admission: None,
         }
     }
 
-    /// doctor 输出的异步版本：deepin-kwin 分支先补齐 `/Scripting` 探测
-    /// 证据再渲染（假阴性修复；将 DDE 后端与 daemon doctor 的 async
-    /// 契约对齐）。
+    /// 从既有分支构造并携带版本准入记录（doctor 展示准入字段）。
+    pub fn with_parts_and_admission(
+        compositor: Compositor,
+        version: DdeVersion,
+        admission: Option<AdmissionReport>,
+    ) -> Self {
+        Self {
+            compositor,
+            version,
+            admission,
+        }
+    }
+
+    /// doctor 输出：版本行 + 分支行（Treeland 含准入字段与协议摘要）+ DDE 服务行。
     pub async fn doctor_lines_async(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(format!(
@@ -153,15 +161,10 @@ impl DdeCompositor {
             SERVICE_FAMILIES.len(),
         ));
         match &self.compositor {
-            Compositor::DeepinKwin(kwin) => {
-                lines.extend(
-                    kwin.doctor_lines_async()
-                        .await
-                        .into_iter()
-                        .map(|l| l.replace("KWin 服务", "deepin-kwin")),
-                );
-            }
             Compositor::Treeland { bindings, .. } => {
+                if let Some(admission) = &self.admission {
+                    lines.push(admission.doctor_line());
+                }
                 lines.push(treeland_doctor_line(bindings));
             }
             Compositor::X11(kwin) => {
@@ -188,6 +191,71 @@ impl DdeCompositor {
                 .join(", "),
         ));
         lines
+    }
+}
+
+/// Treeland 通道装配：版本准入 → 连接 Wayland → 绑定协议 → 必需窗口通道检查。
+async fn connect_treeland() -> Result<(Compositor, Option<AdmissionReport>)> {
+    #[cfg(not(feature = "dde-treeland"))]
+    {
+        let _ = CompositorKind::Treeland;
+        Err(AgentShellError::UnsupportedDE(
+            "backend feature 'dde-treeland' not compiled in; \
+             rebuild with --features dde-treeland"
+                .to_string(),
+        ))
+    }
+    #[cfg(feature = "dde-treeland")]
+    {
+        let report = admission::assess_host();
+        connect_admitted_treeland(report).await
+    }
+}
+
+/// 已读取发行事实后的 Treeland 装配：先准入（拒绝发生在连接协议之前），
+/// 再连接 Wayland 并绑定协议。拆出本函数使准入矩阵无需改动进程环境即可单测。
+#[cfg(feature = "dde-treeland")]
+async fn connect_admitted_treeland(
+    report: AdmissionReport,
+) -> Result<(Compositor, Option<AdmissionReport>)> {
+    report.ensure_admitted()?;
+    let ds = tokio::task::spawn_blocking(WaylandDisplayServer::connect)
+        .await
+        .map_err(|e| AgentShellError::BackendUnavailable(format!("wayland task: {e}")))??;
+    let bindings = TreelandBindings::probe(&ds)?;
+    if !bindings.window_channel_ready() {
+        return Err(AgentShellError::BackendUnavailable(format!(
+            "Treeland window channel unavailable: {}",
+            bindings.required_protocol_failure()
+        )));
+    }
+    Ok((
+        Compositor::Treeland {
+            display_server: Arc::new(ds),
+            bindings,
+        },
+        Some(report),
+    ))
+}
+
+/// X11 通道装配：EWMH/ICCCM + org.kde.KWin D-Bus 桥；不做运行时版本检查。
+async fn connect_x11() -> Result<Compositor> {
+    #[cfg(not(feature = "dde-x11"))]
+    {
+        let _ = CompositorKind::X11;
+        Err(AgentShellError::UnsupportedDE(
+            "backend feature 'dde-x11' not compiled in; rebuild with --features dde-x11"
+                .to_string(),
+        ))
+    }
+    #[cfg(feature = "dde-x11")]
+    {
+        if !std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+            return Err(AgentShellError::BackendUnavailable(
+                "X11 session has no DISPLAY endpoint".to_string(),
+            ));
+        }
+        Ok(Compositor::X11(Box::new(KWinCompositor::new_x11().await?)))
     }
 }
 
@@ -241,27 +309,19 @@ impl DesktopComponent for DdeCompositor {
 
     async fn health(&self) -> ComponentHealth {
         match &self.compositor {
-            Compositor::DeepinKwin(kwin) => {
-                let inner = kwin.health().await;
-                if matches!(inner, ComponentHealth::Healthy)
-                    && self.version.resolved_count() < SERVICE_FAMILIES.len()
-                {
+            Compositor::Treeland { bindings, .. } => {
+                let reasons = bindings.degraded_reasons();
+                if !reasons.is_empty() {
+                    return ComponentHealth::Degraded(reasons.join("; "));
+                }
+                if self.version.resolved_count() < SERVICE_FAMILIES.len() {
                     return ComponentHealth::Degraded(format!(
                         "window mgmt healthy but only {}/{} dde services reachable",
                         self.version.resolved_count(),
                         SERVICE_FAMILIES.len(),
                     ));
                 }
-                inner
-            }
-            Compositor::Treeland { bindings, .. } => {
-                if bindings.foreign_toplevel.is_some() && bindings.window_management.is_some() {
-                    ComponentHealth::Degraded(
-                        "treeland protocols bound; window queries pending T3b aggregation".into(),
-                    )
-                } else {
-                    ComponentHealth::Degraded("treeland protocols partial".into())
-                }
+                ComponentHealth::Healthy
             }
             Compositor::X11(kwin) => kwin.health().await,
         }
@@ -272,187 +332,329 @@ impl DesktopComponent for DdeCompositor {
 ///
 /// | 分支 | 实现来源 |
 /// |------|---------|
-/// | DeepinKwin | KWinCompositor 双通道原样复用（含协议/Scripting 回退语义） |
-/// | Treeland | T3b 事件聚合前显式 NotImplemented（请求通道已就绪，见 treeland.rs） |
+/// | Treeland | `treeland_foreign_toplevel_manager_v1` 协议事件聚合；仅支持 C-035 操作集，其余显式 NotImplemented（C-043） |
 /// | X11 | KWinCompositor::new_x11 复用（EWMH/ICCCM + org.kde.KWin D-Bus 桥） |
-///
-/// Treeland 分支返回带明确原因的错误而非静默空列表——调用方据此走
-/// FallbackChain（core/src/fallback.rs）降级到 portal/AT-SPI。
 #[async_trait]
 impl CompositorComponent for DdeCompositor {
     fn capabilities(&self) -> BackendCapabilities {
         match &self.compositor {
-            Compositor::DeepinKwin(kwin) => kwin.capabilities(),
-            Compositor::Treeland { .. } => BackendCapabilities {
-                window_management: false, // 查询未就绪（T3b）；操作通道见 treeland.rs
-                ..BackendCapabilities::default()
-            },
+            Compositor::Treeland { bindings, .. } => {
+                let ready = bindings.window_channel_ready();
+                BackendCapabilities {
+                    window_management: ready,
+                    window_events: ready,
+                    ..BackendCapabilities::default()
+                }
+            }
             Compositor::X11(kwin) => kwin.capabilities(),
         }
     }
 
-    /// 懒启动能力随分支后端声明：deepin-kwin / X11 复用 KWin 事件脚本
-    /// （首次 subscribe 才 load）；Treeland 无懒启动事件流。
+    /// 懒启动能力随分支后端声明：X11 复用 KWin 事件脚本（首次 subscribe
+    /// 才 load）；Treeland 协议事件流随订阅建立，无懒启动能力。
     fn lazy_capabilities(&self) -> &'static [&'static str] {
         match &self.compositor {
-            Compositor::DeepinKwin(kwin) => kwin.lazy_capabilities(),
             Compositor::Treeland { .. } => &[],
             Compositor::X11(kwin) => kwin.lazy_capabilities(),
         }
     }
 
+    fn window_list_projection(&self) -> WindowListProjection {
+        match &self.compositor {
+            // Treeland 协议不提供几何/层叠序/窗口类型/置顶真值（C-010 / C-035）。
+            Compositor::Treeland { .. } => WindowListProjection::NONE,
+            Compositor::X11(kwin) => kwin.window_list_projection(),
+        }
+    }
+
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-        self.delegate_list_windows().await
+        match &self.compositor {
+            Compositor::Treeland { bindings, .. } => {
+                require_treeland_window_channel(bindings)?;
+                bindings.refresh().await?;
+                Ok(bindings
+                    .snapshot()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, info))| to_window_info(info, index as u32))
+                    .collect())
+            }
+            Compositor::X11(k) => k.list_windows().await,
+        }
     }
 
     async fn get_active_window(&self) -> Result<Option<WindowInfo>> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.get_active_window().await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { bindings, .. } => {
+                require_treeland_window_channel(bindings)?;
+                bindings.refresh().await?;
+                Ok(bindings
+                    .snapshot()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, info))| info.is_activated())
+                    .map(|(index, (_, info))| to_window_info(info, index as u32)))
+            }
             Compositor::X11(k) => k.get_active_window().await,
         }
     }
 
     async fn focus_window(&self, id: &WindowId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.focus_window(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { bindings, .. } => {
+                let seat = bindings.seat.clone().ok_or_else(|| {
+                    AgentShellError::BackendUnavailable(format!(
+                        "treeland focus requires wl_seat: {}",
+                        bindings
+                            .seat_failure()
+                            .unwrap_or_else(|| "wl_seat: not bound".to_string())
+                    ))
+                })?;
+                bindings.refresh().await?;
+                let handle = bindings
+                    .find_handle(&id.native_id)
+                    .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
+                ToplevelOps::new(&handle).activate(&seat);
+                // 聚焦必须观察到 activated 状态，发送请求本身不算成功（C-035）。
+                readback(bindings, &id.native_id, |info| info.is_activated(), "focus").await
+            }
             Compositor::X11(k) => k.focus_window(id).await,
         }
     }
 
-    async fn move_window(&self, id: &WindowId, x: i32, y: i32) -> Result<()> {
+    async fn move_window(&self, _id: &WindowId, _x: i32, _y: i32) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.move_window(id, x, y).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.move_window(id, x, y).await,
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "move_window",
+                "Treeland window management has no geometry control",
+            )),
+            Compositor::X11(k) => k.move_window(_id, _x, _y).await,
         }
     }
 
-    async fn resize_window(&self, id: &WindowId, w: i32, h: i32) -> Result<()> {
+    async fn resize_window(&self, _id: &WindowId, _w: i32, _h: i32) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.resize_window(id, w, h).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.resize_window(id, w, h).await,
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "resize_window",
+                "Treeland window management has no geometry control",
+            )),
+            Compositor::X11(k) => k.resize_window(_id, _w, _h).await,
         }
     }
 
     async fn minimize_window(&self, id: &WindowId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.minimize_window(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { bindings, .. } => {
+                bindings.refresh().await?;
+                let handle = bindings
+                    .find_handle(&id.native_id)
+                    .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
+                ToplevelOps::new(&handle).set_minimized(true);
+                readback(
+                    bindings,
+                    &id.native_id,
+                    |info| info.is_minimized(),
+                    "minimize",
+                )
+                .await
+            }
             Compositor::X11(k) => k.minimize_window(id).await,
         }
     }
 
     async fn unminimize_window(&self, id: &WindowId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.unminimize_window(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { bindings, .. } => {
+                bindings.refresh().await?;
+                let handle = bindings
+                    .find_handle(&id.native_id)
+                    .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
+                ToplevelOps::new(&handle).set_minimized(false);
+                readback(
+                    bindings,
+                    &id.native_id,
+                    |info| !info.is_minimized(),
+                    "unminimize",
+                )
+                .await
+            }
             Compositor::X11(k) => k.unminimize_window(id).await,
         }
     }
 
     async fn maximize_window(&self, id: &WindowId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.maximize_window(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { bindings, .. } => {
+                bindings.refresh().await?;
+                let handle = bindings
+                    .find_handle(&id.native_id)
+                    .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
+                ToplevelOps::new(&handle).set_maximized(true);
+                readback(
+                    bindings,
+                    &id.native_id,
+                    |info| info.is_maximized(),
+                    "maximize",
+                )
+                .await
+            }
             Compositor::X11(k) => k.maximize_window(id).await,
         }
     }
 
     async fn close_window(&self, id: &WindowId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.close_window(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { bindings, .. } => {
+                bindings.refresh().await?;
+                let handle = bindings
+                    .find_handle(&id.native_id)
+                    .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
+                ToplevelOps::new(&handle).close();
+                for _ in 0..READBACK_ATTEMPTS {
+                    bindings.refresh().await?;
+                    if bindings.find_info(&id.native_id).is_none() {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(READBACK_INTERVAL).await;
+                }
+                Err(AgentShellError::Other(
+                    format!(
+                        "treeland close_window: window {} still present after close",
+                        id.native_id
+                    )
+                    .into(),
+                ))
+            }
             Compositor::X11(k) => k.close_window(id).await,
         }
     }
 
-    async fn set_window_geometry(&self, id: &WindowId, geo: Rect) -> Result<()> {
+    async fn set_window_geometry(&self, _id: &WindowId, _geo: Rect) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.set_window_geometry(id, geo).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.set_window_geometry(id, geo).await,
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "set_window_geometry",
+                "Treeland window management has no geometry control",
+            )),
+            Compositor::X11(k) => k.set_window_geometry(_id, _geo).await,
         }
     }
 
-    async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
+    async fn get_window_info(&self, _id: &WindowId) -> Result<WindowInfo> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.get_window_info(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.get_window_info(id).await,
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "get_window_info",
+                "Treeland protocol exposes no geometry/workspace detail",
+            )),
+            Compositor::X11(k) => k.get_window_info(_id).await,
         }
     }
 
     async fn window_presence(&self, id: &WindowId) -> Result<Option<bool>> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.window_presence(id).await,
-            Compositor::Treeland { .. } => Ok(None),
+            Compositor::Treeland { bindings, .. } => {
+                require_treeland_window_channel(bindings)?;
+                bindings.refresh().await?;
+                Ok(Some(bindings.find_info(&id.native_id).is_some()))
+            }
             Compositor::X11(k) => k.window_presence(id).await,
         }
     }
 
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.list_workspaces().await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "list_workspaces",
+                "Treeland has no native workspace channel",
+            )),
             Compositor::X11(k) => k.list_workspaces().await,
         }
     }
 
-    async fn activate_workspace(&self, id: &WorkspaceId) -> Result<()> {
+    async fn activate_workspace(&self, _id: &WorkspaceId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.activate_workspace(id).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.activate_workspace(id).await,
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "activate_workspace",
+                "Treeland has no native workspace channel",
+            )),
+            Compositor::X11(k) => k.activate_workspace(_id).await,
         }
     }
 
-    async fn move_window_to_workspace(&self, wid: &WindowId, ws: &WorkspaceId) -> Result<()> {
+    async fn move_window_to_workspace(&self, _wid: &WindowId, _ws: &WorkspaceId) -> Result<()> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.move_window_to_workspace(wid, ws).await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.move_window_to_workspace(wid, ws).await,
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "move_window_to_workspace",
+                "Treeland has no native workspace channel",
+            )),
+            Compositor::X11(k) => k.move_window_to_workspace(_wid, _ws).await,
         }
     }
 
     async fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.list_monitors().await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
+            Compositor::Treeland { .. } => Err(treeland_capability_gap(
+                "list_monitors",
+                "Treeland protocol provides no monitor layout channel",
+            )),
             Compositor::X11(k) => k.list_monitors().await,
         }
     }
 
     async fn subscribe(&self) -> Result<Box<dyn EventStream>> {
         match &self.compositor {
-            Compositor::DeepinKwin(k) => k.subscribe().await,
-            Compositor::Treeland { .. } => Err(AgentShellError::NotImplemented(
-                "treeland event stream lands with T3b events".into(),
-            )),
+            Compositor::Treeland { bindings, .. } => {
+                require_treeland_window_channel(bindings)?;
+                Ok(Box::new(TreelandEventStream::new(bindings.clone())))
+            }
             Compositor::X11(k) => k.subscribe().await,
         }
     }
 }
 
-fn treeland_pending() -> AgentShellError {
-    AgentShellError::NotImplemented(
-        "treeland window ops need toplevel event aggregation (T3b); \
-         raw protocol channel ready in backends/dde/src/treeland.rs"
-            .into(),
-    )
+/// C-034：窗口通道故障必须报错并保留根因，不得返回空列表或假缺席。
+fn require_treeland_window_channel(bindings: &TreelandBindings) -> Result<()> {
+    if bindings.window_channel_ready() {
+        return Ok(());
+    }
+    Err(AgentShellError::BackendUnavailable(format!(
+        "Treeland window channel unavailable: {}",
+        bindings.required_protocol_failure()
+    )))
 }
 
-impl DdeCompositor {
-    /// list_windows 的分支实现（deepin-kwin 复用 KWin 批量脚本查询）。
-    async fn delegate_list_windows(&self) -> Result<Vec<WindowInfo>> {
-        match &self.compositor {
-            Compositor::DeepinKwin(k) => k.list_windows().await,
-            Compositor::Treeland { .. } => Err(treeland_pending()),
-            Compositor::X11(k) => k.list_windows().await,
+/// C-043：能力缺失必须报错，不得返回空集/占位详情/假成功。
+fn treeland_capability_gap(operation: &str, reason: &str) -> AgentShellError {
+    AgentShellError::NotImplemented(format!("treeland {operation} unavailable: {reason}"))
+}
+
+/// 发送请求后轮询读回，直到 `predicate` 在目标窗口上成立。
+///
+/// 仅关闭操作以窗口消失判成功（`close_window` 自有循环）；状态类操作在目标
+/// 消失时必须失败，避免目标状态从未被观察却报告成功（C-035）。
+async fn readback(
+    bindings: &TreelandBindings,
+    native_id: &str,
+    predicate: impl Fn(&ToplevelInfo) -> bool,
+    operation: &str,
+) -> Result<()> {
+    for _ in 0..READBACK_ATTEMPTS {
+        bindings.refresh().await?;
+        match bindings.find_info(native_id) {
+            Some(info) if predicate(&info) => return Ok(()),
+            None => {
+                return Err(AgentShellError::Other(
+                    format!(
+                        "treeland {operation}: target window {native_id} disappeared before the requested state was observed"
+                    )
+                    .into(),
+                ))
+            }
+            Some(_) => tokio::time::sleep(READBACK_INTERVAL).await,
         }
     }
+    Err(AgentShellError::Other(
+        format!("treeland {operation}: target state not observed on window {native_id}").into(),
+    ))
 }
 
 #[cfg(test)]
@@ -466,12 +668,8 @@ mod tests {
 
     #[test]
     fn detection_order_matches_design() {
-        // §10.4 检测顺序：org_kde_plasma_window_management → deepin-kwin；
-        // treeland_* 出现则优先 Treeland（D9）。
-        assert_eq!(
-            classify(true, &["org_kde_plasma_window_management"]),
-            Some(CompositorKind::DeepinKwin)
-        );
+        // C-035：Treeland 协议命中 Treeland；deepin-kwin 的 KWin 协议不再命中。
+        assert_eq!(classify(true, &["org_kde_plasma_window_management"]), None);
         assert_eq!(
             classify(
                 true,
@@ -562,72 +760,10 @@ mod tests {
         line.trim_end_matches('\n').to_string()
     }
 
-    /// 注册 org.kde.KWin 的 /Scripting 单例（仅声明接口，供 introspect 判定）。
-    struct KWinScripting;
-
-    #[zbus::interface(name = "org.kde.kwin.Scripting")]
-    impl KWinScripting {
-        fn load_script(&self, _file_path: String, _plugin_name: String) -> i32 {
-            0
-        }
-    }
-
-    async fn spawn_fake_kwin(bus: &TestBus) -> zbus::Connection {
-        let conn = bus.connect().await;
-        conn.object_server()
-            .at("/Scripting", KWinScripting)
-            .await
-            .expect("register /Scripting");
-        use zbus::names::WellKnownName;
-        let name = WellKnownName::try_from("org.kde.KWin".to_string()).expect("valid bus name");
-        conn.request_name(name).await.expect("claim org.kde.KWin");
-        conn
-    }
-
     async fn bridge_on(bus: &TestBus) -> KWinBridge {
         KWinBridge::with_connection(bus.connect().await)
             .await
             .expect("build KWinBridge on private bus")
-    }
-
-    #[tokio::test]
-    async fn doctor_lines_async_deepin_kwin_branch_renames_and_probes() {
-        let bus = TestBus::start().await;
-        let _kwin = spawn_fake_kwin(&bus).await;
-
-        // 最小 KWin 实例：/Scripting 探测初值 None——只有走
-        // doctor_lines_async 才会触发懒探测并把桥接行升级为「就绪」。
-        let kwin = KWinCompositor::for_test(bridge_on(&bus).await, None).await;
-        let v = DdeVersion::from_probes([("display".into(), "org.deepin.dde.Display1".into())]);
-        let c = DdeCompositor::with_parts(Compositor::DeepinKwin(Box::new(kwin)), v);
-
-        let lines = c.doctor_lines_async().await;
-
-        // (c) 行数与版本标签一致：1 版本行 + 3 KWin 行 + 1 DDE 服务行。
-        assert_eq!(lines.len(), 5, "unexpected doctor line count: {lines:#?}");
-        assert!(
-            lines[0].contains("DDE 25"),
-            "version label missing: {}",
-            lines[0]
-        );
-
-        // (a) 调用链走 doctor_lines_async：未探测初值经异步探测升级为就绪。
-        assert!(
-            lines.iter().any(|l| l.contains("✓ D-Bus 桥接")),
-            "async probe must run via doctor_lines_async: {lines:#?}"
-        );
-
-        // (b) "KWin 服务" 被替换为 "deepin-kwin"。
-        assert!(
-            !lines.iter().any(|l| l.contains("KWin 服务")),
-            "raw KWin 服务 label must be renamed: {lines:#?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("deepin-kwin") && l.contains("org.kde.KWin")),
-            "renamed version line missing: {lines:#?}"
-        );
     }
 
     #[tokio::test]
@@ -661,31 +797,72 @@ mod tests {
     }
 }
 
-/// 分支矩阵：Treeland 的待实现窗口操作 / health / capabilities / doctor，
-/// 以及 deepin-kwin 与 X11 分支的委托。
+/// 分支矩阵：Treeland 窗口通道（C-035 / C-036 / C-043）与 X11 分支委托。
 #[cfg(test)]
 mod branch_tests {
     use super::*;
-    use crate::test_support::{fake_wayland, TestBus};
+    use crate::admission::{assess_text, OS_RELEASE_PATH};
+    use crate::test_support::{
+        fake_treeland, fake_wayland, fake_wayland_endpoint, FakeToplevel, FakeTreelandController,
+        FakeTreelandRequest, TestBus,
+    };
     use crate::version::DdeMajor;
     use agent_shell_compositor_kwin::dbus_bridge::KWinBridge;
-    use agent_shell_core::types::DesktopEnvironment;
+    use agent_shell_core::event::{DesktopEvent, EventSource};
+    use agent_shell_core::types::{DesktopEnvironment, WindowState};
 
-    fn treeland(globals: Vec<(&'static str, u32)>) -> DdeCompositor {
+    fn treeland_with(
+        globals: Vec<(&'static str, u32)>,
+        admission: Option<AdmissionReport>,
+    ) -> DdeCompositor {
         let display = fake_wayland(globals);
         let bindings = TreelandBindings::probe(&display).expect("bind treeland globals");
-        DdeCompositor::with_parts(
+        DdeCompositor::with_parts_and_admission(
             Compositor::Treeland {
                 display_server: Arc::new(display),
                 bindings,
             },
             DdeVersion::default(),
+            admission,
         )
     }
 
-    fn window_id() -> WindowId {
+    fn admitted_report() -> AdmissionReport {
+        assess_text(OS_RELEASE_PATH, "ID=deepin\nVERSION_ID=\"25\"\n")
+    }
+
+    fn treeland(globals: Vec<(&'static str, u32)>) -> DdeCompositor {
+        treeland_with(globals, Some(admitted_report()))
+    }
+
+    fn full_treeland_globals() -> Vec<(&'static str, u32)> {
+        vec![
+            (crate::compositor::TREELAND_FOREIGN_TOPLEVEL, 2),
+            (crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1),
+            ("wl_seat", 1),
+        ]
+    }
+
+    fn treeland_with_controller(
+        globals: Vec<(&'static str, u32)>,
+        seeds: Vec<FakeToplevel>,
+    ) -> (DdeCompositor, FakeTreelandController) {
+        let (display, controller) = fake_treeland(globals, seeds);
+        let bindings = TreelandBindings::probe(&display).expect("bind treeland globals");
+        let compositor = DdeCompositor::with_parts_and_admission(
+            Compositor::Treeland {
+                display_server: Arc::new(display),
+                bindings,
+            },
+            DdeVersion::default(),
+            Some(admitted_report()),
+        );
+        (compositor, controller)
+    }
+
+    fn window_id(native_id: &str) -> WindowId {
         WindowId {
-            native_id: "0x1".to_string(),
+            native_id: native_id.to_string(),
             de_type: DesktopEnvironment::DDE,
         }
     }
@@ -697,8 +874,113 @@ mod branch_tests {
         }
     }
 
-    async fn assert_window_ops_pending(c: &DdeCompositor) {
-        let wid = window_id();
+    #[tokio::test]
+    async fn treeland_full_bindings_ready_with_window_channel() {
+        let c = treeland(vec![
+            (crate::compositor::TREELAND_FOREIGN_TOPLEVEL, 2),
+            (crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1),
+            ("wl_seat", 1),
+        ]);
+
+        assert_eq!(c.compositor.kind(), CompositorKind::Treeland);
+        assert!(
+            c.capabilities().window_management,
+            "window channel ready once foreign_toplevel binds"
+        );
+        assert!(c.capabilities().window_events);
+        assert!(c.lazy_capabilities().is_empty());
+        assert_eq!(c.window_list_projection(), WindowListProjection::NONE);
+
+        let lines = c.doctor_lines_async().await;
+        assert_eq!(
+            lines.len(),
+            4,
+            "version + admission + treeland + service lines: {lines:#?}"
+        );
+        assert!(lines[0].starts_with('⚠'), "empty version: {}", lines[0]);
+        assert!(lines[1].starts_with('✓'), "admission line: {}", lines[1]);
+        assert!(lines[1].contains("ID=deepin"), "{}", lines[1]);
+        assert!(lines[1].contains("VERSION_ID=25"), "{}", lines[1]);
+        assert!(lines[2].contains("2/2 globals bound"), "got: {}", lines[2]);
+        assert!(lines[2].contains("(seat ✓)"), "got: {}", lines[2]);
+        assert!(lines[3].contains("DDE 服务"), "got: {}", lines[3]);
+    }
+
+    #[tokio::test]
+    async fn treeland_missing_foreign_toplevel_reports_channel_root_cause() {
+        let c = treeland(vec![(crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1)]);
+        assert!(!c.capabilities().window_management);
+        match c.health().await {
+            ComponentHealth::Degraded(message) => {
+                assert!(
+                    message.contains("treeland window channel unavailable"),
+                    "got: {message}"
+                );
+                assert!(
+                    message.contains("treeland_foreign_toplevel_manager_v1"),
+                    "root cause must name the protocol: {message}"
+                );
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+        // C-034：协议通道故障不是空成功——list_windows 必须报错。
+        let err = c
+            .list_windows()
+            .await
+            .expect_err("missing window channel must not return success empty");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn treeland_auxiliary_missing_keeps_window_channel_ready() {
+        let c = treeland(vec![
+            (crate::compositor::TREELAND_FOREIGN_TOPLEVEL, 2),
+            ("wl_seat", 1),
+        ]);
+        assert!(c.capabilities().window_management);
+        match c.health().await {
+            ComponentHealth::Degraded(message) => assert!(
+                message.contains("treeland_window_management_v1"),
+                "auxiliary root cause must be reported: {message}"
+            ),
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+        // 辅助协议缺席不影响窗口列表通道。
+        assert!(c.list_windows().await.expect("list works").is_empty());
+    }
+
+    #[tokio::test]
+    async fn treeland_missing_seat_lists_but_focus_reports_seat_unavailable() {
+        let c = treeland(vec![
+            (crate::compositor::TREELAND_FOREIGN_TOPLEVEL, 2),
+            (crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1),
+        ]);
+        assert!(c.capabilities().window_management);
+        match c.health().await {
+            ComponentHealth::Degraded(message) => {
+                assert!(message.contains("focus unavailable"), "got: {message}");
+                assert!(message.contains("wl_seat"), "got: {message}");
+            }
+            other => panic!("expected Degraded, got {other:?}"),
+        }
+        let windows = c.list_windows().await.expect("list works without seat");
+        assert!(windows.is_empty());
+        let err = c
+            .focus_window(&window_id("0x1"))
+            .await
+            .expect_err("focus without seat must fail");
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "unexpected error: {err:?}"
+        );
+        assert!(format!("{err}").contains("wl_seat"), "{err}");
+    }
+
+    async fn assert_capability_gaps(c: &DdeCompositor) {
+        let wid = window_id("0x1");
         let ws = workspace_id();
         let geo = Rect {
             x: 0,
@@ -706,92 +988,318 @@ mod branch_tests {
             width: 100,
             height: 100,
         };
-        let results: Vec<Result<()>> = vec![
-            c.focus_window(&wid).await,
-            c.move_window(&wid, 1, 2).await,
-            c.resize_window(&wid, 3, 4).await,
-            c.minimize_window(&wid).await,
-            c.unminimize_window(&wid).await,
-            c.maximize_window(&wid).await,
-            c.close_window(&wid).await,
-            c.set_window_geometry(&wid, geo).await,
-            c.activate_workspace(&ws).await,
-            c.move_window_to_workspace(&wid, &ws).await,
+        let errors: Vec<AgentShellError> = vec![
+            c.get_window_info(&wid).await.expect_err("detail gap"),
+            c.move_window(&wid, 1, 2).await.expect_err("move gap"),
+            c.resize_window(&wid, 3, 4).await.expect_err("resize gap"),
+            c.set_window_geometry(&wid, geo)
+                .await
+                .expect_err("geometry gap"),
+            c.list_workspaces().await.expect_err("workspace list gap"),
+            c.activate_workspace(&ws)
+                .await
+                .expect_err("workspace activate gap"),
+            c.move_window_to_workspace(&wid, &ws)
+                .await
+                .expect_err("workspace move gap"),
+            c.list_monitors().await.expect_err("monitor gap"),
         ];
-        for result in results {
-            let err = result.expect_err("treeland window ops are pending T3b");
+        for err in errors {
             assert!(
                 matches!(err, AgentShellError::NotImplemented(_)),
-                "unexpected error: {err:?}"
-            );
-            assert!(
-                format!("{err}").contains("toplevel event aggregation"),
-                "error must name the pending aggregation: {err}"
+                "C-043 requires an explicit capability error, got: {err:?}"
             );
         }
-        let err = c.list_windows().await.expect_err("window list pending");
-        assert!(format!("{err}").contains("toplevel event aggregation"));
-        let err = c
-            .get_active_window()
-            .await
-            .expect_err("active window pending");
-        assert!(format!("{err}").contains("toplevel event aggregation"));
-        let err = c.get_window_info(&wid).await.expect_err("info pending");
-        assert!(format!("{err}").contains("toplevel event aggregation"));
-        let err = c.list_workspaces().await.expect_err("workspaces pending");
-        assert!(format!("{err}").contains("toplevel event aggregation"));
-        let err = c.list_monitors().await.expect_err("monitors pending");
-        assert!(format!("{err}").contains("toplevel event aggregation"));
-        let err = match c.subscribe().await {
-            Ok(_) => panic!("treeland event stream is not implemented"),
-            Err(err) => err,
-        };
-        assert!(format!("{err}").contains("T3b"));
     }
 
     #[tokio::test]
-    async fn treeland_full_bindings_report_pending_window_management() {
+    async fn treeland_unsupported_operations_report_capability_gaps() {
         let c = treeland(vec![
             (crate::compositor::TREELAND_FOREIGN_TOPLEVEL, 2),
             (crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1),
+            ("wl_seat", 1),
         ]);
-
-        assert_eq!(c.compositor.kind(), CompositorKind::Treeland);
-        assert!(
-            !c.capabilities().window_management,
-            "treeland window queries are not ready"
-        );
-        assert!(c.lazy_capabilities().is_empty());
-
-        match c.health().await {
-            ComponentHealth::Degraded(message) => assert!(
-                message.contains("pending T3b aggregation"),
-                "got: {message}"
-            ),
-            other => panic!("expected Degraded, got {other:?}"),
-        }
-
-        assert_window_ops_pending(&c).await;
-
-        let lines = c.doctor_lines_async().await;
-        assert_eq!(
-            lines.len(),
-            3,
-            "version + treeland + service lines: {lines:#?}"
-        );
-        assert!(lines[0].starts_with('⚠'), "empty version: {}", lines[0]);
-        assert!(lines[1].contains("2/2 globals bound"), "got: {}", lines[1]);
-        assert!(lines[2].contains("DDE 服务"), "got: {}", lines[2]);
+        assert_capability_gaps(&c).await;
     }
 
     #[tokio::test]
-    async fn treeland_partial_bindings_degrade_health() {
-        let c = treeland(vec![(crate::compositor::TREELAND_WINDOW_MANAGEMENT, 1)]);
-        match c.health().await {
-            ComponentHealth::Degraded(message) => {
-                assert_eq!(message, "treeland protocols partial")
+    async fn treeland_list_keeps_missing_pid_absent_and_given_pid_verbatim() {
+        let seeds = vec![
+            FakeToplevel::new(Some(11), "Files", "deepin-files", None),
+            FakeToplevel::new(Some(12), "Editor", "deepin-editor", Some(4242)),
+        ];
+        let (c, _controller) = treeland_with_controller(full_treeland_globals(), seeds);
+
+        let windows = c.list_windows().await.expect("list seeded windows");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].pid, None, "absent protocol pid must stay absent");
+        assert_eq!(
+            windows[1].pid,
+            Some(4242),
+            "given pid must be kept verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn treeland_lists_windows_with_protocol_pid_and_readback_operations() {
+        let seed = FakeToplevel::new(Some(11), "Files", "deepin-files", Some(5150));
+        let (c, controller) = treeland_with_controller(full_treeland_globals(), vec![seed]);
+
+        let windows = c.list_windows().await.expect("list seeded window");
+        assert_eq!(windows.len(), 1);
+        let window = &windows[0];
+        assert_eq!(window.id.native_id, "11");
+        assert_eq!(window.title, "Files");
+        assert_eq!(window.app_id, "deepin-files");
+        assert_eq!(window.pid, Some(5150), "pid must be the protocol truth");
+        assert_eq!(window.states, vec![WindowState::Normal]);
+        assert_eq!(window.geometry, Rect::default());
+        assert_eq!(window.stacking_order, 0);
+
+        let wid = window_id("11");
+        let handle = FakeTreelandController::seed_handle(0);
+
+        c.focus_window(&wid).await.expect("focus observed");
+        let requests = controller.take_requests();
+        assert!(
+            matches!(
+                requests.as_slice(),
+                [FakeTreelandRequest::Activate { handle: h, seat }]
+                    if *h == handle && *seat != 0
+            ),
+            "focus must activate with the bound seat: {requests:?}"
+        );
+        let active = c
+            .get_active_window()
+            .await
+            .expect("read active window")
+            .expect("activated window reported");
+        assert_eq!(active.id.native_id, "11");
+
+        c.minimize_window(&wid).await.expect("minimize observed");
+        assert_eq!(
+            c.list_windows().await.expect("list")[0].states,
+            vec![WindowState::Minimized]
+        );
+        c.unminimize_window(&wid)
+            .await
+            .expect("unminimize observed");
+        assert_eq!(
+            c.list_windows().await.expect("list")[0].states,
+            vec![WindowState::Normal]
+        );
+        c.maximize_window(&wid).await.expect("maximize observed");
+        assert_eq!(
+            c.list_windows().await.expect("list")[0].states,
+            vec![WindowState::Maximized]
+        );
+
+        let requests = controller.take_requests();
+        assert!(
+            requests.contains(&FakeTreelandRequest::SetMinimized { handle }),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&FakeTreelandRequest::UnsetMinimized { handle }),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&FakeTreelandRequest::SetMaximized { handle }),
+            "{requests:?}"
+        );
+
+        assert_eq!(c.window_presence(&wid).await.expect("presence"), Some(true));
+        c.close_window(&wid)
+            .await
+            .expect("close observed by disappearance");
+        assert!(c.list_windows().await.expect("list").is_empty());
+        assert_eq!(
+            c.window_presence(&wid).await.expect("presence"),
+            Some(false)
+        );
+        assert!(
+            controller
+                .take_requests()
+                .contains(&FakeTreelandRequest::Close { handle }),
+            "close request must reach the protocol handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn treeland_focus_fails_when_activated_state_not_observed() {
+        let seed = FakeToplevel::new(Some(11), "Files", "deepin-files", Some(5150));
+        let (c, controller) = treeland_with_controller(full_treeland_globals(), vec![seed]);
+        controller.set_activate_effect(false);
+
+        let err = c
+            .focus_window(&window_id("11"))
+            .await
+            .expect_err("focus without observed activated state must fail");
+        assert!(
+            format!("{err}").contains("focus"),
+            "error must name the operation: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn treeland_state_operations_fail_when_target_disappears() {
+        // C-035：状态类操作只有观察到实际状态变化才算成功；目标窗口在请求
+        // 后消失不得判为成功（仅 close 以消失判成功）。
+        let seeds = vec![
+            FakeToplevel::new(Some(11), "Files", "deepin-files", Some(5150)),
+            FakeToplevel::new(Some(12), "Editor", "deepin-editor", Some(6000)),
+            FakeToplevel::new(Some(13), "Music", "deepin-music", Some(6100)),
+            FakeToplevel::new(Some(14), "Store", "deepin-store", Some(6200)),
+            FakeToplevel::new(Some(15), "Calc", "deepin-calc", Some(6300)),
+        ];
+        let (c, controller) = treeland_with_controller(full_treeland_globals(), seeds);
+        controller.set_close_on_state_request(true);
+
+        let state_errors = [
+            c.focus_window(&window_id("11"))
+                .await
+                .expect_err("focus must not succeed on disappearance"),
+            c.minimize_window(&window_id("12"))
+                .await
+                .expect_err("minimize must not succeed on disappearance"),
+            c.unminimize_window(&window_id("13"))
+                .await
+                .expect_err("unminimize must not succeed on disappearance"),
+            c.maximize_window(&window_id("14"))
+                .await
+                .expect_err("maximize must not succeed on disappearance"),
+        ];
+        for (op, err) in ["focus", "minimize", "unminimize", "maximize"]
+            .into_iter()
+            .zip(state_errors)
+        {
+            let message = format!("{err}");
+            assert!(message.contains(op), "error must name {op}: {message}");
+            assert!(
+                message.contains("disappeared"),
+                "error must report the target disappeared: {message}"
+            );
+        }
+
+        let requests = controller.take_requests();
+        assert!(
+            requests.iter().any(|r| matches!(
+                r,
+                FakeTreelandRequest::Activate { handle, seat }
+                    if *handle == FakeTreelandController::seed_handle(0) && *seat != 0
+            )),
+            "focus request must reach the protocol: {requests:?}"
+        );
+        assert!(
+            requests.contains(&FakeTreelandRequest::SetMinimized {
+                handle: FakeTreelandController::seed_handle(1)
+            }),
+            "minimize request must reach the protocol: {requests:?}"
+        );
+        assert!(
+            requests.contains(&FakeTreelandRequest::UnsetMinimized {
+                handle: FakeTreelandController::seed_handle(2)
+            }),
+            "unminimize request must reach the protocol: {requests:?}"
+        );
+        assert!(
+            requests.contains(&FakeTreelandRequest::SetMaximized {
+                handle: FakeTreelandController::seed_handle(3)
+            }),
+            "maximize request must reach the protocol: {requests:?}"
+        );
+
+        c.close_window(&window_id("15"))
+            .await
+            .expect("close still succeeds on disappearance");
+        assert_eq!(
+            c.window_presence(&window_id("15")).await.expect("presence"),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn treeland_window_operations_on_missing_window_report_not_found() {
+        let (c, _controller) = treeland_with_controller(full_treeland_globals(), Vec::new());
+        let wid = window_id("999");
+        let errors = [
+            c.focus_window(&wid).await.expect_err("focus"),
+            c.minimize_window(&wid).await.expect_err("minimize"),
+            c.unminimize_window(&wid).await.expect_err("unminimize"),
+            c.maximize_window(&wid).await.expect_err("maximize"),
+            c.close_window(&wid).await.expect_err("close"),
+        ];
+        for err in errors {
+            assert!(
+                matches!(err, AgentShellError::WindowNotFound(_)),
+                "got: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn treeland_event_stream_normalizes_protocol_changes() {
+        let seed = FakeToplevel::new(Some(11), "Files", "deepin-files", Some(5150));
+        let (c, controller) = treeland_with_controller(full_treeland_globals(), vec![seed]);
+        let stream = c.subscribe().await.expect("subscribe");
+        let handle = FakeTreelandController::seed_handle(0);
+
+        controller.set_title(handle, "Files — Downloads");
+        let event = stream.next_event().await.expect("metadata event");
+        match event {
+            DesktopEvent::WindowMetadataChanged {
+                id,
+                title,
+                app_id,
+                source,
+                ..
+            } => {
+                assert_eq!(id.native_id, "11");
+                assert_eq!(title.as_deref(), Some("Files — Downloads"));
+                assert_eq!(app_id, None);
+                assert_eq!(source, EventSource::Treeland);
             }
-            other => panic!("expected Degraded, got {other:?}"),
+            other => panic!("expected metadata change, got {other:?}"),
+        }
+
+        controller.set_state(handle, &[1]);
+        let event = stream.next_event().await.expect("state event");
+        match event {
+            DesktopEvent::WindowStateChanged {
+                id, states, source, ..
+            } => {
+                assert_eq!(id.native_id, "11");
+                assert_eq!(states, vec![WindowState::Minimized]);
+                assert_eq!(source, EventSource::Treeland);
+            }
+            other => panic!("expected state change, got {other:?}"),
+        }
+
+        controller.open(FakeToplevel::new(
+            Some(12),
+            "Editor",
+            "deepin-editor",
+            Some(6000),
+        ));
+        let event = stream.next_event().await.expect("opened event");
+        match event {
+            DesktopEvent::WindowOpened { info, source, .. } => {
+                assert_eq!(info.id.native_id, "12");
+                assert_eq!(info.title, "Editor");
+                assert_eq!(info.pid, Some(6000));
+                assert_eq!(source, EventSource::Treeland);
+            }
+            other => panic!("expected opened event, got {other:?}"),
+        }
+
+        controller.close(handle);
+        let event = stream.next_event().await.expect("closed event");
+        match event {
+            DesktopEvent::WindowClosed { id, source, .. } => {
+                assert_eq!(id.native_id, "11");
+                assert_eq!(source, EventSource::Treeland);
+            }
+            other => panic!("expected closed event, got {other:?}"),
         }
     }
 
@@ -849,20 +1357,280 @@ mod branch_tests {
         );
     }
 
+    #[cfg(feature = "dde-treeland")]
     #[tokio::test]
-    async fn deepin_kwin_branch_delegates_health_to_kwin() {
-        let bus = TestBus::start().await;
-        let bridge = KWinBridge::with_connection(bus.connect().await)
-            .await
-            .expect("KWinBridge on private bus");
-        let inner = KWinCompositor::for_test(bridge, None).await;
-        let expected = format!("{:?}", inner.health().await);
-        let c = DdeCompositor::with_parts(
-            Compositor::DeepinKwin(Box::new(inner)),
-            DdeVersion::default(),
+    async fn rejected_release_facts_fail_before_treeland_assembly() {
+        // C-031 / TC-doctor-08：版本准入拒绝发生在协议连接之前，且是
+        // UnsupportedDE（不是通道故障 BackendUnavailable）。
+        for (text, needle) in [
+            ("ID=deepin\nVERSION_ID=\"20\"\n", "VERSION_ID=20"),
+            ("ID=other\nVERSION_ID=\"25\"\n", "ID=other"),
+            ("VERSION_ID=\"25\"\n", "缺少 ID 字段"),
+            ("ID=deepin\n", "缺少 VERSION_ID 字段"),
+            ("not a key value line\n", "格式无效"),
+        ] {
+            let report = assess_text(OS_RELEASE_PATH, text);
+            assert!(!report.is_admitted(), "must reject {text:?}");
+            let err = match connect_admitted_treeland(report).await {
+                Ok(_) => panic!("rejected release facts must not assemble: {text:?}"),
+                Err(err) => err,
+            };
+            let AgentShellError::UnsupportedDE(message) = &err else {
+                panic!("expected UnsupportedDE, got {err:?}");
+            };
+            assert!(
+                message.contains(crate::admission::REJECTION_MESSAGE),
+                "got: {message}"
+            );
+            assert!(message.contains(needle), "got: {message}");
+        }
+    }
+
+    #[cfg(feature = "dde-treeland")]
+    #[tokio::test]
+    async fn unreadable_release_facts_fail_before_treeland_assembly() {
+        let missing = std::env::temp_dir().join(format!(
+            "agent-shell-os-release-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let report = crate::admission::assess_file(&missing);
+        assert!(!report.is_admitted());
+        let err = match connect_admitted_treeland(report).await {
+            Ok(_) => panic!("unreadable release facts must not assemble"),
+            Err(err) => err,
+        };
+        let AgentShellError::UnsupportedDE(message) = &err else {
+            panic!("expected UnsupportedDE, got {err:?}");
+        };
+        assert!(
+            message.contains(crate::admission::REJECTION_MESSAGE),
+            "got: {message}"
         );
-        assert_eq!(c.compositor.kind(), CompositorKind::DeepinKwin);
-        assert_eq!(format!("{:?}", c.compositor), "DeepinKwin(KWinCompositor)");
-        assert_eq!(format!("{:?}", c.health().await), expected);
+        assert!(message.contains("无法读取"), "got: {message}");
+    }
+
+    #[cfg(feature = "dde-treeland")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn admitted_v25_without_wayland_endpoint_is_channel_failure() {
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _env = crate::test_support::EnvGuard::set(&[
+            ("WAYLAND_DISPLAY", None),
+            ("WAYLAND_SOCKET", None),
+            ("XDG_RUNTIME_DIR", None),
+        ]);
+        let err = match connect_admitted_treeland(admitted_report()).await {
+            Ok(_) => panic!("no wayland endpoint must fail channel assembly"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, AgentShellError::BackendUnavailable(_)),
+            "admitted session failure must be a channel error, got {err:?}"
+        );
+        assert!(
+            !err.to_string()
+                .contains(crate::admission::REJECTION_MESSAGE),
+            "admitted v25 must not be reported as version rejection: {err}"
+        );
+    }
+
+    #[cfg(feature = "dde-treeland")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn connect_rejects_unsupported_dde_wayland_before_protocol_detection() {
+        // C-031：DDE Wayland 只要版本事实不合规就在装配前拒绝——即使端点
+        // 公告的是 deepin-kwin（v20）协议而不是 treeland 协议。
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let endpoint =
+            fake_wayland_endpoint(vec![("org_kde_plasma_window_management", 11)], vec![]);
+        let rejected = std::env::temp_dir().join(format!(
+            "agent-shell-os-release-connect-v20-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&rejected, "ID=deepin\nVERSION_ID=\"20\"\n").expect("write fixture");
+        let rejected_path = rejected.to_string_lossy().into_owned();
+        let endpoint_path = endpoint.path_string();
+        let _env = crate::test_support::EnvGuard::set(&[
+            (
+                crate::admission::OS_RELEASE_PATH_ENV,
+                Some(rejected_path.as_str()),
+            ),
+            ("WAYLAND_DISPLAY", Some(endpoint_path.as_str())),
+            ("WAYLAND_SOCKET", None),
+        ]);
+        let err = match DdeCompositor::connect().await {
+            Ok(_) => panic!("deepin v20 wayland must not assemble through connect()"),
+            Err(err) => err,
+        };
+        let _ = std::fs::remove_file(&rejected);
+        let AgentShellError::UnsupportedDE(message) = &err else {
+            panic!("unsupported DDE Wayland must be UnsupportedDE, got {err:?}");
+        };
+        assert!(
+            message.contains(crate::admission::REJECTION_MESSAGE),
+            "got: {message}"
+        );
+        assert!(message.contains("VERSION_ID=20"), "got: {message}");
+    }
+
+    #[cfg(feature = "dde-treeland")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn connect_admitted_v25_keeps_missing_protocol_root_cause() {
+        // C-031 / C-034：已准入会话缺 Treeland 窗口协议必须是通道故障并
+        // 指出缺失的接口名，不能被折成「无可用合成器通道」。
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let endpoint = fake_wayland_endpoint(vec![("wl_seat", 1)], vec![]);
+        let admitted = std::env::temp_dir().join(format!(
+            "agent-shell-os-release-connect-v25-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&admitted, "ID=deepin\nVERSION_ID=\"25\"\n").expect("write fixture");
+        let admitted_path = admitted.to_string_lossy().into_owned();
+        let endpoint_path = endpoint.path_string();
+        let _env = crate::test_support::EnvGuard::set(&[
+            (
+                crate::admission::OS_RELEASE_PATH_ENV,
+                Some(admitted_path.as_str()),
+            ),
+            ("WAYLAND_DISPLAY", Some(endpoint_path.as_str())),
+            ("WAYLAND_SOCKET", None),
+        ]);
+        let err = match DdeCompositor::connect().await {
+            Ok(_) => panic!("missing foreign toplevel protocol must fail window channel"),
+            Err(err) => err,
+        };
+        let _ = std::fs::remove_file(&admitted);
+        let AgentShellError::BackendUnavailable(message) = &err else {
+            panic!("expected BackendUnavailable, got {err:?}");
+        };
+        assert!(
+            message.contains(crate::compositor::TREELAND_FOREIGN_TOPLEVEL),
+            "missing protocol root cause must name the interface: {message}"
+        );
+        assert!(
+            !message.contains(crate::admission::REJECTION_MESSAGE),
+            "admitted v25 must not be reported as version rejection: {message}"
+        );
+    }
+
+    #[cfg(feature = "dde-x11")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn x11_channel_ignores_release_facts_version() {
+        // C-031：X11 不做运行时版本检查——即使发行事实会被 Wayland 拒绝，
+        // X11 装配也不得报版本准入错误。
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let rejected = std::env::temp_dir().join(format!(
+            "agent-shell-os-release-x11-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&rejected, "ID=other\nVERSION_ID=\"20\"\n").expect("write fixture");
+        let rejected_path = rejected.to_string_lossy().into_owned();
+        let _env = crate::test_support::EnvGuard::set(&[
+            (
+                crate::admission::OS_RELEASE_PATH_ENV,
+                Some(rejected_path.as_str()),
+            ),
+            ("WAYLAND_DISPLAY", None),
+            ("WAYLAND_SOCKET", None),
+            // xvfb-run -a（覆盖率测试腿）占用 :99 起的小号显示，这里用一个必然
+            // 无人监听的端口，确保装配在 X 连接阶段失败而不是连上测试夹具。
+            ("DISPLAY", Some(":59535")),
+        ]);
+        let err = match DdeCompositor::connect().await {
+            Ok(_) => panic!("unreachable X display must not assemble"),
+            Err(err) => err,
+        };
+        let _ = std::fs::remove_file(&rejected);
+        assert!(
+            !matches!(err, AgentShellError::UnsupportedDE(_)),
+            "X11 must not apply Wayland version admission: {err:?}"
+        );
+        assert!(
+            !err.to_string()
+                .contains(crate::admission::REJECTION_MESSAGE),
+            "X11 must not surface release rejection: {err}"
+        );
+    }
+
+    #[cfg(feature = "dde-x11")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn x11_channel_without_display_reports_missing_endpoint() {
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _env = crate::test_support::EnvGuard::set(&[
+            ("DISPLAY", None),
+            ("WAYLAND_DISPLAY", None),
+            ("WAYLAND_SOCKET", None),
+        ]);
+        match DdeCompositor::connect().await {
+            Err(AgentShellError::BackendUnavailable(message)) => {
+                assert!(
+                    message.contains("X11 session has no DISPLAY endpoint"),
+                    "got: {message}"
+                );
+            }
+            Err(other) => panic!("expected BackendUnavailable, got {other:?}"),
+            Ok(_) => panic!("missing X11 endpoint must not assemble"),
+        }
+    }
+
+    #[cfg(not(feature = "dde-treeland"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn compiled_out_treeland_feature_reports_rebuild_hint() {
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _env = crate::test_support::EnvGuard::set(&[
+            ("WAYLAND_DISPLAY", Some("agent-shell-compiled-out")),
+            ("WAYLAND_SOCKET", None),
+        ]);
+        let err = match DdeCompositor::connect().await {
+            Ok(_) => panic!("compiled-out treeland must not assemble"),
+            Err(err) => err,
+        };
+        let AgentShellError::UnsupportedDE(message) = &err else {
+            panic!("expected UnsupportedDE, got {err:?}");
+        };
+        assert!(message.contains("'dde-treeland'"), "got: {message}");
+        assert!(
+            message.contains("--features dde-treeland"),
+            "got: {message}"
+        );
+    }
+
+    #[cfg(not(feature = "dde-x11"))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn compiled_out_x11_feature_reports_rebuild_hint() {
+        let _guard = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let _env = crate::test_support::EnvGuard::set(&[
+            ("WAYLAND_DISPLAY", None),
+            ("WAYLAND_SOCKET", None),
+        ]);
+        let err = match DdeCompositor::connect().await {
+            Ok(_) => panic!("compiled-out x11 must not assemble"),
+            Err(err) => err,
+        };
+        let AgentShellError::UnsupportedDE(message) = &err else {
+            panic!("expected UnsupportedDE, got {err:?}");
+        };
+        assert!(message.contains("'dde-x11'"), "got: {message}");
+        assert!(message.contains("--features dde-x11"), "got: {message}");
     }
 }

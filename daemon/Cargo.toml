@@ -14,7 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 agent-shell-core.workspace = true
-agent-shell-backend-dde = { path = "../backends/dde", default-features = false }
+# DDE 两个通道特性必须始终编入 daemon：daemon 在 `--no-default-features`
+# 发行构建里仍要服务 DDE 会话（ADR-002）。
+agent-shell-backend-dde = { path = "../backends/dde", default-features = false, features = ["dde-x11", "dde-treeland"] }
 agent-shell-backend-kde = { path = "../backends/kde", default-features = false }
 agent-shell-rpc.workspace = true
 agent-shell-compositor-kwin.workspace = true
@@ -52,6 +54,7 @@ portal-screencast = [
 ]
 
 [dev-dependencies]
+agent-shell-backend-dde = { path = "../backends/dde", default-features = false, features = ["dde-x11", "dde-treeland", "test-support"] }
 tempfile = "3"
 async-trait.workspace = true
 parking_lot.workspace = true

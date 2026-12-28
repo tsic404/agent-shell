@@ -30,7 +30,7 @@ fn window_info(id: WindowId) -> WindowInfo {
         id,
         title: "t".into(),
         app_id: "a".into(),
-        pid: 1,
+        pid: Some(1),
         geometry: Rect::default(),
         frame_geometry: Rect::default(),
         states: vec![],

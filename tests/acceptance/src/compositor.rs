@@ -124,7 +124,7 @@ pub fn window(
         },
         title: title.into(),
         app_id: app_id.into(),
-        pid: 1000 + native_id.len() as u32,
+        pid: Some(1000 + native_id.len() as u32),
         geometry,
         frame_geometry: geometry,
         states: Vec::new(),

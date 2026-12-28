@@ -56,10 +56,13 @@ impl DdeBackend {
     /// 装配清单见 §3.3 DDE 行：合成器 DdeCompositor；音频/电源/通知/外观/启动器
     /// 走 DE 专有封装优先、公共探测链回退；系统服务固定 Systemd + Logind。
     pub async fn assemble(&self) -> Result<ComponentRegistry> {
-        // 1. 合成器：DdeCompositor 复合装配（Wayland/Treeland/X11 自动检测）
+        // 1. 合成器：DdeCompositor 复合装配（Wayland/Treeland/X11 自动检测）。
+        // 版本不受支持/特性未编译是装配前置拒绝（C-031 / ADR-002），向上
+        // 传播；通道故障按 C-034 降级为空槽并保留诊断，不阻断其余组件。
         let compositor: Option<Box<dyn CompositorComponent>> = match DdeCompositor::connect().await
         {
             Ok(c) => Some(Box::new(c)),
+            Err(e @ AgentShellError::UnsupportedDE(_)) => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %e, "DdeCompositor assembly failed; compositor slot None");
                 None
@@ -239,34 +242,8 @@ mod tests {
     use super::*;
     use crate::dde_api::{DDE_APPEARANCE_NAMES, DDE_NOTIFICATION_NAMES};
     use crate::dde_audio::DDE25_AUDIO;
-    use crate::test_support::{claim_name, TestBus};
+    use crate::test_support::{claim_name, EnvGuard, TestBus, ENV_LOCK};
     use agent_shell_core::component::ComponentType;
-    use std::sync::Mutex;
-
-    /// `Connection::session()` 读进程环境；本模块用例串行化环境切换，且
-    /// 本 crate 其余测试均用显式连接地址，不读该变量。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct SessionEnv {
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl SessionEnv {
-        fn point_at(addr: &str) -> Self {
-            let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
-            std::env::set_var("DBUS_SESSION_BUS_ADDRESS", addr);
-            Self { previous }
-        }
-    }
-
-    impl Drop for SessionEnv {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value),
-                None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
-            }
-        }
-    }
 
     /// 最小音频根对象：只需探测可读的 `DefaultSink`。
     struct AudioRoot;
@@ -281,10 +258,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn de_components_win_when_services_are_present() {
         let _guard = ENV_LOCK.lock().unwrap();
         let bus = TestBus::start().await;
-        let _env = SessionEnv::point_at(&bus.addr);
+        let _env = EnvGuard::set(&[("DBUS_SESSION_BUS_ADDRESS", Some(bus.addr.as_str()))]);
         let server = bus.connect().await;
         server
             .object_server()
@@ -322,10 +300,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn absent_de_services_fall_back_to_public_components() {
         let _guard = ENV_LOCK.lock().unwrap();
         let bus = TestBus::start().await;
-        let _env = SessionEnv::point_at(&bus.addr);
+        let _env = EnvGuard::set(&[("DBUS_SESSION_BUS_ADDRESS", Some(bus.addr.as_str()))]);
 
         assert!(
             try_dde_audio()
