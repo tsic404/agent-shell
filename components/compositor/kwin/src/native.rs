@@ -95,7 +95,7 @@ pub fn parse_window(map: &HashMap<String, OwnedValue>, stacking_order: u32) -> O
             .and_then(as_string)
             .unwrap_or_default(),
         // clientToVariantMap 不导出 pid（见模块 doc）。
-        pid: 0,
+        pid: None,
         geometry: rect("x", "y", "width", "height"),
         // KWin 原生通道不提供 frameGeometry；置 default（全零）表示未知，
         // 与 X11 EWMH `x11_build_window_info` 的口径一致——不得把内容几何
@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(w.title, "Terminal");
         assert_eq!(w.app_id, "konsole");
         // clientToVariantMap 无 pid 字段 → 恒 0。
-        assert_eq!(w.pid, 0);
+        assert_eq!(w.pid, None);
         assert_eq!(w.geometry.x, 10);
         assert_eq!(w.geometry.y, 20);
         assert_eq!(w.geometry.width, 800);
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(w.geometry, Rect::default());
         assert_eq!(w.states, vec![WindowState::Normal]);
         assert_eq!(w.title, "");
-        assert_eq!(w.pid, 0);
+        assert_eq!(w.pid, None);
         assert_eq!(w.window_type, agent_shell_core::types::WindowType::Unknown);
     }
 

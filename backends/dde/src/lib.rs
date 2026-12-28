@@ -6,6 +6,7 @@
 //! 「❓需真机确认」项按探测失败逐步回退公共通道；音频 [`DdeAudio`] 控制统一
 //! 走 Sink 子对象（§21.36.1 实测矩阵），小步探测服务名 → 对象 → 属性。
 
+pub mod admission;
 pub mod compositor;
 pub mod dde_api;
 pub mod dde_audio;
@@ -17,12 +18,13 @@ pub mod version;
 mod assemble;
 mod dde_compositor;
 
-#[cfg(test)]
-mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
+pub use admission::{Admission, AdmissionReport};
 pub use compositor::{detect_compositor, CompositorKind};
 pub use dde_compositor::{Compositor, DdeCompositor};
-pub use treeland::{doctor_line as treeland_doctor_line, TreelandBindings};
+pub use treeland::{doctor_line as treeland_doctor_line, TreelandBindings, TreelandState};
 pub use version::DdeVersion;
 
 pub use agent_shell_power::{probe_first_existing, service_exists};

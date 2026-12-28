@@ -194,7 +194,7 @@ mod tests {
             },
             title: format!("title-{native}"),
             app_id: "org.example".into(),
-            pid: 100,
+            pid: Some(100),
             geometry: Rect {
                 x: 5,
                 y: 6,

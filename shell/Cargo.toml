@@ -21,9 +21,13 @@ tracing.workspace = true
 
 [features]
 # portal-screencast 级联到所有后端；无 PipeWire dev 头发行版可 --no-default-features 关闭。
-default = ["kde", "dde", "gnome", "hyprland", "sway", "portal-screencast"]
+default = ["kde", "dde-x11", "dde-treeland", "gnome", "hyprland", "sway", "portal-screencast"]
 kde = ["dep:agent-shell-backend-kde"]
-dde = ["dep:agent-shell-backend-dde"]
+# DDE 分两个具名特性：原生 X11 与 Treeland Wayland（ADR-002），默认均编入。
+dde-x11 = ["dep:agent-shell-backend-dde", "agent-shell-backend-dde/dde-x11"]
+dde-treeland = ["dep:agent-shell-backend-dde", "agent-shell-backend-dde/dde-treeland"]
+# 兼容别名：旧构建命令仍传 `--features dde`。
+dde = ["dde-x11", "dde-treeland"]
 gnome = ["dep:agent-shell-backend-gnome"]
 hyprland = ["dep:agent-shell-backend-hyprland"]
 sway = ["dep:agent-shell-backend-sway"]

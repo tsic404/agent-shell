@@ -274,13 +274,17 @@ async fn windows(out: OutputFormat, c: &mut DaemonClient, cmd: cli::WindowsComma
         W::Info { target } => {
             let wins = c.windows_list(None, None).await?.0;
             let w = cli::resolve_target_entry(&target, &wins)?;
+            // 文本输出同样要经详情查询确认后端具备详情能力，不能把列表占位字段当详情。
+            let v = c.window_info(&w.native_id).await?;
             if out == OutputFormat::Json {
-                let v = c.window_info(&w.native_id).await?;
                 println!("{}", serde_json::to_string_pretty(&v).expect("json"));
             } else {
                 println!(
                     "id={} title={:?} app={} pid={}",
-                    w.native_id, w.title, w.app_id, w.pid
+                    w.native_id,
+                    w.title,
+                    w.app_id,
+                    format::pid_text(w.pid)
                 );
             }
             Ok(0)
@@ -2368,7 +2372,7 @@ mod handler_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn windows_info_json_queries_details_and_table_uses_list_entry() {
+    async fn windows_info_queries_details_for_json_and_table() {
         let d = FakeDaemon::new(|m, _| match m {
             method::WINDOWS_LIST => {
                 FakeReply::Ok(json!({ "windows": [window("w1", "Editor")], "from_cache": false }))
@@ -2404,7 +2408,8 @@ mod handler_tests {
             vec![
                 method::WINDOWS_LIST,
                 method::WINDOW_INFO,
-                method::WINDOWS_LIST
+                method::WINDOWS_LIST,
+                method::WINDOW_INFO
             ]
         );
     }

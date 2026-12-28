@@ -600,7 +600,7 @@ impl WlrWaylandCompositor {
             },
             title: info.title.clone(),
             app_id: info.app_id.clone(),
-            pid: 0,                    // wlr foreign-toplevel 不提供 PID
+            pid: None,                 // wlr foreign-toplevel 不提供 PID
             geometry: Rect::default(), // 协议不提供窗口几何
             frame_geometry: Rect::default(),
             states,

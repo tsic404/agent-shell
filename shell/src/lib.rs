@@ -61,15 +61,19 @@ async fn assemble_for(de: DesktopEnvironment) -> Result<ComponentRegistry> {
         #[cfg(not(feature = "kde"))]
         DesktopEnvironment::KDE => Err(unsupported("kde")),
 
-        #[cfg(feature = "dde")]
+        #[cfg(any(feature = "dde-x11", feature = "dde-treeland"))]
         DesktopEnvironment::DDE => {
             let backend = agent_shell_backend_dde::DdeBackend::new(
                 agent_shell_backend_dde::SessionType::from_env(),
             );
             backend.assemble().await
         }
-        #[cfg(not(feature = "dde"))]
-        DesktopEnvironment::DDE => Err(unsupported("dde")),
+        #[cfg(not(any(feature = "dde-x11", feature = "dde-treeland")))]
+        DesktopEnvironment::DDE => Err(AgentShellError::UnsupportedDE(
+            "backend features 'dde-x11' and 'dde-treeland' not compiled in; \
+             rebuild with --features dde-x11,dde-treeland"
+                .to_string(),
+        )),
 
         #[cfg(feature = "gnome")]
         DesktopEnvironment::GNOME => {
@@ -261,7 +265,10 @@ mod tests {
         // 后端（与用例名「every compiled backend」一致）。
         let compiled = [
             (cfg!(feature = "kde"), DesktopEnvironment::KDE),
-            (cfg!(feature = "dde"), DesktopEnvironment::DDE),
+            (
+                cfg!(any(feature = "dde-x11", feature = "dde-treeland")),
+                DesktopEnvironment::DDE,
+            ),
             (cfg!(feature = "gnome"), DesktopEnvironment::GNOME),
             (cfg!(feature = "hyprland"), DesktopEnvironment::Hyprland),
             (cfg!(feature = "sway"), DesktopEnvironment::Sway),
@@ -339,5 +346,20 @@ mod tests {
         let msg = unsupported("kde").to_string();
         assert!(msg.contains("'kde'"), "got {msg}");
         assert!(msg.contains("--features kde"), "got {msg}");
+    }
+
+    #[cfg(not(any(feature = "dde-x11", feature = "dde-treeland")))]
+    #[tokio::test]
+    async fn dde_without_channel_features_reports_missing_features_and_rebuild_hint() {
+        let _env = EnvSandbox::clean();
+        let err = assemble_for(DesktopEnvironment::DDE)
+            .await
+            .expect_err("DDE channels are compiled out");
+        let AgentShellError::UnsupportedDE(msg) = &err else {
+            panic!("expected UnsupportedDE, got {err:?}");
+        };
+        assert!(msg.contains("'dde-x11'"), "got {msg}");
+        assert!(msg.contains("'dde-treeland'"), "got {msg}");
+        assert!(msg.contains("--features dde-x11,dde-treeland"), "got {msg}");
     }
 }

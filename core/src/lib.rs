@@ -23,6 +23,7 @@ pub use component::{
     CaptureComponent, ClipboardComponent, ComponentHealth, ComponentType, CompositorComponent,
     DesktopComponent, DisplayLayoutComponent, InputComponent, LauncherComponent, NetworkComponent,
     NotificationComponent, PowerComponent, SessionManagerComponent, SystemComponent,
+    WindowListProjection,
 };
 pub use error::AgentShellError;
 pub use event::{

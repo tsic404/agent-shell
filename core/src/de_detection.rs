@@ -24,7 +24,7 @@ pub struct DetectionReport {
 }
 
 impl DetectionReport {
-    /// doctor 输出形态：`✓ DE 检测 : DDE (Wayland, deepin-kwin)` 的数据部分。
+    /// doctor 输出形态：`✓ DE 检测 : DDE (Wayland, dbus:org.deepin.dde.Audio1)` 的数据部分。
     ///
     /// 会话口径经注入上下文判定，与 `report.de` 的信号源一致，doctor 可测。
     fn summary_with(&self, ctx: &dyn DetectionContext) -> String {
@@ -681,5 +681,123 @@ mod tests {
         assert_eq!(classify_wm_name("sway"), DesktopEnvironment::Sway);
         // 未知名兜底 X11Generic。
         assert_eq!(classify_wm_name("icewm"), DesktopEnvironment::X11Generic);
+    }
+
+    #[test]
+    fn dde_x11_with_kde_declaration_still_reports_dde_x11() {
+        let ctx = FakeCtx::new(&[("XDG_CURRENT_DESKTOP", "Deepin:KDE"), ("DISPLAY", ":0")]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::DDE);
+        assert_eq!(report.source, "XDG_CURRENT_DESKTOP");
+        assert_eq!(report.summary_with(&ctx), "DDE (X11, XDG_CURRENT_DESKTOP)");
+    }
+
+    #[test]
+    fn dde_bus_hit_with_kde_wm_name_stays_dde_x11() {
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]).with_dbus(&["org.deepin.dde.Audio1"]);
+        ctx.x11_wm = Some(DesktopEnvironment::KDE);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::DDE);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "DDE (X11, dbus:org.deepin.dde.Audio1)"
+        );
+    }
+
+    #[test]
+    fn dde_wayland_with_xwayland_endpoint_reports_dde_wayland() {
+        let ctx = FakeCtx::new(&[
+            ("XDG_CURRENT_DESKTOP", "Deepin"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::DDE);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "DDE (Wayland, XDG_CURRENT_DESKTOP)"
+        );
+    }
+
+    #[test]
+    fn bus_only_dde_wayland_reports_dde_from_session_bus() {
+        // 无桌面变量与签名，仅会话总线双服务名；两条服务名都必须判 DDE/Wayland。
+        for name in ["org.deepin.dde.Audio1", "com.deepin.daemon.Audio"] {
+            let ctx = FakeCtx::new(&[("WAYLAND_DISPLAY", "wayland-0")]).with_dbus(&[name]);
+            let report = detect_report(&ctx);
+            assert_eq!(report.de, DesktopEnvironment::DDE, "{name}");
+            let source = format!("dbus:{name}");
+            assert_eq!(report.source, source.as_str(), "{name}");
+            assert_eq!(
+                report.summary_with(&ctx),
+                format!("DDE (Wayland, {source})"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_wayland_sessions_report_own_name_and_wayland() {
+        let ctx = FakeCtx::new(&[
+            ("HYPRLAND_INSTANCE_SIGNATURE", "sig_1"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+        ]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::Hyprland);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "Hyprland (Wayland, HYPRLAND_INSTANCE_SIGNATURE)"
+        );
+
+        let ctx = FakeCtx::new(&[
+            ("XDG_CURRENT_DESKTOP", "sway"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+        ]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::Sway);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "Sway (Wayland, XDG_CURRENT_DESKTOP)"
+        );
+    }
+
+    #[test]
+    fn x11_named_wm_and_generic_fallback_report_expected_summaries() {
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]);
+        ctx.x11_wm = Some(DesktopEnvironment::KDE);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::KDE);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "KDE (X11, _NET_SUPPORTING_WM_CHECK)"
+        );
+
+        let mut ctx = FakeCtx::new(&[("DISPLAY", ":0")]);
+        ctx.x11_wm = Some(DesktopEnvironment::GNOME);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::GNOME);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "GNOME (X11, _NET_SUPPORTING_WM_CHECK)"
+        );
+
+        let ctx = FakeCtx::new(&[("DISPLAY", ":0")]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::X11Generic);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "X11Generic (X11, _NET_SUPPORTING_WM_CHECK)"
+        );
+    }
+
+    #[test]
+    fn tty_without_display_reports_tty_summary() {
+        let ctx = FakeCtx {
+            tty: true,
+            ..Default::default()
+        };
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::Tty);
+        assert_eq!(report.summary_with(&ctx), "Tty (TTY, tty)");
     }
 }

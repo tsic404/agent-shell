@@ -431,7 +431,7 @@ fn empty_focus_placeholder() -> agent_shell_core::types::WindowInfo {
         },
         title: String::new(),
         app_id: String::new(),
-        pid: 0,
+        pid: None,
         geometry: Rect::default(),
         frame_geometry: Rect::default(),
         states: vec![WindowState::Normal],

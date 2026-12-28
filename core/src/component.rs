@@ -86,6 +86,51 @@ pub struct BackendCapabilities {
     pub effects_control: bool,
 }
 
+/// 窗口列表投影：声明哪些 `WindowInfo` 字段来自后端真值。
+///
+/// 协议不提供真值的字段（如 Treeland 的几何/层叠序/窗口类型/置顶）不能
+/// 以占位值伪装成真值，列表输出时投影为 `null`（C-010 / C-035）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowListProjection {
+    /// `geometry` / `frame_geometry` 是否来自后端真值。
+    pub geometry: bool,
+    /// `stacking_order` 是否来自后端真值。
+    pub stacking_order: bool,
+    /// `window_type` 是否来自后端真值。
+    pub window_type: bool,
+    /// `keep_above` 是否来自后端真值。
+    pub keep_above: bool,
+}
+
+impl Default for WindowListProjection {
+    fn default() -> Self {
+        Self {
+            geometry: true,
+            stacking_order: true,
+            window_type: true,
+            keep_above: true,
+        }
+    }
+}
+
+impl WindowListProjection {
+    /// 全部字段均有后端真值（默认，兼容既有后端）。
+    pub const ALL: Self = Self {
+        geometry: true,
+        stacking_order: true,
+        window_type: true,
+        keep_above: true,
+    };
+
+    /// 无几何/层叠序/窗口类型/置顶真值（仅协议真值字段可输出的通道）。
+    pub const NONE: Self = Self {
+        geometry: false,
+        stacking_order: false,
+        window_type: false,
+        keep_above: false,
+    };
+}
+
 // ───────────────────────── 基础接口 ─────────────────────────
 
 /// 公共组件统一基础接口——所有组件 trait 的 supertrait。
@@ -120,6 +165,14 @@ pub trait CompositorComponent: DesktopComponent {
     /// 默认空——后端按需覆盖。
     fn lazy_capabilities(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// 窗口列表投影：声明 `list_windows` 返回的哪些字段具备后端真值。
+    ///
+    /// 默认全部为真值；协议不提供真值的后端覆盖为对应 `false`，由
+    /// 列表输出层投影为 `null`，不得伪造占位值。
+    fn window_list_projection(&self) -> WindowListProjection {
+        WindowListProjection::default()
     }
 
     /// 列出全部窗口。

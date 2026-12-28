@@ -195,7 +195,7 @@ fn window_info_for_focus(cache: &WindowCache, addr: &str) -> WindowInfo {
         id: window_id(addr),
         title: String::new(),
         app_id: String::new(),
-        pid: 0,
+        pid: None,
         geometry: Rect::default(),
         frame_geometry: Rect::default(),
         states: Vec::new(),

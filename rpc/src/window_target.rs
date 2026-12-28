@@ -66,16 +66,16 @@ mod tests {
             native_id: native_id.into(),
             title: title.into(),
             app_id: app_id.into(),
-            pid: 1000,
+            pid: Some(1000),
             x: None,
             y: None,
             width: None,
             height: None,
             workspace: None,
-            stacking_order: 0,
+            stacking_order: Some(0),
             states: vec![],
-            window_type: "Normal".into(),
-            keep_above: false,
+            window_type: Some("Normal".into()),
+            keep_above: Some(false),
         }
     }
 

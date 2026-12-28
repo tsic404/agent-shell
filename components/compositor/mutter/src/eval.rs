@@ -100,7 +100,7 @@ pub(crate) mod parse {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            pid: v.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+            pid: v.get("pid").and_then(Value::as_u64).map(|p| p as u32),
             geometry: content,
             frame_geometry,
             states,
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(info.id.native_id, "42");
         assert_eq!(info.title, "Editor");
         assert_eq!(info.app_id, "org.gnome.TextEditor");
-        assert_eq!(info.pid, 1234);
+        assert_eq!(info.pid, Some(1234));
         assert_eq!(info.stacking_order, 3);
         assert!(matches!(info.states.as_slice(), [WindowState::Maximized]));
         assert_eq!(

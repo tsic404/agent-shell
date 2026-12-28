@@ -4,7 +4,9 @@
 //! 异步收集（合成器 doctor_lines + a11y 探测），CLI 只做渲染。
 
 use crate::state::{Daemon, ASSEMBLY_RECOVERY_HINT, ASSEMBLY_RECOVERY_HINT_EN};
-use agent_shell_core::component::{ComponentHealth, DesktopComponent, SystemComponent};
+use agent_shell_core::component::{
+    ComponentHealth, DesktopComponent, SystemComponent, WindowListProjection,
+};
 use agent_shell_core::error::AgentShellError;
 use agent_shell_core::security::{Operation, PermissionDecision, PermissionLevel, SecurityManager};
 use agent_shell_core::types::{
@@ -438,7 +440,7 @@ async fn input_doctor_line(d: &Daemon) -> String {
 async fn compositor_doctor_lines(d: &Daemon) -> Vec<String> {
     if d.has_compositor() {
         // 异步版本先补齐 /Scripting 懒探测，再渲染桥接行；
-        // DDE 会话经 DdeCompositor::doctor_lines_async 呈现 deepin-kwin 分支。
+        // DDE 会话经 DdeCompositor::doctor_lines_async 呈现 Treeland 或 X11 分支。
         d.doctor_lines_async().await
     } else {
         Vec::new()
@@ -746,6 +748,15 @@ async fn windows_list(d: &mut Daemon, req: &Request) -> RpcResult {
     };
     // 会话组件晚于 daemon 就绪时按需恢复通道（与 doctor 同一判定）。
     d.ensure_compositor().await;
+    // C-035 / C-043：无工作区通道的后端不能把「按工作区过滤」静默解释为空集。
+    if workspace.is_some() && !d.compositor_capabilities().workspace_management {
+        return Err((
+            RpcErrorCode::BackendUnavailable,
+            "params.workspace requires workspace_management capability, which the current \
+             compositor backend does not provide"
+                .to_string(),
+        ));
+    }
     let (wins, from_cache) = d.list_windows().await?;
     // 预编译 regex 一次，供逐窗口过滤复用（`windows wait` 200ms 轮询也走此路径）。
     let matcher = filter.map(|f| TitleMatcher::new(mode, f));
@@ -753,7 +764,11 @@ async fn windows_list(d: &mut Daemon, req: &Request) -> RpcResult {
         .iter()
         .filter(|w| filter_matches(w, matcher.as_ref()) && workspace_matches(w, workspace))
         .collect();
-    let items: Vec<Value> = filtered.iter().map(|w| window_entry_json(w)).collect();
+    let projection = d.window_list_projection();
+    let items: Vec<Value> = filtered
+        .iter()
+        .map(|w| window_entry_json(w, &projection))
+        .collect();
     Ok(json!({ "windows": items, "from_cache": from_cache }))
 }
 
@@ -764,21 +779,25 @@ async fn windows_list(d: &mut Daemon, req: &Request) -> RpcResult {
 /// （`serde_json::to_value(&WindowInfo)`）一致——states/window_type 为
 /// PascalCase 串，避免批量消费方（`windows wait`、事件回放、外部脚本）
 /// 逐窗回查。抽为纯函数以脱离合成器单测投影契约。
-fn window_entry_json(w: &WindowInfo) -> Value {
+///
+/// 投影关闭的字段（无真实来源）输出 `null`，不得用默认值伪装观测值（C-010）：
+/// Treeland 不提供几何/层叠/窗口类型/置顶，这些字段必须以 `null` 交付。
+fn window_entry_json(w: &WindowInfo, projection: &WindowListProjection) -> Value {
+    let geometry = projection.geometry;
     json!({
         "native_id": w.id.native_id,
         "title": w.title,
         "app_id": w.app_id,
         "pid": w.pid,
-        "x": w.geometry.x,
-        "y": w.geometry.y,
-        "width": w.geometry.width,
-        "height": w.geometry.height,
+        "x": geometry.then_some(w.geometry.x),
+        "y": geometry.then_some(w.geometry.y),
+        "width": geometry.then_some(w.geometry.width),
+        "height": geometry.then_some(w.geometry.height),
         "workspace": w.workspace_id.as_ref().map(|ws| &ws.native_id),
-        "stacking_order": w.stacking_order,
+        "stacking_order": projection.stacking_order.then_some(w.stacking_order),
         "states": w.states,
-        "window_type": w.window_type,
-        "keep_above": w.keep_above,
+        "window_type": projection.window_type.then_some(w.window_type),
+        "keep_above": projection.keep_above.then_some(w.keep_above),
     })
 }
 
@@ -2306,7 +2325,7 @@ mod tests {
             },
             title: title.into(),
             app_id: app_id.into(),
-            pid: 1000,
+            pid: Some(1000),
             geometry: Rect {
                 x: 0,
                 y: 0,
@@ -2342,7 +2361,7 @@ mod tests {
             },
             title: "Editor".into(),
             app_id: "org.kde.kate".into(),
-            pid: 4242,
+            pid: Some(4242),
             geometry: Rect {
                 x: 10,
                 y: 20,
@@ -2362,7 +2381,7 @@ mod tests {
             icon_geometry: None,
             keep_above: true,
         };
-        let v = window_entry_json(&w);
+        let v = window_entry_json(&w, &WindowListProjection::ALL);
 
         // 既有 9 字段保持原样。
         assert_eq!(v["native_id"], "{e6f8-4a2c}");
@@ -2380,6 +2399,89 @@ mod tests {
         assert_eq!(v["states"], json!(["Maximized", "FullScreen"]));
         assert_eq!(v["window_type"], "Dialog");
         assert_eq!(v["keep_above"], true);
+    }
+
+    #[test]
+    fn window_entry_json_nulls_fields_outside_projection() {
+        use agent_shell_core::types::{
+            DesktopEnvironment, Rect, WindowId, WindowState, WindowType,
+        };
+        let w = WindowInfo {
+            id: WindowId {
+                native_id: "7".into(),
+                de_type: DesktopEnvironment::DDE,
+            },
+            title: "Terminal".into(),
+            app_id: "deepin-terminal".into(),
+            pid: Some(4242),
+            geometry: Rect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            },
+            frame_geometry: Rect::default(),
+            states: vec![WindowState::Minimized],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 3,
+            desktop_file: None,
+            window_type: WindowType::Normal,
+            icon_geometry: None,
+            keep_above: true,
+        };
+        let v = window_entry_json(&w, &WindowListProjection::NONE);
+
+        assert_eq!(v["native_id"], "7");
+        assert_eq!(v["pid"], 4242);
+        assert_eq!(v["states"], json!(["Minimized"]));
+        assert_eq!(v["workspace"], Value::Null);
+        for key in [
+            "x",
+            "y",
+            "width",
+            "height",
+            "stacking_order",
+            "window_type",
+            "keep_above",
+        ] {
+            assert_eq!(v[key], Value::Null, "{key} must be null when not projected");
+        }
+    }
+
+    /// C-010/C-035：协议未给出 PID 时列表项输出 null，不得伪造 0；给定 PID 原样保留。
+    #[test]
+    fn window_entry_json_emits_null_pid_when_protocol_omits_it() {
+        use agent_shell_core::types::{
+            DesktopEnvironment, Rect, WindowId, WindowState, WindowType,
+        };
+        let base = WindowInfo {
+            id: WindowId {
+                native_id: "11".into(),
+                de_type: DesktopEnvironment::DDE,
+            },
+            title: "Files".into(),
+            app_id: "deepin-files".into(),
+            pid: None,
+            geometry: Rect::default(),
+            frame_geometry: Rect::default(),
+            states: vec![WindowState::Normal],
+            workspace_id: None,
+            monitor_id: None,
+            stacking_order: 0,
+            desktop_file: None,
+            window_type: WindowType::Normal,
+            icon_geometry: None,
+            keep_above: false,
+        };
+
+        let absent = window_entry_json(&base, &WindowListProjection::NONE);
+        assert_eq!(absent["pid"], Value::Null);
+
+        let mut with_pid = base;
+        with_pid.pid = Some(4242);
+        let present = window_entry_json(&with_pid, &WindowListProjection::NONE);
+        assert_eq!(present["pid"], 4242);
     }
 
     #[test]
@@ -3176,6 +3278,53 @@ mod tests {
         assert_eq!(err.code, RpcErrorCode::BackendUnavailable as i32);
         assert!(
             err.message.contains("org.gnome.Shell.Eval unavailable"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .contains("systemctl --user restart agent-shell-daemon"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_and_windows_list_share_admission_rejection_reason() {
+        // C-031 / C-034：版本准入拒绝是装配前置错误；doctor 与命令路径共享
+        // 同一合成器判定与拒绝原因，不得一为「不支持」一为协议/空成功。
+        let reason = "DE not supported: DDE Wayland 版本不受支持或无法确认: \
+                      VERSION_ID=20 不匹配 25（来源 /etc/os-release）";
+        let mut d = test_daemon().await;
+        d.install_acceptance_compositor_unavailable(Some(reason));
+        let resp = dispatch(&mut d, &req(method::DOCTOR, None)).await;
+        let r: DoctorResult =
+            serde_json::from_value(resp.result.expect("doctor ok")).expect("DoctorResult");
+        let detail = r
+            .lines
+            .iter()
+            .find(|line| line.starts_with("    装配失败"))
+            .expect("assembly failure detail line");
+        assert!(
+            detail.contains("DDE Wayland 版本不受支持或无法确认"),
+            "got: {detail}"
+        );
+        assert!(detail.contains("VERSION_ID=20 不匹配 25"), "got: {detail}");
+        assert!(
+            detail.contains("systemctl --user restart agent-shell-daemon"),
+            "recovery action missing: {detail}"
+        );
+
+        let resp = dispatch(&mut d, &req(method::WINDOWS_LIST, None)).await;
+        let err = resp.error.expect("error");
+        assert_eq!(err.code, RpcErrorCode::BackendUnavailable as i32);
+        assert!(
+            err.message.contains("DDE Wayland 版本不受支持或无法确认"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("VERSION_ID=20 不匹配 25"),
             "{}",
             err.message
         );

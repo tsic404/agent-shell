@@ -370,7 +370,7 @@ pub fn parse_window_info(container: &serde_json::Value) -> Option<WindowInfo> {
         pid: container
             .get("pid")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as u32,
+            .map(|p| p as u32),
         states,
         workspace_id: container
             .get("workspace")
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(w.app_id, "org.gnome.TextEditor");
         assert_eq!(w.frame_geometry.width, 800); // rect = 含装饰外框
         assert_eq!(w.geometry.width, 796); // geometry = 内容区域
-        assert_eq!(w.pid, 1234);
+        assert_eq!(w.pid, Some(1234));
         assert_eq!(w.workspace_id.as_ref().unwrap().native_id, "2");
     }
 
@@ -593,7 +593,7 @@ mod tests {
         .unwrap();
         let w = parse_window_info(&c).expect("X11 window");
         assert_eq!(w.app_id, "XTerm");
-        assert_eq!(w.pid, 12);
+        assert_eq!(w.pid, Some(12));
         assert_eq!(w.workspace_id.unwrap().native_id, "3");
         assert_eq!(w.monitor_id.unwrap().native_id, "DP-1");
         assert_eq!(w.stacking_order, 3);
