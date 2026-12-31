@@ -27,12 +27,93 @@ use agent_shell_core::types::{
 };
 use serde_json::Value;
 
+/// C-032 重建提示中的专用 IPC 特性名。
+pub const IPC_FEATURE: &str = "sway-ipc";
+
+/// 原生 IPC 探测（GET_VERSION/GET_TREE/GET_WORKSPACES）共用预算。
+/// 承接 C-035/TC-doctor-08：SWAYSOCK 只接受不回包时须在有界时间内失败并
+/// 降级到共享窗口通道，不能让装配永久卡住。
+const IPC_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Sway 专用 IPC 是否已编入本构建（ADR-002）。
+pub fn ipc_compiled() -> bool {
+    cfg!(feature = "sway-ipc")
+}
+
+#[cfg(feature = "sway-ipc")]
+async fn probe_ipc_until(
+    ipc: &SwayIpc,
+    command: IpcCommand,
+    deadline: std::time::Instant,
+) -> Result<Value> {
+    let remaining = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(IPC_PROBE_BUDGET);
+    if remaining.is_zero() {
+        return Err(AgentShellError::BackendUnavailable(format!(
+            "sway ipc {command:?} timed out after 0ms"
+        )));
+    }
+    match tokio::time::timeout(remaining, ipc.roundtrip(command, "")).await {
+        Ok(result) => result,
+        Err(_) => Err(AgentShellError::BackendUnavailable(format!(
+            "sway ipc {command:?} timed out after {}ms",
+            remaining.as_millis()
+        ))),
+    }
+}
+
+#[cfg(feature = "sway-ipc")]
+struct SwayIpcSnapshot {
+    version: String,
+    ipc_rtt_ms: f64,
+    window_count: usize,
+    workspace_count: usize,
+}
+
+/// 版本与两个 doctor 快照共用同一绝对截止时间：可选快照超时后剩余预算为零，
+/// 不再为下一条命令重新计时，已确认的版本/原生 IPC 就绪状态也不被抹掉。
+#[cfg(feature = "sway-ipc")]
+async fn probe_ipc_snapshot(
+    ipc: &SwayIpc,
+    deadline: std::time::Instant,
+) -> Result<SwayIpcSnapshot> {
+    let start = std::time::Instant::now();
+    let version_reply = probe_ipc_until(ipc, IpcCommand::GetVersion, deadline).await?;
+    let ipc_rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let version =
+        crate::ipc::version_label(&version_reply).unwrap_or_else(|| "unknown".to_string());
+    let window_count = match probe_ipc_until(ipc, IpcCommand::GetTree, deadline).await {
+        Ok(tree) => {
+            let mut wins = Vec::new();
+            collect_windows(&tree, 0, &mut wins);
+            wins.len()
+        }
+        Err(e) => {
+            tracing::warn!("sway doctor: GET_TREE snapshot failed: {e}");
+            0
+        }
+    };
+    let workspace_count = match probe_ipc_until(ipc, IpcCommand::GetWorkspaces, deadline).await {
+        Ok(arr) => arr.as_array().map(|a| a.len()).unwrap_or(0),
+        Err(e) => {
+            tracing::warn!("sway doctor: GET_WORKSPACES snapshot failed: {e}");
+            0
+        }
+    };
+    Ok(SwayIpcSnapshot {
+        version,
+        ipc_rtt_ms,
+        window_count,
+        workspace_count,
+    })
+}
+
 /// Sway 合成器组件（§3.2 内部协议通道表：基础 wlr 标准协议 + 补充 Sway IPC）。
 ///
 /// 「继承」表达同 fallback.md §11.1 子类模式：内嵌基类字段持有 wlr 完整实现，
-/// IPC 仅作补充通道。构造要求 Wayland 与 IPC 双通道均可达——任一失败即
-/// `BackendUnavailable`（sway 会话两条通道必然共存；半可用状态属于降级
-/// 运行期故障，由 health 表达而非构造容忍）。
+/// IPC 仅作补充通道。IPC 不可达时构造失败并降级到共享通道；共享绑定
+/// 失败不阻断 IPC，两者的降级状态由 health/doctor 表达。
 pub struct SwayCompositor {
     /// 基类：wlr 标准协议完整实现（foreign-toplevel / screencopy /
     /// virtual-pointer / ext-workspace 等）。
@@ -66,55 +147,81 @@ impl SwayCompositor {
     ///
     /// 连接 `$WAYLAND_DISPLAY`（经基类绑定全部 wlr globals）+ `$SWAYSOCK`
     /// （GET_VERSION 探测）。任一通道不可用 → `BackendUnavailable`。
+    #[cfg(feature = "sway-ipc")]
     pub async fn connect() -> Result<Self> {
-        let base = WlrWaylandCompositor::connect()?;
-        Self::with_base(base).await
+        Self::connect_until(
+            std::time::Instant::now() + agent_shell_core::wayland_session::ASSEMBLY_BUDGET,
+        )
+        .await
     }
+
+    /// 与 [`connect`](Self::connect) 相同，但 Wayland 基类与 IPC 探测共享截止时间。
+    #[cfg(feature = "sway-ipc")]
+    pub async fn connect_until(deadline: std::time::Instant) -> Result<Self> {
+        let ipc = SwayIpc::from_env()?;
+        // 共享绑定与原生 IPC 独立并行：共享绑定失败/超时保留根因，但不能
+        // 抢占或阻断 Sway 自身 IPC 的装配探测（C-036）。
+        let shared = tokio::task::spawn_blocking(move || {
+            WlrWaylandCompositor::connect_until_degraded(deadline)
+        });
+        let snapshot = probe_ipc_snapshot(&ipc, deadline);
+        let (shared, snapshot) = tokio::join!(shared, snapshot);
+        let (base, _shared_failure) = shared.map_err(|e| {
+            AgentShellError::BackendUnavailable(format!("sway assembly task: {e}"))
+        })??;
+        let snapshot = snapshot?;
+        Ok(Self::from_snapshot(base, ipc, snapshot))
+    }
+
+    /// C-032：专用 IPC 未编入时报缺失特性与重建提示。
+    #[cfg(not(feature = "sway-ipc"))]
+    pub async fn connect() -> Result<Self> {
+        Err(AgentShellError::UnsupportedDE(
+            "backend feature 'sway-ipc' not compiled in; rebuild with --features sway-ipc".into(),
+        ))
+    }
+
     /// 基于既有基类实例装配（测试注入 / 多会话场景）。
+    #[cfg(feature = "sway-ipc")]
     pub async fn with_base(base: WlrWaylandCompositor) -> Result<Self> {
         let ipc = SwayIpc::from_env()?;
         Self::with_base_and_ipc(base, ipc).await
     }
 
+    #[cfg(not(feature = "sway-ipc"))]
+    pub async fn with_base(_base: WlrWaylandCompositor) -> Result<Self> {
+        Self::connect().await
+    }
+
+    #[cfg(feature = "sway-ipc")]
     async fn with_base_and_ipc(base: WlrWaylandCompositor, ipc: SwayIpc) -> Result<Self> {
-        // 版本探测与 roundtrip 时延一次往返取得（同一条 GET_VERSION）。
-        let start = std::time::Instant::now();
-        let version_reply = ipc.roundtrip(IpcCommand::GetVersion, "").await?;
-        let ipc_rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let version = version_reply
-            .get("full_version")
-            .or_else(|| version_reply.get("major"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        // 窗口/工作区计数快照（doctor 报告；失败时记 0，不阻断构造）。
-        let window_count = match ipc.roundtrip(IpcCommand::GetTree, "").await {
-            Ok(tree) => {
-                let mut wins = Vec::new();
-                collect_windows(&tree, 0, &mut wins);
-                wins.len()
-            }
-            Err(e) => {
-                tracing::warn!("sway doctor: GET_TREE snapshot failed: {e}");
-                0
-            }
-        };
-        let workspace_count = match ipc.roundtrip(IpcCommand::GetWorkspaces, "").await {
-            Ok(arr) => arr.as_array().map(|a| a.len()).unwrap_or(0),
-            Err(e) => {
-                tracing::warn!("sway doctor: GET_WORKSPACES snapshot failed: {e}");
-                0
-            }
-        };
-        Ok(Self {
+        Self::with_base_and_ipc_budget(base, ipc, IPC_PROBE_BUDGET).await
+    }
+
+    /// 预算可由测试注入的装配路径；IPC 为 tokio 异步 IO，超时丢弃 future
+    /// 即关闭连接，属于可中断的有界失败。
+    #[cfg(feature = "sway-ipc")]
+    async fn with_base_and_ipc_budget(
+        base: WlrWaylandCompositor,
+        ipc: SwayIpc,
+        budget: std::time::Duration,
+    ) -> Result<Self> {
+        let deadline = std::time::Instant::now() + budget;
+        let snapshot = probe_ipc_snapshot(&ipc, deadline).await?;
+        Ok(Self::from_snapshot(base, ipc, snapshot))
+    }
+
+    #[cfg(feature = "sway-ipc")]
+    fn from_snapshot(base: WlrWaylandCompositor, ipc: SwayIpc, snapshot: SwayIpcSnapshot) -> Self {
+        Self {
             base,
             ipc,
-            version,
-            ipc_rtt_ms,
-            window_count,
-            workspace_count,
+            version: snapshot.version,
+            ipc_rtt_ms: snapshot.ipc_rtt_ms,
+            window_count: snapshot.window_count,
+            workspace_count: snapshot.workspace_count,
             event_stream: tokio::sync::Mutex::new(None),
-        })
+        }
     }
 
     /// 基类引用（wlr 协议操作通道）。
@@ -224,7 +331,7 @@ impl SwayCompositor {
             .base
             .bind_failures()
             .iter()
-            .map(|(name, _)| (*name).to_string())
+            .map(|(name, reason)| format!("{name}: {reason}"))
             .collect::<Vec<_>>()
             .join(", ");
         let failures = if detail.is_empty() {
@@ -232,7 +339,7 @@ impl SwayCompositor {
         } else {
             format!("failed: {detail}")
         };
-        vec![
+        let mut lines = vec![
             format!(
                 "{} Wayland 协议 : {}/7 globals bound ({failures})",
                 if bound > 0 { "✓" } else { "⚠" },
@@ -252,7 +359,11 @@ impl SwayCompositor {
                 "✓ 桌面状态     : {} 窗口 / {} 工作区",
                 self.window_count, self.workspace_count
             ),
-        ]
+        ];
+        if let Some(reason) = self.base.window_channel_failure() {
+            lines.push(format!("⚠ 共享窗口通道 : {reason}"));
+        }
+        lines
     }
 }
 
@@ -426,7 +537,11 @@ impl DesktopComponent for SwayCompositor {
         // （portal / AT-SPI / Sway IPC 兜底，§5.4）。
         let failures = self.base.bind_failures();
         if self.base.bound_count() == 0 {
-            ComponentHealth::Degraded("no wlr protocols; Sway IPC + portal/AT-SPI fallback".into())
+            let root_cause = self
+                .base
+                .window_channel_failure()
+                .unwrap_or_else(|| "no wlr protocols".into());
+            ComponentHealth::Degraded(format!("{root_cause}; Sway IPC + portal/AT-SPI fallback"))
         } else if failures.is_empty() {
             ComponentHealth::Healthy
         } else {
@@ -604,6 +719,21 @@ impl EventStream for ArcEventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(feature = "sway-ipc"))]
+    #[tokio::test]
+    async fn compiled_out_ipc_reports_rebuild_hint() {
+        let err = SwayCompositor::connect().await.unwrap_err();
+        let AgentShellError::UnsupportedDE(message) = err else {
+            panic!("expected UnsupportedDE, got {err:?}");
+        };
+        assert!(message.contains("rebuild"), "{message}");
+        assert!(message.contains("'sway-ipc'"), "{message}");
+        assert!(message.contains("--features sway-ipc"), "{message}");
+    }
     use agent_shell_displayserver_wayland::WaylandDisplayServer;
 
     const TREE: &str = r#"{
@@ -674,6 +804,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_swaysock_fails_with_backend_unavailable() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 临时清除 SWAYSOCK，保证断言在任何 CI 环境下都执行（即便外部
         // 注入了该变量）。
         let prev = std::env::var_os("SWAYSOCK");
@@ -686,6 +817,204 @@ mod tests {
         if let Some(v) = prev {
             std::env::set_var("SWAYSOCK", v);
         }
+    }
+
+    #[tokio::test]
+    async fn unresponsive_ipc_probe_fails_within_budget() {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-shell-sway-silent-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind silent sway socket");
+        let held = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                drop(stream);
+            }
+        });
+
+        let budget = std::time::Duration::from_millis(80);
+        let started = std::time::Instant::now();
+        let err = SwayCompositor::with_base_and_ipc_budget(
+            bare_base(),
+            SwayIpc::with_socket_path(&path),
+            budget,
+        )
+        .await
+        .expect_err("silent sway IPC must time out");
+        let elapsed = started.elapsed();
+        assert!(matches!(err, AgentShellError::BackendUnavailable(_)));
+        let message = err.to_string();
+        assert!(
+            message.contains("GetVersion") && message.contains("timed out"),
+            "timeout must name the probe command: {message}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(60)
+                && elapsed < std::time::Duration::from_secs(1),
+            "probe must fail boundedly: {elapsed:?}"
+        );
+        held.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn version_and_doctor_snapshots_share_one_total_budget() {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-shell-sway-budget-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind sway socket");
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let Ok((reply_type, body)) = crate::ipc::read_message(&mut stream).await else {
+                        return;
+                    };
+                    if reply_type == 7 {
+                        assert_eq!(body, "", "GET_VERSION request payload");
+                        let _ = crate::ipc::write_message(
+                            &mut stream,
+                            IpcCommand::GetVersion,
+                            r#"{"human_readable":"1.9","major":1,"minor":9,"patch":0,"loaded_config_file_name":"/tmp/sway.config"}"#,
+                        )
+                        .await;
+                    } else {
+                        // 可选 doctor 快照静默：消耗剩余预算但不额外重计时。
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+
+        let budget = std::time::Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        let comp = SwayCompositor::with_base_and_ipc_budget(
+            bare_base(),
+            SwayIpc::with_socket_path(&path),
+            budget,
+        )
+        .await
+        .expect("version probe succeeded; optional snapshot timeout must not fail assembly");
+        let elapsed = started.elapsed();
+        assert_eq!(comp.version(), "1.9");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(120),
+            "snapshots must consume the remaining budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(240),
+            "GET_VERSION + GET_TREE + GET_WORKSPACES must share one deadline, not three budgets: {elapsed:?}"
+        );
+        let lines = comp.doctor_lines();
+        assert!(
+            lines[1].starts_with("✓ Sway IPC") && lines[1].contains("1.9"),
+            "confirmed native IPC readiness must survive optional snapshot timeouts: {lines:?}"
+        );
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn shared_bind_failure_keeps_sway_ipc_list_and_focus_available() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-shell-sway-bindfail-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let display = format!("wayland-bindfail-{}-{seq}", std::process::id());
+        let wayland_path = dir.join(&display);
+        let listener = std::os::unix::net::UnixListener::bind(&wayland_path).expect("bind wayland");
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let wayland_server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        serve_wlr_bind_timeout(stream, &server_stop);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let (sway_path, _tree, commands) =
+            spawn_fake_sway_dynamic(serde_json::from_str(TREE).unwrap()).await;
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            ("XDG_RUNTIME_DIR", std::env::var_os("XDG_RUNTIME_DIR")),
+            ("WAYLAND_DISPLAY", std::env::var_os("WAYLAND_DISPLAY")),
+            ("WAYLAND_SOCKET", std::env::var_os("WAYLAND_SOCKET")),
+            ("SWAYSOCK", std::env::var_os("SWAYSOCK")),
+        ]
+        .into_iter()
+        .collect();
+        std::env::remove_var("WAYLAND_SOCKET");
+        std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        std::env::set_var("WAYLAND_DISPLAY", &display);
+        std::env::set_var("SWAYSOCK", &sway_path);
+
+        let deadline =
+            std::time::Instant::now() + agent_shell_core::wayland_session::ASSEMBLY_BUDGET;
+        let comp = SwayCompositor::connect_until(deadline)
+            .await
+            .expect("shared bind failure must not abort Sway native IPC assembly");
+        assert!(
+            matches!(comp.health().await, ComponentHealth::Degraded(_)),
+            "shared bind failure must remain visible in health"
+        );
+        let lines = comp.doctor_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("共享窗口通道") && l.contains("wlr roundtrip timed out")),
+            "doctor must preserve the shared bind root cause: {lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("✓ Sway IPC") && lines[1].contains("1.9"),
+            "confirmed native IPC readiness must be reported alongside the shared failure: {lines:?}"
+        );
+        let windows = comp.list_windows().await.expect("list via Sway IPC");
+        assert!(
+            windows.iter().any(|w| w.id.native_id == "10"),
+            "{windows:?}"
+        );
+        comp.focus_window(&sway_id("10"))
+            .await
+            .expect("focus via Sway IPC");
+        assert!(
+            commands.lock().iter().any(|c| c == "[con_id=\"10\"] focus"),
+            "focus must dispatch through Sway IPC: {:?}",
+            commands.lock()
+        );
+
+        for (key, value) in saved {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let _ = wayland_server.join();
+        let _ = std::fs::remove_file(sway_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 含 scratchpad 三态的 GET_TREE 快照：普通窗口（10）、已 show 的
@@ -769,16 +1098,21 @@ mod tests {
                     break;
                 };
                 // sway-ipc(7)：GET_TREE=4 求树，RUN_COMMAND=0 带命令文本。
-                if reply_type == 4 {
-                    let _ = crate::ipc::write_message(&mut stream, IpcCommand::GetTree, tree).await;
-                } else {
-                    recorded.lock().push(body);
-                    let _ = crate::ipc::write_message(
-                        &mut stream,
-                        IpcCommand::RunCommand,
-                        r#"[{"success": true}]"#,
-                    )
-                    .await;
+                match reply_type {
+                    4 => {
+                        let _ =
+                            crate::ipc::write_message(&mut stream, IpcCommand::GetTree, tree).await;
+                    }
+                    0 => {
+                        recorded.lock().push(body);
+                        let _ = crate::ipc::write_message(
+                            &mut stream,
+                            IpcCommand::RunCommand,
+                            r#"[{"success": true}]"#,
+                        )
+                        .await;
+                    }
+                    _ => {}
                 }
             }
         });
@@ -974,6 +1308,103 @@ mod tests {
         client
     }
 
+    fn send_wayland_message(
+        sock: &mut std::os::unix::net::UnixStream,
+        object_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) {
+        use std::io::Write as _;
+        let size = 8 + payload.len();
+        let mut msg = Vec::with_capacity(size);
+        msg.extend_from_slice(&object_id.to_le_bytes());
+        msg.extend_from_slice(&(((size as u32) << 16) | u32::from(opcode)).to_le_bytes());
+        msg.extend_from_slice(payload);
+        sock.write_all(&msg).expect("write wayland message");
+    }
+
+    fn send_wayland_global(
+        sock: &mut std::os::unix::net::UnixStream,
+        registry_id: u32,
+        name: u32,
+        interface: &str,
+        version: u32,
+    ) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&name.to_le_bytes());
+        payload.extend_from_slice(&(interface.len() as u32 + 1).to_le_bytes());
+        payload.extend_from_slice(interface.as_bytes());
+        payload.push(0);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        payload.extend_from_slice(&version.to_le_bytes());
+        send_wayland_message(sock, registry_id, 0, &payload);
+    }
+
+    /// registry 两次同步正常；wlr 绑定后的 roundtrip 静默以制造共享绑定失败。
+    fn serve_wlr_bind_timeout(
+        mut sock: std::os::unix::net::UnixStream,
+        stop: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::io::Read as _;
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .expect("read timeout");
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut registry_syncs = 0usize;
+        while !stop.load(Ordering::SeqCst) {
+            let n = match sock.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            while buf.len() >= 8 {
+                let object_id = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                let word = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                let size = (word >> 16) as usize;
+                let opcode = (word & 0xffff) as u16;
+                if size < 8 || buf.len() < size {
+                    break;
+                }
+                let payload = buf[8..size].to_vec();
+                buf.drain(..size);
+                match (object_id, opcode) {
+                    (1, 1) => {
+                        let reg_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        send_wayland_global(
+                            &mut sock,
+                            reg_id,
+                            1,
+                            "zwlr_foreign_toplevel_manager_v1",
+                            3,
+                        );
+                        send_wayland_global(&mut sock, reg_id, 2, "wl_seat", 9);
+                    }
+                    (1, 0) => {
+                        if registry_syncs >= 2 {
+                            continue;
+                        }
+                        registry_syncs += 1;
+                        let callback_id = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        send_wayland_message(&mut sock, callback_id, 0, &1u32.to_le_bytes());
+                        send_wayland_message(&mut sock, 1, 1, &callback_id.to_le_bytes());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn bare_base() -> WlrWaylandCompositor {
         let conn = wayland_client::Connection::from_socket(spawn_bare_wayland_socket())
             .expect("client connection");
@@ -1037,31 +1468,39 @@ mod tests {
                 let Ok((reply_type, body)) = crate::ipc::read_message(&mut stream).await else {
                     break;
                 };
-                if reply_type == 4 {
-                    let current = shared.lock().to_string();
-                    let _ =
-                        crate::ipc::write_message(&mut stream, IpcCommand::GetTree, &current).await;
-                } else if reply_type == 1 {
-                    let _ = crate::ipc::write_message(&mut stream, IpcCommand::GetWorkspaces, "[]")
-                        .await;
-                } else if body.is_empty() {
-                    let _ = crate::ipc::write_message(
-                        &mut stream,
-                        IpcCommand::GetVersion,
-                        r#"{"full_version":"1.9"}"#,
-                    )
-                    .await;
-                } else {
-                    recorded.lock().push(body.clone());
-                    if let Some(con) = kill_con_id(&body) {
-                        remove_con(&mut shared.lock(), con);
+                match reply_type {
+                    4 => {
+                        let current = shared.lock().to_string();
+                        let _ =
+                            crate::ipc::write_message(&mut stream, IpcCommand::GetTree, &current)
+                                .await;
                     }
-                    let _ = crate::ipc::write_message(
-                        &mut stream,
-                        IpcCommand::RunCommand,
-                        r#"[{"success": true}]"#,
-                    )
-                    .await;
+                    1 => {
+                        let _ =
+                            crate::ipc::write_message(&mut stream, IpcCommand::GetWorkspaces, "[]")
+                                .await;
+                    }
+                    7 => {
+                        let _ = crate::ipc::write_message(
+                            &mut stream,
+                            IpcCommand::GetVersion,
+                            r#"{"human_readable":"1.9","major":1,"minor":9,"patch":0,"loaded_config_file_name":"/tmp/sway.config"}"#,
+                        )
+                        .await;
+                    }
+                    0 => {
+                        recorded.lock().push(body.clone());
+                        if let Some(con) = kill_con_id(&body) {
+                            remove_con(&mut shared.lock(), con);
+                        }
+                        let _ = crate::ipc::write_message(
+                            &mut stream,
+                            IpcCommand::RunCommand,
+                            r#"[{"success": true}]"#,
+                        )
+                        .await;
+                    }
+                    _ => {}
                 }
             }
         });

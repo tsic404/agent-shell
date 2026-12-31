@@ -21,6 +21,11 @@ agent-shell-backend-kde = { path = "../backends/kde", default-features = false }
 agent-shell-rpc.workspace = true
 agent-shell-compositor-kwin.workspace = true
 agent-shell-compositor-mutter.workspace = true
+# Hyprland / Sway 专用 IPC 与共享窗口通道必须始终编入 daemon：daemon 在
+# `--no-default-features` 发行构建里仍要服务这些会话（ADR-002）。
+agent-shell-compositor-wlr-wayland = { path = "../components/compositor/wlr-wayland", default-features = false, features = ["shared-window"] }
+agent-shell-compositor-hyprland = { path = "../components/compositor/hyprland", default-features = false, features = ["hyprland-ipc"] }
+agent-shell-compositor-sway = { path = "../components/compositor/sway", default-features = false, features = ["sway-ipc"] }
 agent-shell-capture = { path = "../modules/capture", default-features = false }
 agent-shell-input.workspace = true
 agent-shell-event.workspace = true

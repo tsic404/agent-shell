@@ -9,8 +9,11 @@ use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
+use std::time::Instant;
+
 use crate::core_protocols::protocol_versions;
 use agent_shell_core::error::{AgentShellError, Result};
+use agent_shell_core::wayland_session;
 
 /// registry 初始化状态：本层不消费任何协议事件。
 #[derive(Debug)]
@@ -51,7 +54,7 @@ impl Dispatch<WlSeat, ()> for RegistryState {
 #[derive(Debug)]
 pub struct WaylandDisplayServer {
     conn: Connection,
-    globals: wayland_client::globals::GlobalList,
+    globals: std::sync::Arc<wayland_client::globals::GlobalList>,
     /// 绑定失败的协议名 → 错误描述（doctor 报告用，§5.5 验证输出数据源）。
     bind_failures: Vec<(&'static str, String)>,
 }
@@ -65,26 +68,71 @@ impl WaylandDisplayServer {
     /// 绑定失败不视为连接失败——`bind_failures` 始终为空，仅为 doctor
     /// 报告接口保留（纯 core 层没有可失败的协议绑定）。
     pub fn connect() -> Result<Self> {
-        let conn = Connection::connect_to_env()
-            .map_err(|e| AgentShellError::BackendUnavailable(format!("wayland connect: {e}")))?;
-        Self::connect_with(conn)
+        Self::connect_until(Instant::now() + wayland_session::ASSEMBLY_BUDGET)
+    }
+
+    /// 与 [`connect`](Self::connect) 相同，但整次建连与 registry 初始化共享截止时间。
+    ///
+    /// 缓存的继承连接需先通过一次有界 registry 往返验证：对端已断开时丢弃缓存并
+    /// 尝试同名端点恢复，避免继续复用失效连接；socket-only 会话仍复用原连接。
+    pub fn connect_until(deadline: Instant) -> Result<Self> {
+        if let Some(session) = wayland_session::cached_session() {
+            match Self::init_until(session.connection.clone(), deadline) {
+                Ok(server) => return Ok(server),
+                Err(error) => {
+                    wayland_session::forget_session(&session.connection);
+                    if !wayland_session::named_endpoint_available() {
+                        return Err(AgentShellError::BackendUnavailable(format!(
+                            "wayland inherited session unavailable: {error}"
+                        )));
+                    }
+                }
+            }
+        }
+        let (conn, inherited, _display) = wayland_session::connect_endpoint_within(deadline)
+            .map_err(AgentShellError::BackendUnavailable)?;
+        let server = Self::init_until(conn.clone(), deadline)?;
+        wayland_session::remember_session(conn, std::sync::Arc::clone(&server.globals), inherited);
+        Ok(server)
     }
 
     /// 基于既有连接初始化（测试与多会话场景用）。
     pub fn connect_with(conn: Connection) -> Result<Self> {
-        let (globals, mut queue) =
-            wayland_client::globals::registry_queue_init::<RegistryState>(&conn).map_err(|e| {
-                AgentShellError::BackendUnavailable(format!("wayland registry init: {e}"))
-            })?;
+        Self::init_until(conn, Instant::now() + wayland_session::ASSEMBLY_BUDGET)
+    }
 
-        // registry 快照建立即完成——本层不绑定任何协议扩展。
-        queue
-            .roundtrip(&mut RegistryState)
-            .map_err(|e| AgentShellError::BackendUnavailable(format!("wayland roundtrip: {e}")))?;
-
+    fn init_until(conn: Connection, deadline: Instant) -> Result<Self> {
+        let budget_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        let worker_conn = conn.clone();
+        let result = wayland_session::run_blocking_within(&conn, deadline, move || {
+            wayland_client::globals::registry_queue_init::<RegistryState>(&worker_conn)
+                .map_err(|e| format!("wayland registry init: {e}"))
+                .and_then(|(globals, mut queue)| {
+                    // registry 快照建立即完成——本层不绑定任何协议扩展。
+                    queue
+                        .roundtrip(&mut RegistryState)
+                        .map_err(|e| format!("wayland roundtrip: {e}"))?;
+                    Ok(globals)
+                })
+        });
+        let globals = match result {
+            Some(Ok(globals)) => globals,
+            Some(Err(message)) => {
+                wayland_session::forget_session(&conn);
+                return Err(AgentShellError::BackendUnavailable(message));
+            }
+            None => {
+                wayland_session::forget_session(&conn);
+                return Err(AgentShellError::BackendUnavailable(format!(
+                    "wayland registry init timed out after {budget_ms}ms"
+                )));
+            }
+        };
         Ok(Self {
             conn,
-            globals,
+            globals: std::sync::Arc::new(globals),
             bind_failures: Vec::new(),
         })
     }

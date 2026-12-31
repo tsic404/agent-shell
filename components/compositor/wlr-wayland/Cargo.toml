@@ -19,3 +19,12 @@ wayland-protocols-misc = { version = "0.3", features = ["client"] }
 parking_lot.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = ["shared-window"]
+# ADR-002：wlroots 共享窗口通道（zwlr_foreign_toplevel_manager_v1）默认编入；
+# 关闭后该通道缺失并返回重建提示。
+shared-window = []

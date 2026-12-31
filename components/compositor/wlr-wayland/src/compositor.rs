@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use parking_lot::Mutex as SyncMutex;
@@ -16,11 +17,14 @@ use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::ext::workspace::v1::client::ext_workspace_group_handle_v1::{
+    Event as WsGroupEvent, ExtWorkspaceGroupHandleV1,
+};
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_handle_v1::{
     Event as WsHandleEvent, ExtWorkspaceHandleV1,
 };
 use wayland_protocols::ext::workspace::v1::client::ext_workspace_manager_v1::{
-    Event as WsMgrEvent, ExtWorkspaceManagerV1,
+    Event as WsMgrEvent, ExtWorkspaceManagerV1, EVT_WORKSPACE_GROUP_OPCODE, EVT_WORKSPACE_OPCODE,
 };
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
     Event as ToplevelEvent, State as ToplevelState, ZwlrForeignToplevelHandleV1,
@@ -28,9 +32,19 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_h
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
     Event as MgrEvent, ZwlrForeignToplevelManagerV1, EVT_TOPLEVEL_OPCODE,
 };
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_head_v1::{
+    Event as OutputHeadEvent, ZwlrOutputHeadV1, EVT_MODE_OPCODE as OUTPUT_HEAD_MODE_OPCODE,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::{
+    ZwlrOutputManagerV1, EVT_HEAD_OPCODE as OUTPUT_MANAGER_HEAD_OPCODE,
+};
+use wayland_protocols_wlr::output_management::v1::client::zwlr_output_mode_v1::{
+    Event as OutputModeEvent, ZwlrOutputModeV1,
+};
 
 use agent_shell_core::component::{
     BackendCapabilities, ComponentHealth, ComponentType, CompositorComponent, DesktopComponent,
+    WindowListProjection,
 };
 use agent_shell_core::error::{AgentShellError, Result};
 use agent_shell_core::event::{DesktopEvent, EventStream};
@@ -38,10 +52,32 @@ use agent_shell_core::types::{
     DesktopEnvironment, MonitorInfo, Rect, WindowId, WindowInfo, WindowState, WindowType,
     WorkspaceId, WorkspaceInfo,
 };
+use agent_shell_core::wayland_session;
 use agent_shell_displayserver_wayland::WaylandDisplayServer;
 
 use crate::wlr_protocols::{protocol_versions, WlrBindings};
 use agent_shell_compositor_wayland_core::WaylandCompositor;
+
+/// C-032 重建提示中的共享窗口通道特性名。
+pub const SHARED_WINDOW_FEATURE: &str = "shared-window";
+/// 共享窗口协议接口名（C-036）。
+pub const SHARED_WINDOW_INTERFACE: &str = "zwlr_foreign_toplevel_manager_v1";
+const FOREIGN_TOPLEVEL_INTERFACE: &str = SHARED_WINDOW_INTERFACE;
+/// 状态写回读轮询次数与间隔（C-035：请求发出不算成功，须观测到状态）。
+const READBACK_ATTEMPTS: u32 = 3;
+const READBACK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// 共享窗口通道是否已编入本构建（ADR-002）。
+pub fn shared_window_compiled() -> bool {
+    cfg!(feature = "shared-window")
+}
+
+/// C-043：能力缺失必须报错，不得返回空集/占位详情/假成功。
+fn shared_capability_gap(operation: &str, reason: &str) -> AgentShellError {
+    AgentShellError::NotImplemented(format!(
+        "wl shared window channel {operation} unavailable: {reason}"
+    ))
+}
 
 // ───────────────────────── foreign-toplevel 事件缓存 ─────────────────────────
 
@@ -129,6 +165,15 @@ impl WlrState {
             .values()
             .find(|(_, i)| i.object_id == native_id)
             .map(|(h, _)| h.clone())
+    }
+
+    /// 按 object_id 查找聚合信息快照。
+    fn find_info(&self, native_id: &str) -> Option<ToplevelInfo> {
+        self.toplevels
+            .lock()
+            .values()
+            .find(|(_, i)| i.object_id == native_id)
+            .map(|(_, i)| i.clone())
     }
 }
 
@@ -239,6 +284,11 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for WlrState {
 
 // ext-workspace manager 事件：workspace_group / workspace / done / finished
 impl Dispatch<ExtWorkspaceManagerV1, ()> for WlrState {
+    event_created_child!(WlrState, ExtWorkspaceManagerV1, [
+        EVT_WORKSPACE_GROUP_OPCODE => (ExtWorkspaceGroupHandleV1, ()),
+        EVT_WORKSPACE_OPCODE => (ExtWorkspaceHandleV1, ()),
+    ]);
+
     fn event(
         state: &mut Self,
         _mgr: &ExtWorkspaceManagerV1,
@@ -258,6 +308,22 @@ impl Dispatch<ExtWorkspaceManagerV1, ()> for WlrState {
             }
             WsMgrEvent::Done | WsMgrEvent::Finished => {}
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtWorkspaceGroupHandleV1, ()> for WlrState {
+    fn event(
+        _: &mut Self,
+        group: &ExtWorkspaceGroupHandleV1,
+        event: <ExtWorkspaceGroupHandleV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // removed 后对象仅剩 destroy 请求；不释放会让服务端持续持有已移除组。
+        if matches!(event, WsGroupEvent::Removed) {
+            group.destroy();
         }
     }
 }
@@ -311,7 +377,57 @@ macro_rules! inert_dispatch {
     };
 }
 
-inert_dispatch!(wayland_protocols_wlr::output_management::v1::client::zwlr_output_manager_v1::ZwlrOutputManagerV1);
+// output-management 的 head/mode 由服务端事件创建；leaves 无子对象，可以 inert。
+impl Dispatch<ZwlrOutputManagerV1, ()> for WlrState {
+    event_created_child!(WlrState, ZwlrOutputManagerV1, [
+        OUTPUT_MANAGER_HEAD_OPCODE => (ZwlrOutputHeadV1, ()),
+    ]);
+
+    fn event(
+        _: &mut Self,
+        _: &ZwlrOutputManagerV1,
+        _: <ZwlrOutputManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrOutputHeadV1, ()> for WlrState {
+    event_created_child!(WlrState, ZwlrOutputHeadV1, [
+        OUTPUT_HEAD_MODE_OPCODE => (ZwlrOutputModeV1, ()),
+    ]);
+
+    fn event(
+        _: &mut Self,
+        head: &ZwlrOutputHeadV1,
+        event: <ZwlrOutputHeadV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // finished 使对象 inert，但 release 请求自 v3 才存在；v1/v2 发 release 属协议违规。
+        if matches!(event, OutputHeadEvent::Finished) && head.version() >= 3 {
+            head.release();
+        }
+    }
+}
+
+impl Dispatch<ZwlrOutputModeV1, ()> for WlrState {
+    fn event(
+        _: &mut Self,
+        mode: &ZwlrOutputModeV1,
+        event: <ZwlrOutputModeV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, OutputModeEvent::Finished) && mode.version() >= 3 {
+            mode.release();
+        }
+    }
+}
 inert_dispatch!(wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
 inert_dispatch!(wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
 inert_dispatch!(wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
@@ -335,6 +451,10 @@ pub struct WlrWaylandCompositor {
     /// 同一 wlr 事件通道的在途阻塞任务上限：roundtrip 无法从外部取消，超时
     /// 返回后任务仍持有队列锁；固定槽位限制在途与积压，耗尽时直接拒绝。
     blocking_permits: Arc<tokio::sync::Semaphore>,
+    /// 聚焦所需 wl_seat（同一 Wayland 会话绑定；缺失只禁用聚焦）。
+    seat: Option<WlSeat>,
+    /// wl_seat 不可用根因（健康报告/doctor 用）。
+    seat_failure: Option<String>,
 }
 
 /// 同一 wlr 事件通道允许同时在途的阻塞任务数（与 KWin X11 通道同口径）。
@@ -356,11 +476,44 @@ impl WlrWaylandCompositor {
     /// 任一协议缺失/版本过低/绑定失败都不会使连接失败——对应字段为
     /// `None` 并记入 [`bind_failures`](Self::bind_failures)。
     pub fn connect() -> Result<Self> {
-        Self::connect_with(WaylandDisplayServer::connect()?)
+        Self::connect_until(Instant::now() + wayland_session::ASSEMBLY_BUDGET)
+    }
+
+    /// 与 [`connect`](Self::connect) 相同，但建连与协议同步共享同一个截止时间。
+    pub fn connect_until(deadline: Instant) -> Result<Self> {
+        let ds = WaylandDisplayServer::connect_until(deadline)?;
+        Self::connect_with_until(ds, deadline)
+    }
+
+    /// 共享窗口协议绑定失败时保留已连接的显示服务器并返回降级基类与根因。
+    ///
+    /// Sway/Hyprland 的原生 IPC 独立于共享通道，装配期不能因共享绑定失败
+    /// 而放弃自身 IPC（C-036）；通用 wlroots 仍由调用方把根因报为通道不可用。
+    pub fn connect_until_degraded(deadline: Instant) -> Result<(Self, Option<String>)> {
+        let ds = WaylandDisplayServer::connect_until(deadline)?;
+        Ok(Self::connect_with_until_degraded(ds, deadline))
     }
 
     /// 基于既有显示服务器初始化（子类叠加私有协议前先构造本类型）。
     pub fn connect_with(ds: WaylandDisplayServer) -> Result<Self> {
+        Self::connect_with_until(ds, Instant::now() + wayland_session::ASSEMBLY_BUDGET)
+    }
+
+    /// 基于既有显示服务器在截止时间内完成初始化。
+    pub fn connect_with_until(ds: WaylandDisplayServer, deadline: Instant) -> Result<Self> {
+        let (compositor, failure) = Self::connect_with_until_degraded(ds, deadline);
+        if let Some(failure) = failure {
+            return Err(AgentShellError::BackendUnavailable(failure));
+        }
+        Ok(compositor)
+    }
+
+    /// 与 [`connect_with_until`](Self::connect_with_until) 相同，但绑定同步失败时
+    /// 返回保留显示服务器、未绑定协议的降级实例及根因。
+    pub fn connect_with_until_degraded(
+        ds: WaylandDisplayServer,
+        deadline: Instant,
+    ) -> (Self, Option<String>) {
         let mut state = WlrState::new();
         let mut queue = ds.connection().new_event_queue::<WlrState>();
         let qh = &queue.handle();
@@ -368,7 +521,7 @@ impl WlrWaylandCompositor {
 
         // 类型标注的辅助宏：每个协议独立绑定并记录结果。
         macro_rules! bind_protocol {
-            ($field:ident, $iface:literal, $ty:ty, $range:expr) => {{
+            ($field:ident, $iface:expr, $ty:ty, $range:expr) => {{
                 match ds.globals().bind::<$ty, WlrState, _>(qh, $range, ()) {
                     Ok(proxy) => bindings.$field = Some(proxy),
                     Err(e) => bindings.bind_failures.push(($iface, e.to_string())),
@@ -376,12 +529,19 @@ impl WlrWaylandCompositor {
             }};
         }
 
+        #[cfg(feature = "shared-window")]
         bind_protocol!(
             foreign_toplevel,
-            "zwlr_foreign_toplevel_manager_v1",
+            FOREIGN_TOPLEVEL_INTERFACE,
             ZwlrForeignToplevelManagerV1,
             protocol_versions::FOREIGN_TOPLEVEL.0..=protocol_versions::FOREIGN_TOPLEVEL.1
         );
+        #[cfg(not(feature = "shared-window"))]
+        bindings.bind_failures.push((
+            FOREIGN_TOPLEVEL_INTERFACE,
+            "backend feature 'shared-window' not compiled in; rebuild with --features shared-window"
+                .to_string(),
+        ));
         bind_protocol!(
             output_management,
             "zwlr_output_manager_v1",
@@ -429,22 +589,80 @@ impl WlrWaylandCompositor {
             protocol_versions::DATA_CONTROL.0..=protocol_versions::DATA_CONTROL.1
         );
 
+        // 聚焦另需同一会话可绑定的 wl_seat（C-036）；缺失只禁用聚焦，
+        // 记录根因供健康报告呈现。
+        let (seat, seat_failure) = match ds.globals().bind::<WlSeat, WlrState, _>(
+            qh,
+            agent_shell_displayserver_wayland::protocol_versions::SEAT
+                ..=agent_shell_displayserver_wayland::protocol_versions::SEAT,
+            (),
+        ) {
+            Ok(seat) => (Some(seat), None),
+            Err(e) => (None, Some(format!("wl_seat: {e}"))),
+        };
+
         // 用 roundtrip 冲刷 bind + 收集初始事件（toplevel 列表等）。
         // 两次 roundtrip：第一次处理 bind 确认，第二次收集 toplevel 事件。
-        queue
-            .roundtrip(&mut state)
-            .map_err(|e| AgentShellError::BackendUnavailable(format!("wlr roundtrip 1: {e}")))?;
-        queue
-            .roundtrip(&mut state)
-            .map_err(|e| AgentShellError::BackendUnavailable(format!("wlr roundtrip 2: {e}")))?;
+        // 服务端静默时由核心在截止时间关闭 socket 并回收阻塞 worker。
+        let budget_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        let connection = ds.connection().clone();
+        let roundtrips = wayland_session::run_blocking_within(&connection, deadline, move || {
+            queue
+                .roundtrip(&mut state)
+                .map_err(|e| format!("wlr roundtrip 1: {e}"))?;
+            queue
+                .roundtrip(&mut state)
+                .map_err(|e| format!("wlr roundtrip 2: {e}"))?;
+            Ok((state, queue))
+        });
+        let (state, queue) = match roundtrips {
+            Some(Ok(pair)) => pair,
+            Some(Err(message)) => {
+                wayland_session::forget_session(&connection);
+                return Self::degraded(ds, message);
+            }
+            None => {
+                wayland_session::forget_session(&connection);
+                return Self::degraded(ds, format!("wlr roundtrip timed out after {budget_ms}ms"));
+            }
+        };
 
-        Ok(Self {
-            display_server: ds,
-            bindings,
-            state,
-            queue: Arc::new(SyncMutex::new(queue)),
-            blocking_permits: Arc::new(tokio::sync::Semaphore::new(WLR_BLOCKING_LIMIT)),
-        })
+        (
+            Self {
+                display_server: ds,
+                bindings,
+                state,
+                queue: Arc::new(SyncMutex::new(queue)),
+                blocking_permits: Arc::new(tokio::sync::Semaphore::new(WLR_BLOCKING_LIMIT)),
+                seat,
+                seat_failure,
+            },
+            None,
+        )
+    }
+
+    fn degraded(ds: WaylandDisplayServer, reason: String) -> (Self, Option<String>) {
+        let mut bindings = WlrBindings::default();
+        bindings
+            .bind_failures
+            .push((FOREIGN_TOPLEVEL_INTERFACE, reason.clone()));
+        let queue = Arc::new(SyncMutex::new(
+            ds.connection().new_event_queue::<WlrState>(),
+        ));
+        (
+            Self {
+                display_server: ds,
+                bindings,
+                state: WlrState::new(),
+                queue,
+                blocking_permits: Arc::new(tokio::sync::Semaphore::new(WLR_BLOCKING_LIMIT)),
+                seat: None,
+                seat_failure: Some(format!("wl_seat: {reason}")),
+            },
+            Some(reason),
+        )
     }
 
     /// 当前 wlr 绑定集合。
@@ -460,6 +678,11 @@ impl WlrWaylandCompositor {
     /// 直接访问 foreign-toplevel 管理器（窗口操作通道）。
     pub fn foreign_toplevel(&self) -> Option<&ZwlrForeignToplevelManagerV1> {
         self.bindings.foreign_toplevel.as_ref()
+    }
+
+    /// 聚焦所需的同一会话 `wl_seat` 是否已绑定。
+    pub fn seat_available(&self) -> bool {
+        self.seat.is_some()
     }
 
     /// 绑定失败明细（doctor 报告）。
@@ -497,36 +720,69 @@ impl WlrWaylandCompositor {
         ));
 
         // 逐协议明细
-        let detail: [(&str, bool, &str); 7] = [
+        let detail: [(&str, &str, bool, &str); 7] = [
             (
                 "foreign-toplevel",
+                FOREIGN_TOPLEVEL_INTERFACE,
                 self.bindings.foreign_toplevel.is_some(),
                 "v3",
             ),
             (
                 "output-mgmt",
+                "zwlr_output_manager_v1",
                 self.bindings.output_management.is_some(),
                 "v4",
             ),
-            ("screencopy", self.bindings.screencopy.is_some(), "v3"),
+            (
+                "screencopy",
+                "zwlr_screencopy_manager_v1",
+                self.bindings.screencopy.is_some(),
+                "v3",
+            ),
             (
                 "virtual-pointer",
+                "zwlr_virtual_pointer_manager_v1",
                 self.bindings.virtual_pointer.is_some(),
                 "v2",
             ),
-            ("ext-workspace", self.bindings.ext_workspace.is_some(), "v1"),
+            (
+                "ext-workspace",
+                "ext_workspace_manager_v1",
+                self.bindings.ext_workspace.is_some(),
+                "v1",
+            ),
             (
                 "virtual-keyboard",
+                "zwp_virtual_keyboard_manager_v1",
                 self.bindings.virtual_keyboard.is_some(),
                 "v1",
             ),
-            ("data-control", self.bindings.data_control.is_some(), "v1"),
+            (
+                "data-control",
+                "ext_data_control_manager_v1",
+                self.bindings.data_control.is_some(),
+                "v1",
+            ),
         ];
-        for (name, bound, ver) in detail {
+        for (name, interface, bound, ver) in detail {
             match bound {
                 true => lines.push(format!("  ├─ {name:<20} : {ver} ✓")),
-                false => lines.push(format!("  ├─ {name:<20} : not bound ⚠")),
+                false => {
+                    lines.push(format!("  ├─ {name:<20} : not bound ⚠"));
+                    if let Some(reason) = self.bind_failure_reason(interface) {
+                        lines.push(format!("  │  └─ 原因: {reason}"));
+                    }
+                }
             }
+        }
+
+        // 聚焦依赖的 seat（C-036）：缺失只禁用聚焦，仍报告根因。
+        match (&self.seat, &self.seat_failure) {
+            (Some(_), _) => lines.push("  ├─ wl_seat            : bound ✓".into()),
+            (None, reason) => lines.push(format!(
+                "  ├─ wl_seat            : unavailable ⚠ (focus disabled: {})",
+                reason.as_deref().unwrap_or("not advertised")
+            )),
         }
 
         // 事件流
@@ -575,6 +831,85 @@ impl WlrWaylandCompositor {
     /// foreign-toplevel 是否可用。
     fn has_foreign_toplevel(&self) -> bool {
         self.bindings.foreign_toplevel.is_some()
+    }
+
+    /// 某协议的绑定失败原因（健康报告/命令错误用）。
+    fn bind_failure_reason(&self, interface: &str) -> Option<String> {
+        self.bindings
+            .bind_failures
+            .iter()
+            .find(|(name, _)| *name == interface)
+            .map(|(_, reason)| reason.clone())
+    }
+
+    /// 共享窗口通道（C-036）不可用的具体根因；可用时为 None。
+    pub fn window_channel_failure(&self) -> Option<String> {
+        if self.bindings.foreign_toplevel.is_some() {
+            return None;
+        }
+        let reason = self
+            .bind_failure_reason(FOREIGN_TOPLEVEL_INTERFACE)
+            .unwrap_or_else(|| "not advertised by current Wayland session".to_string());
+        Some(format!(
+            "shared window channel unavailable: {FOREIGN_TOPLEVEL_INTERFACE}: {reason}"
+        ))
+    }
+
+    /// C-036：无可用窗口协议时不得把列窗报为成功空结果。
+    fn require_window_channel(&self) -> Result<()> {
+        match self.window_channel_failure() {
+            None => Ok(()),
+            Some(reason) => Err(AgentShellError::BackendUnavailable(reason)),
+        }
+    }
+
+    /// 聚焦所需 seat 不可用时的错误文本。
+    fn seat_unavailable(&self) -> String {
+        format!(
+            "wl shared window channel focus requires wl_seat: {}",
+            self.seat_failure
+                .as_deref()
+                .unwrap_or("not advertised by current Wayland session")
+        )
+    }
+
+    fn flush_requests(&self) {
+        if let Err(e) = self.display_server.flush() {
+            tracing::warn!(error = %e, "wlr flush failed after protocol request");
+        }
+    }
+
+    /// 发送请求后轮询读回，直到 `predicate` 在目标窗口上成立（C-035）。
+    ///
+    /// 仅关闭操作以窗口消失判成功；状态类操作在目标消失时必须失败。
+    async fn readback(
+        &self,
+        native_id: &str,
+        predicate: impl Fn(&ToplevelInfo) -> bool,
+        operation: &str,
+    ) -> Result<()> {
+        for _ in 0..READBACK_ATTEMPTS {
+            self.refresh().await?;
+            match self.state.find_info(native_id) {
+                Some(info) if predicate(&info) => return Ok(()),
+                None => {
+                    return Err(AgentShellError::Other(
+                        format!(
+                            "wl shared window channel {operation}: target window {native_id} \
+                             disappeared before the requested state was observed"
+                        )
+                        .into(),
+                    ))
+                }
+                Some(_) => tokio::time::sleep(READBACK_INTERVAL).await,
+            }
+        }
+        Err(AgentShellError::Other(
+            format!(
+                "wl shared window channel {operation}: target state not observed on window {native_id}"
+            )
+            .into(),
+        ))
     }
 
     /// 将 ToplevelInfo + handle 转为 WindowInfo。
@@ -638,16 +973,25 @@ impl DesktopComponent for WlrWaylandCompositor {
     }
 
     async fn health(&self) -> ComponentHealth {
-        match (self.bound_count(), self.bindings.foreign_toplevel.as_ref()) {
-            (_, Some(_)) if self.bindings.bind_failures.is_empty() => ComponentHealth::Healthy,
-            (_, Some(_)) => {
-                ComponentHealth::Degraded("wlr protocols partial; portal fallback".into())
-            }
-            (0, None) => {
-                ComponentHealth::Degraded("no wlr protocols; full portal/AT-SPI fallback".into())
-            }
-            _ => ComponentHealth::Degraded("foreign-toplevel unbound; degraded window ops".into()),
+        if let Some(reason) = self.window_channel_failure() {
+            return ComponentHealth::Degraded(reason);
         }
+        if let Some(reason) = &self.seat_failure {
+            return ComponentHealth::Degraded(format!(
+                "shared window channel healthy; focus unavailable: {reason}"
+            ));
+        }
+        if !self.bindings.bind_failures.is_empty() {
+            let failures = self
+                .bindings
+                .bind_failures
+                .iter()
+                .map(|(name, reason)| format!("{name}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return ComponentHealth::Degraded(format!("wlr protocols partial: {failures}"));
+        }
+        ComponentHealth::Healthy
     }
 }
 
@@ -659,19 +1003,28 @@ impl CompositorComponent for WlrWaylandCompositor {
         let ft = self.has_foreign_toplevel();
         BackendCapabilities {
             window_management: ft,
-            workspace_management: self.bindings.ext_workspace.is_some(),
-            monitor_layout: self.bindings.output_management.is_some(),
+            // C-035：共享窗口通道不承接工作区列表/切换与显示器布局；没有
+            // 原生 IPC 承接时这些能力明确不可用，而不是以空集冒充。
+            workspace_management: false,
+            monitor_layout: false,
             window_events: false, // foreign-toplevel 事件已聚合到缓存，但 subscribe() 尚未推送；T3b 归一化落地后改回 true
-            workspace_events: self.bindings.ext_workspace.is_some(),
+            workspace_events: false,
             native_input: self.bindings.virtual_pointer.is_some()
                 && self.bindings.virtual_keyboard.is_some(),
             native_capture: self.bindings.screencopy.is_some(),
-            virtual_desktops: self.bindings.ext_workspace.is_some(),
+            virtual_desktops: false,
             effects_control: false,
         }
     }
 
+    /// 共享协议不提供几何/层叠序/窗口类型/置顶真值（C-010 / C-035）。
+    fn window_list_projection(&self) -> WindowListProjection {
+        WindowListProjection::NONE
+    }
+
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        // C-036：无可用窗口协议时不得把列窗报为成功空结果。
+        self.require_window_channel()?;
         self.refresh().await?;
         let snapshot = self.state.snapshot();
         Ok(snapshot
@@ -682,6 +1035,7 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn get_active_window(&self) -> Result<Option<WindowInfo>> {
+        self.require_window_channel()?;
         self.refresh().await?;
         let snapshot = self.state.snapshot();
         Ok(snapshot
@@ -691,107 +1045,120 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn focus_window(&self, id: &WindowId) -> Result<()> {
+        self.require_window_channel()?;
         self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
-        // activate 需要 seat；绑定默认 seat（纯 core wl_seat）。
-        let qh = self.queue.lock().handle();
-        let seat = self.display_server.default_seat(&qh);
-        if let Some(seat) = seat {
-            handle.activate(&seat);
-        } else {
-            return Err(AgentShellError::BackendUnavailable(
-                "no wl_seat available for activate".into(),
-            ));
-        }
-        if let Err(e) = self.display_server.flush() {
-            tracing::warn!(error = %e, "wlr flush failed after protocol request");
-        }
-        Ok(())
+        let seat = self
+            .seat
+            .as_ref()
+            .ok_or_else(|| AgentShellError::BackendUnavailable(self.seat_unavailable()))?;
+        handle.activate(seat);
+        self.flush_requests();
+        // 聚焦必须观察到激活状态，发送请求本身不算成功（C-035）。
+        self.readback(&id.native_id, |info| info.is_activated(), "focus")
+            .await
     }
 
     async fn move_window(&self, _id: &WindowId, _x: i32, _y: i32) -> Result<()> {
-        // wlr foreign-toplevel 不提供窗口移动能力（无 set_geometry 请求）。
-        // 窗口几何操作属于各 DE 私有协议（如 hyprland_toplevel_export）。
-        Err(AgentShellError::NotImplemented(
-            "wlr foreign-toplevel has no move_window; DE private protocol required".into(),
+        Err(shared_capability_gap(
+            "move_window",
+            "shared window channel has no geometry control",
         ))
     }
 
     async fn resize_window(&self, _id: &WindowId, _w: i32, _h: i32) -> Result<()> {
-        Err(AgentShellError::NotImplemented(
-            "wlr foreign-toplevel has no resize_window; DE private protocol required".into(),
+        Err(shared_capability_gap(
+            "resize_window",
+            "shared window channel has no geometry control",
         ))
     }
 
     async fn minimize_window(&self, id: &WindowId) -> Result<()> {
+        self.require_window_channel()?;
         self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
         handle.set_minimized();
-        if let Err(e) = self.display_server.flush() {
-            tracing::warn!(error = %e, "wlr flush failed after protocol request");
-        }
-        Ok(())
+        self.flush_requests();
+        self.readback(&id.native_id, |info| info.is_minimized(), "minimize")
+            .await
     }
 
     async fn unminimize_window(&self, id: &WindowId) -> Result<()> {
+        self.require_window_channel()?;
         self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
         handle.unset_minimized();
-        if let Err(e) = self.display_server.flush() {
-            tracing::warn!(error = %e, "wlr flush failed after protocol request");
-        }
-        Ok(())
+        self.flush_requests();
+        self.readback(&id.native_id, |info| !info.is_minimized(), "unminimize")
+            .await
     }
 
     async fn maximize_window(&self, id: &WindowId) -> Result<()> {
+        self.require_window_channel()?;
         self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
         handle.set_maximized();
-        if let Err(e) = self.display_server.flush() {
-            tracing::warn!(error = %e, "wlr flush failed after protocol request");
-        }
-        Ok(())
+        self.flush_requests();
+        self.readback(&id.native_id, |info| info.is_maximized(), "maximize")
+            .await
     }
 
     async fn close_window(&self, id: &WindowId) -> Result<()> {
+        self.require_window_channel()?;
         self.refresh().await?;
         let handle = self
             .state
             .find_handle(&id.native_id)
             .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))?;
         handle.close();
-        if let Err(e) = self.display_server.flush() {
-            tracing::warn!(error = %e, "wlr flush failed after protocol request");
+        self.flush_requests();
+        // 关闭以窗口实际消失判成功（C-035）。
+        for _ in 0..READBACK_ATTEMPTS {
+            self.refresh().await?;
+            if self.state.find_info(&id.native_id).is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(READBACK_INTERVAL).await;
         }
-        Ok(())
+        Err(AgentShellError::Other(
+            format!(
+                "wl shared window channel close_window: window {} still present after close",
+                id.native_id
+            )
+            .into(),
+        ))
     }
 
     async fn set_window_geometry(&self, _id: &WindowId, _geo: Rect) -> Result<()> {
-        Err(AgentShellError::NotImplemented(
-            "wlr foreign-toplevel has no set_window_geometry; DE private protocol required".into(),
+        Err(shared_capability_gap(
+            "set_window_geometry",
+            "shared window channel has no geometry control",
         ))
     }
 
     async fn get_window_info(&self, id: &WindowId) -> Result<WindowInfo> {
+        self.require_window_channel()?;
         self.refresh().await?;
-        let snapshot = self.state.snapshot();
-        snapshot
-            .iter()
-            .find(|(_, info)| info.object_id == id.native_id)
-            .map(|(_, info)| Self::to_window_info(info, 0))
-            .ok_or_else(|| AgentShellError::WindowNotFound(id.native_id.clone()))
+        if self.state.find_info(&id.native_id).is_none() {
+            return Err(AgentShellError::WindowNotFound(id.native_id.clone()));
+        }
+        // 共享协议没有可验证的完整详情：能力缺口必须显式报错（C-035 / C-043）。
+        Err(shared_capability_gap(
+            "get_window_info",
+            "shared window channel exposes no geometry/workspace detail",
+        ))
     }
 
     /// foreign-toplevel 原始缓存是否仍含目标。
@@ -808,45 +1175,31 @@ impl CompositorComponent for WlrWaylandCompositor {
     }
 
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
-        self.refresh().await?;
-        let cache = self.state.workspaces.lock();
-        let out: Vec<WorkspaceInfo> = cache
-            .iter()
-            .enumerate()
-            .map(|(i, (id, entry))| WorkspaceInfo {
-                id: WorkspaceId {
-                    native_id: id.clone(),
-                    de_type: DesktopEnvironment::WLRWayland,
-                },
-                name: entry.name.clone(),
-                number: i as u32 + 1,
-                is_active: entry.is_active,
-                monitor_ids: Vec::new(),
-                window_ids: Vec::new(),
-            })
-            .collect();
-        Ok(out)
+        Err(shared_capability_gap(
+            "list_workspaces",
+            "shared window channel has no workspace semantics",
+        ))
     }
 
     async fn activate_workspace(&self, _id: &WorkspaceId) -> Result<()> {
-        // ext-workspace v1 的 activate 请求在 ExtWorkspaceHandleV1 上。
-        // 需要从缓存中找到对应的 handle 并调用 activate。
-        // 当前缓存只存 name/is_active，handle 本身需要额外保存。
-        Err(AgentShellError::NotImplemented(
-            "ext-workspace activate requires handle aggregation (T3b events)".into(),
+        Err(shared_capability_gap(
+            "activate_workspace",
+            "shared window channel has no workspace semantics",
         ))
     }
 
     async fn move_window_to_workspace(&self, _wid: &WindowId, _ws: &WorkspaceId) -> Result<()> {
-        Err(AgentShellError::NotImplemented(
-            "wlr foreign-toplevel has no move_to_workspace; ext-workspace assign (T3b)".into(),
+        Err(shared_capability_gap(
+            "move_window_to_workspace",
+            "shared window channel has no workspace semantics",
         ))
     }
 
     async fn list_monitors(&self) -> Result<Vec<MonitorInfo>> {
-        // output-management 协议事件聚合在 T3b 范围。
-        // 当前返回空列表——调用方据 capabilities().monitor_layout 判断。
-        Ok(Vec::new())
+        Err(shared_capability_gap(
+            "list_monitors",
+            "shared window channel has no monitor layout channel",
+        ))
     }
 
     async fn subscribe(&self) -> Result<Box<dyn EventStream>> {
@@ -895,6 +1248,7 @@ impl EventStream for WlrEventStream {
 mod tests {
     use super::*;
     use std::future::Future;
+    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn connect_fails_cleanly_without_wayland_display() {
@@ -909,6 +1263,23 @@ mod tests {
             matches!(err, AgentShellError::BackendUnavailable(_)),
             "got: {err:?}"
         );
+    }
+
+    #[test]
+    #[cfg(not(feature = "shared-window"))]
+    fn compiled_out_shared_window_reports_rebuild_hint() {
+        block_on(async {
+            let comp = bare_compositor();
+            let err = comp.list_windows().await.unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("rebuild"), "{message}");
+            assert!(message.contains("shared-window"), "{message}");
+            assert!(message.contains("--features shared-window"), "{message}");
+            let ComponentHealth::Degraded(reason) = comp.health().await else {
+                panic!("compiled-out shared window must degrade health");
+            };
+            assert!(reason.contains("shared-window"), "{reason}");
+        });
     }
 
     #[test]
@@ -959,6 +1330,36 @@ mod tests {
     fn wlr_state_find_handle_empty() {
         let state = WlrState::new();
         assert!(state.find_handle("nonexistent").is_none());
+    }
+
+    #[test]
+    fn server_created_protocol_objects_have_dispatch_specializations() {
+        // Wayland 服务端通过事件创建 head/mode/workspace_group/workspace 子对象；
+        // 缺少 event_created_child 特化会在 roundtrip 派发时 panic。
+        let (client, _server) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let conn = Connection::from_socket(client).expect("client connection");
+        let queue = conn.new_event_queue::<WlrState>();
+        let qh = queue.handle();
+        let _ = <WlrState as Dispatch<ZwlrForeignToplevelManagerV1, ()>>::event_created_child(
+            EVT_TOPLEVEL_OPCODE,
+            &qh,
+        );
+        let _ = <WlrState as Dispatch<ZwlrOutputManagerV1, ()>>::event_created_child(
+            OUTPUT_MANAGER_HEAD_OPCODE,
+            &qh,
+        );
+        let _ = <WlrState as Dispatch<ZwlrOutputHeadV1, ()>>::event_created_child(
+            OUTPUT_HEAD_MODE_OPCODE,
+            &qh,
+        );
+        let _ = <WlrState as Dispatch<ExtWorkspaceManagerV1, ()>>::event_created_child(
+            EVT_WORKSPACE_GROUP_OPCODE,
+            &qh,
+        );
+        let _ = <WlrState as Dispatch<ExtWorkspaceManagerV1, ()>>::event_created_child(
+            EVT_WORKSPACE_OPCODE,
+            &qh,
+        );
     }
 
     /// 最小 Wayland 服务端：只回应 `wl_display.sync`（roundtrip 所需），
@@ -1084,7 +1485,13 @@ mod tests {
         block_on(async {
             let comp = bare_compositor();
             let health = comp.health().await;
-            assert!(matches!(health, ComponentHealth::Degraded(_)));
+            let ComponentHealth::Degraded(reason) = health else {
+                panic!("expected degraded health");
+            };
+            assert!(
+                reason.contains("zwlr_foreign_toplevel_manager_v1"),
+                "health must carry concrete protocol root cause: {reason}"
+            );
             assert_eq!(comp.name(), "wlr-wayland-compositor");
             assert_eq!(comp.component_type(), ComponentType::Compositor);
             assert!(comp.is_available());
@@ -1092,23 +1499,38 @@ mod tests {
     }
 
     #[test]
-    fn bare_server_window_queries_are_empty_and_refresh_succeeds() {
+    fn bare_server_window_queries_never_fake_success() {
         block_on(async {
             let comp = bare_compositor();
-            assert!(comp.list_windows().await.expect("refresh ok").is_empty());
-            assert!(comp
-                .get_active_window()
-                .await
-                .expect("refresh ok")
-                .is_none());
-            assert!(comp.list_workspaces().await.expect("refresh ok").is_empty());
-            assert!(comp.list_monitors().await.expect("static empty").is_empty());
+            // C-036：无可用窗口协议时列窗不得报成功空结果。
+            for result in [
+                comp.list_windows().await,
+                comp.get_active_window().await.map(|_| Vec::new()),
+            ] {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(&err, AgentShellError::BackendUnavailable(msg) if msg.contains("zwlr_foreign_toplevel_manager_v1")),
+                    "{err:?}"
+                );
+            }
+            // C-035 / C-043：共享通道不承接工作区与显示器布局，必须报能力缺口。
+            assert!(matches!(
+                comp.list_workspaces().await,
+                Err(AgentShellError::NotImplemented(_))
+            ));
+            assert!(matches!(
+                comp.list_monitors().await,
+                Err(AgentShellError::NotImplemented(_))
+            ));
             let missing = WindowId {
                 native_id: "wl_toplevel@42".into(),
                 de_type: DesktopEnvironment::WLRWayland,
             };
             let err = comp.get_window_info(&missing).await.unwrap_err();
-            assert!(matches!(err, AgentShellError::WindowNotFound(_)), "{err:?}");
+            assert!(
+                matches!(err, AgentShellError::BackendUnavailable(_)),
+                "{err:?}"
+            );
         });
     }
 
@@ -1162,7 +1584,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_server_handle_ops_report_window_not_found() {
+    fn bare_server_handle_ops_report_channel_unavailable() {
         block_on(async {
             let comp = bare_compositor();
             let id = WindowId {
@@ -1177,11 +1599,17 @@ mod tests {
                 comp.close_window(&id).await,
             ] {
                 assert!(
-                    matches!(result, Err(AgentShellError::WindowNotFound(_))),
+                    matches!(result, Err(AgentShellError::BackendUnavailable(_))),
                     "{result:?}"
                 );
             }
         });
+    }
+
+    #[test]
+    fn shared_channel_projection_is_none() {
+        let comp = bare_compositor();
+        assert_eq!(comp.window_list_projection(), WindowListProjection::NONE);
     }
 
     #[test]
@@ -1223,25 +1651,220 @@ mod tests {
         out
     }
 
-    /// 只公布 `zwlr_foreign_toplevel_manager_v1` 的假合成器：绑定时发出一个
-    /// toplevel，收到 handle `close` 请求后发 `closed`。
+    // 服务端对象 SID 必须从 SERVER_ID_LIMIT（0xFF00_0000）起连续分配。
+    const LIFECYCLE_HEAD_ID: u32 = 0xFF00_0000;
+    const LIFECYCLE_MODE_ID: u32 = 0xFF00_0001;
+    const LIFECYCLE_GROUP_ID: u32 = 0xFF00_0002;
+    const LIFECYCLE_WORKSPACE_ID: u32 = 0xFF00_0003;
+
+    /// 观察服务端对象终止后的释放请求：output head/mode 的 release 与
+    /// ext-workspace group 的 destroy。
+    #[derive(Default)]
+    struct LifecycleFakeServer {
+        registry_id: Option<u32>,
+        output_manager_id: Option<u32>,
+        workspace_manager_id: Option<u32>,
+        output_version: u32,
+        terminated: bool,
+    }
+
+    impl LifecycleFakeServer {
+        fn new(output_version: u32) -> Self {
+            Self {
+                output_version,
+                ..Self::default()
+            }
+        }
+
+        fn register_bind(&mut self, body: &[u8]) -> Option<(&'static str, u32, u32)> {
+            let rest = &body[4..];
+            let len = u32::from_le_bytes(rest[0..4].try_into().ok()?) as usize;
+            let iface = std::str::from_utf8(&rest[4..4 + len - 1]).ok()?;
+            let padded = (len + 3) & !3;
+            let version = u32::from_le_bytes(rest[4 + padded..4 + padded + 4].try_into().ok()?);
+            let new_id = u32::from_le_bytes(rest[4 + padded + 4..4 + padded + 8].try_into().ok()?);
+            let name = match iface {
+                "zwlr_output_manager_v1" => {
+                    self.output_manager_id = Some(new_id);
+                    "zwlr_output_manager_v1"
+                }
+                "ext_workspace_manager_v1" => {
+                    self.workspace_manager_id = Some(new_id);
+                    "ext_workspace_manager_v1"
+                }
+                _ => "other",
+            };
+            Some((name, version, new_id))
+        }
+
+        fn handle(&mut self, object: u32, opcode: u16, body: &[u8], out: &mut Vec<u8>) {
+            if object == 1 && opcode == 1 {
+                let registry = u32::from_le_bytes(body[0..4].try_into().expect("registry id"));
+                self.registry_id = Some(registry);
+                for (name, iface, version) in [
+                    (1u32, "zwlr_output_manager_v1", self.output_version),
+                    (2, "ext_workspace_manager_v1", 1),
+                ] {
+                    let mut global = Vec::new();
+                    global.extend_from_slice(&name.to_le_bytes());
+                    global.extend_from_slice(&wl_string(iface));
+                    global.extend_from_slice(&version.to_le_bytes());
+                    out.extend_from_slice(&wl_msg(registry, 0, &global));
+                }
+            } else if Some(object) == self.registry_id && opcode == 0 {
+                let _ = self.register_bind(body);
+            } else if object == 1 && opcode == 0 {
+                let callback = u32::from_le_bytes(body[0..4].try_into().expect("callback id"));
+                if !self.terminated {
+                    if let (Some(output_manager), Some(workspace_manager)) =
+                        (self.output_manager_id, self.workspace_manager_id)
+                    {
+                        out.extend_from_slice(&wl_msg(
+                            output_manager,
+                            0,
+                            &LIFECYCLE_HEAD_ID.to_le_bytes(),
+                        ));
+                        out.extend_from_slice(&wl_msg(
+                            LIFECYCLE_HEAD_ID,
+                            3,
+                            &LIFECYCLE_MODE_ID.to_le_bytes(),
+                        ));
+                        out.extend_from_slice(&wl_msg(LIFECYCLE_MODE_ID, 3, &[]));
+                        out.extend_from_slice(&wl_msg(LIFECYCLE_HEAD_ID, 9, &[]));
+                        out.extend_from_slice(&wl_msg(
+                            workspace_manager,
+                            0,
+                            &LIFECYCLE_GROUP_ID.to_le_bytes(),
+                        ));
+                        out.extend_from_slice(&wl_msg(
+                            workspace_manager,
+                            1,
+                            &LIFECYCLE_WORKSPACE_ID.to_le_bytes(),
+                        ));
+                        out.extend_from_slice(&wl_msg(LIFECYCLE_GROUP_ID, 5, &[]));
+                        self.terminated = true;
+                    }
+                }
+                out.extend_from_slice(&wl_msg(callback, 0, &1u32.to_le_bytes()));
+                out.extend_from_slice(&wl_msg(1, 1, &callback.to_le_bytes()));
+            }
+        }
+    }
+
+    fn lifecycle_compositor(
+        output_version: u32,
+    ) -> (WlrWaylandCompositor, Arc<StdMutex<Vec<(u32, u16)>>>) {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let observed = Arc::new(StdMutex::new(Vec::new()));
+        let server_observed = Arc::clone(&observed);
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone"));
+            let mut writer = server;
+            let mut state = LifecycleFakeServer::new(output_version);
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("word"));
+                let size = (word >> 16) as usize;
+                let opcode = (word & 0xffff) as u16;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                if [LIFECYCLE_HEAD_ID, LIFECYCLE_MODE_ID, LIFECYCLE_GROUP_ID].contains(&object) {
+                    server_observed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((object, opcode));
+                }
+                let mut out = Vec::new();
+                state.handle(object, opcode, &body, &mut out);
+                if !out.is_empty() && writer.write_all(&out).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+        });
+        let conn = wayland_client::Connection::from_socket(client).expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+        let comp = WlrWaylandCompositor::connect_with(ds).expect("assemble lifecycle");
+        (comp, observed)
+    }
+
+    #[test]
+    fn output_management_releases_finished_head_and_mode_from_v3() {
+        for version in [3, 4] {
+            let (_comp, observed) = lifecycle_compositor(version);
+            let requests = observed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert!(
+                requests.contains(&(LIFECYCLE_HEAD_ID, 0)),
+                "head finished must release at v{version}: {requests:?}"
+            );
+            assert!(
+                requests.contains(&(LIFECYCLE_MODE_ID, 0)),
+                "mode finished must release at v{version}: {requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_management_low_versions_drop_finished_without_illegal_release() {
+        for version in [1, 2] {
+            let (_comp, observed) = lifecycle_compositor(version);
+            let requests = observed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            assert!(
+                !requests.contains(&(LIFECYCLE_HEAD_ID, 0)),
+                "head release does not exist at v{version}: {requests:?}"
+            );
+            assert!(
+                !requests.contains(&(LIFECYCLE_MODE_ID, 0)),
+                "mode release does not exist at v{version}: {requests:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ext_workspace_removed_group_is_destroyed() {
+        let (_comp, observed) = lifecycle_compositor(4);
+        let requests = observed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            requests.contains(&(LIFECYCLE_GROUP_ID, 1)),
+            "removed group must destroy handle: {requests:?}"
+        );
+    }
+
+    /// 只公布 `zwlr_foreign_toplevel_manager_v1`（可选 `wl_seat`）的假合成器：
+    /// 绑定时发出一个 toplevel，按请求回显 state 事件并响应 close。
     struct ToplevelFakeServer {
         registry_id: Option<u32>,
         manager_id: Option<u32>,
+        advertise_seat: bool,
         handle_id: u32,
         announced: bool,
         closed_sent: bool,
+        state_bits: Vec<u8>,
     }
 
     impl ToplevelFakeServer {
-        fn new() -> Self {
+        fn new(advertise_seat: bool) -> Self {
             Self {
                 registry_id: None,
                 manager_id: None,
+                advertise_seat,
                 handle_id: 0xFF00_0000,
                 announced: false,
                 closed_sent: false,
+                state_bits: Vec::new(),
             }
+        }
+
+        fn emit_state(&mut self, out: &mut Vec<u8>) {
+            out.extend_from_slice(&wl_msg(self.handle_id, 4, &wl_array(&self.state_bits)));
+            out.extend_from_slice(&wl_msg(self.handle_id, 5, &[]));
         }
 
         fn handle(&mut self, object: u32, opcode: u16, body: &[u8], out: &mut Vec<u8>) {
@@ -1285,6 +1908,13 @@ mod tests {
                         global.extend_from_slice(&wl_string("zwlr_foreign_toplevel_manager_v1"));
                         global.extend_from_slice(&3u32.to_le_bytes());
                         out.extend_from_slice(&wl_msg(registry, 0, &global));
+                        if self.advertise_seat {
+                            let mut seat = Vec::new();
+                            seat.extend_from_slice(&2u32.to_le_bytes());
+                            seat.extend_from_slice(&wl_string("wl_seat"));
+                            seat.extend_from_slice(&9u32.to_le_bytes());
+                            out.extend_from_slice(&wl_msg(registry, 0, &seat));
+                        }
                     }
                     _ => {}
                 }
@@ -1302,10 +1932,40 @@ mod tests {
                 if iface == "zwlr_foreign_toplevel_manager_v1" {
                     self.manager_id = Some(new_id);
                 }
-            } else if object == self.handle_id && opcode == 5 && !self.closed_sent {
-                // handle.close → closed
-                out.extend_from_slice(&wl_msg(self.handle_id, 6, &[]));
-                self.closed_sent = true;
+            } else if object == self.handle_id && !self.closed_sent {
+                match opcode {
+                    // set_maximized / unset_maximized / set_minimized / unset_minimized / activate
+                    0 => {
+                        if !self.state_bits.contains(&0) {
+                            self.state_bits.push(0);
+                        }
+                        self.emit_state(out);
+                    }
+                    1 => {
+                        self.state_bits.retain(|b| *b != 0);
+                        self.emit_state(out);
+                    }
+                    2 => {
+                        if !self.state_bits.contains(&1) {
+                            self.state_bits.push(1);
+                        }
+                        self.emit_state(out);
+                    }
+                    3 => {
+                        self.state_bits.retain(|b| *b != 1);
+                        self.emit_state(out);
+                    }
+                    4 => {
+                        self.state_bits = vec![2];
+                        self.emit_state(out);
+                    }
+                    // handle.close → closed
+                    5 => {
+                        out.extend_from_slice(&wl_msg(self.handle_id, 6, &[]));
+                        self.closed_sent = true;
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1331,6 +1991,12 @@ mod tests {
     }
 
     fn spawn_fake_toplevel_server() -> (std::os::unix::net::UnixStream, Arc<FakeToplevelControl>) {
+        spawn_fake_toplevel_server_with(false)
+    }
+
+    fn spawn_fake_toplevel_server_with(
+        advertise_seat: bool,
+    ) -> (std::os::unix::net::UnixStream, Arc<FakeToplevelControl>) {
         use std::io::{Read as _, Write as _};
         let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         let control = Arc::new(FakeToplevelControl::default());
@@ -1338,7 +2004,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(server.try_clone().expect("clone"));
             let mut writer = server;
-            let mut state = ToplevelFakeServer::new();
+            let mut state = ToplevelFakeServer::new(advertise_seat);
             loop {
                 let mut header = [0u8; 8];
                 if reader.read_exact(&mut header).is_err() {
@@ -1382,7 +2048,13 @@ mod tests {
     }
 
     fn toplevel_compositor() -> (WlrWaylandCompositor, Arc<FakeToplevelControl>) {
-        let (socket, control) = spawn_fake_toplevel_server();
+        toplevel_compositor_with(false)
+    }
+
+    fn toplevel_compositor_with(
+        advertise_seat: bool,
+    ) -> (WlrWaylandCompositor, Arc<FakeToplevelControl>) {
+        let (socket, control) = spawn_fake_toplevel_server_with(advertise_seat);
         let conn = wayland_client::Connection::from_socket(socket).expect("client connection");
         let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
         let comp = WlrWaylandCompositor::connect_with(ds).expect("assemble compositor");
@@ -1394,6 +2066,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "shared-window")]
     fn bound_foreign_toplevel_presence_tracks_close_list_and_info() {
         block_on(async {
             let (comp, _control) = toplevel_compositor();
@@ -1426,6 +2099,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "shared-window")]
     fn unbound_foreign_toplevel_presence_is_unknown_and_read_failure_errors() {
         block_on(async {
             let comp = bare_compositor();
@@ -1450,7 +2124,92 @@ mod tests {
         });
     }
 
+    #[test]
+    #[cfg(feature = "shared-window")]
+    fn shared_channel_without_seat_still_lists_but_focus_reports_seat() {
+        block_on(async {
+            // 假服务端未公告 wl_seat：列表照常可用，聚焦明确报告 seat 不可用（C-035/C-036）。
+            let (comp, _control) = toplevel_compositor();
+            let windows = comp
+                .list_windows()
+                .await
+                .expect("list must work without seat");
+            assert_eq!(windows.len(), 1, "{windows:?}");
+            assert!(!comp.seat_available(), "fake server advertises no seat");
+            let err = comp.focus_window(&windows[0].id).await.unwrap_err();
+            assert!(
+                matches!(&err, AgentShellError::BackendUnavailable(msg) if msg.contains("wl_seat")),
+                "focus must report missing seat: {err:?}"
+            );
+            let ComponentHealth::Degraded(reason) = comp.health().await else {
+                panic!("missing seat must degrade health");
+            };
+            assert!(reason.contains("wl_seat"), "health root cause: {reason}");
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shared-window")]
+    fn shared_channel_focus_observes_activation() {
+        block_on(async {
+            let (comp, _control) = toplevel_compositor_with(true);
+            assert!(comp.seat_available(), "fake server advertises wl_seat");
+            let windows = comp.list_windows().await.expect("list");
+            let target = windows[0].id.clone();
+            assert!(
+                comp.get_active_window().await.expect("active").is_none(),
+                "none activated before focus"
+            );
+
+            comp.focus_window(&target)
+                .await
+                .expect("focus with readback");
+            let active = comp
+                .get_active_window()
+                .await
+                .expect("active after focus")
+                .expect("focus must be observable as activation");
+            assert_eq!(active.id, target);
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shared-window")]
+    fn shared_channel_minimize_restore_and_close_observe_state() {
+        block_on(async {
+            let (comp, _control) = toplevel_compositor_with(true);
+            let windows = comp.list_windows().await.expect("list");
+            let target = windows[0].id.clone();
+
+            comp.minimize_window(&target).await.expect("minimize");
+            let windows = comp.list_windows().await.expect("list after minimize");
+            assert!(
+                windows[0].states.contains(&WindowState::Minimized),
+                "minimize must be observed in state: {:?}",
+                windows[0].states
+            );
+
+            comp.unminimize_window(&target).await.expect("restore");
+            let windows = comp.list_windows().await.expect("list after restore");
+            assert!(
+                !windows[0].states.contains(&WindowState::Minimized),
+                "restore must be observed in state: {:?}",
+                windows[0].states
+            );
+
+            comp.close_window(&target).await.expect("close");
+            assert!(
+                comp.list_windows()
+                    .await
+                    .expect("list after close")
+                    .is_empty(),
+                "close must be confirmed by window vanishing"
+            );
+        });
+    }
+
     #[tokio::test]
+    #[cfg(feature = "shared-window")]
     async fn paused_foreign_toplevel_presence_does_not_block_worker_and_recovers() {
         use std::future::Future as _;
         use std::task::{Context, Wake, Waker};
@@ -1508,6 +2267,7 @@ mod tests {
     /// 只放行固定数量在途任务，槽位由阻塞任务自身持有到返回；其余请求立即
     /// 拒绝而不是排队。恢复后旧任务结束并释放槽位，冷查询必须继续成功。
     #[tokio::test]
+    #[cfg(feature = "shared-window")]
     async fn repeated_wlr_query_timeouts_bound_in_flight_work_and_recover() {
         use std::time::{Duration, Instant};
 

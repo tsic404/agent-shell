@@ -42,7 +42,7 @@ pub enum IpcCommand {
 impl IpcCommand {
     fn as_u32(self) -> u32 {
         match self {
-            Self::GetVersion => 0,
+            Self::GetVersion => 7,
             Self::GetWorkspaces => 1,
             Self::GetOutputs => 3,
             Self::GetTree => 4,
@@ -87,13 +87,29 @@ impl SwayIpc {
     pub async fn roundtrip(&self, cmd: IpcCommand, payload: &str) -> Result<serde_json::Value> {
         let mut stream = self.connect().await?;
         write_message(&mut stream, cmd, payload).await?;
-        let (_reply_type, body) = read_message(&mut stream).await?;
-        serde_json::from_str(&body).map_err(|e| {
+        let (reply_type, body) = read_message(&mut stream).await?;
+        let expected_reply_type = cmd.as_u32();
+        if reply_type != expected_reply_type {
+            return Err(AgentShellError::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "sway ipc: {cmd:?} reply type {reply_type} does not match expected {expected_reply_type}"
+                ),
+            ))));
+        }
+        let value: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
             AgentShellError::Other(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("sway ipc: invalid JSON reply: {e}"),
             )))
-        })
+        })?;
+        if cmd == IpcCommand::GetVersion && version_label(&value).is_none() {
+            return Err(AgentShellError::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("sway ipc: GET_VERSION reply is not a version object: {body}"),
+            ))));
+        }
+        Ok(value)
     }
 
     /// 发送 RUN_COMMAND 并校验每条命令的成功标记。
@@ -138,6 +154,34 @@ impl SwayIpc {
                 self.socket_path.display()
             ))
         })
+    }
+}
+
+/// Sway/i3 GET_VERSION 回执是包含 `human_readable` 或数字 `major` 的对象；
+/// 命令回执数组或其他任意 JSON 不能被当作就绪版本。
+pub(crate) fn version_label(reply: &serde_json::Value) -> Option<String> {
+    let object = reply.as_object()?;
+    if let Some(label) = object
+        .get("human_readable")
+        .and_then(serde_json::Value::as_str)
+    {
+        let label = label.trim();
+        if !label.is_empty() {
+            return Some(label.to_string());
+        }
+    }
+    let major = object.get("major")?;
+    let major = match major {
+        serde_json::Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let minor = object.get("minor").and_then(serde_json::Value::as_u64);
+    let patch = object.get("patch").and_then(serde_json::Value::as_u64);
+    match (minor, patch) {
+        (Some(minor), Some(patch)) => Some(format!("{major}.{minor}.{patch}")),
+        (Some(minor), None) => Some(format!("{major}.{minor}")),
+        _ => Some(major),
     }
 }
 
@@ -205,9 +249,9 @@ mod tests {
 
     #[test]
     fn request_type_values_match_i3_spec() {
-        // sway-ipc(7)：GET_VERSION=0 GET_WORKSPACES=1 GET_OUTPUTS=3
+        // sway-ipc(7)：GET_VERSION=7 GET_WORKSPACES=1 GET_OUTPUTS=3
         // GET_TREE=4 RUN_COMMAND=0 SUBSCRIBE=100。
-        assert_eq!(IpcCommand::GetVersion.as_u32(), 0);
+        assert_eq!(IpcCommand::GetVersion.as_u32(), 7);
         assert_eq!(IpcCommand::GetWorkspaces.as_u32(), 1);
         assert_eq!(IpcCommand::GetOutputs.as_u32(), 3);
         assert_eq!(IpcCommand::GetTree.as_u32(), 4);
@@ -231,19 +275,19 @@ mod tests {
         server_side.read_exact(&mut payload).await.expect("payload");
         assert_eq!(payload, b"{\"\":1}");
 
-        // 回包：魔数 + 长度 + 类型(REPLY_GET_VERSION=0) + 体。
-        let body = br#"{"major":1}"#;
+        // 回包：魔数 + 长度 + 类型(REPLY_GET_VERSION=7) + 体。
+        let body = br#"{"human_readable":"1.9","major":1,"minor":9,"patch":0}"#;
         let mut reply = Vec::new();
         reply.extend_from_slice(MAGIC);
         reply.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        reply.extend_from_slice(&0u32.to_le_bytes());
+        reply.extend_from_slice(&7u32.to_le_bytes());
         reply.extend_from_slice(body);
         server_side.write_all(&reply).await.expect("reply");
         drop(server_side);
 
         let (rtype, text) = read_message(&mut client_side).await.expect("read");
-        assert_eq!(rtype, 0);
-        assert_eq!(text, "{\"major\":1}");
+        assert_eq!(rtype, 7);
+        assert_eq!(text, String::from_utf8_lossy(body));
     }
 
     #[tokio::test]
@@ -284,8 +328,8 @@ mod tests {
         }
     }
 
-    /// 单次请求的假 sway 服务端：收一条报文，按 `reply` 回一条 REPLY。
-    async fn one_shot_server(reply: &'static str) -> std::path::PathBuf {
+    /// 单次请求的假 sway 服务端：收一条报文，按 `reply` 回一条对应类型 REPLY。
+    async fn one_shot_server(cmd: IpcCommand, reply: &'static str) -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -297,16 +341,143 @@ mod tests {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let _ = read_message(&mut stream).await.expect("request frame");
-            write_message(&mut stream, IpcCommand::GetVersion, reply)
+            write_message(&mut stream, cmd, reply)
                 .await
                 .expect("write reply");
         });
         path
     }
 
+    async fn write_reply(stream: &mut UnixStream, reply_type: u32, body: &str) {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&reply_type.to_le_bytes());
+        frame.extend_from_slice(body.as_bytes());
+        stream.write_all(&frame).await.expect("write reply");
+        stream.flush().await.expect("flush reply");
+    }
+
+    async fn recording_server(
+        reply_type: u32,
+        reply: &'static str,
+    ) -> (
+        std::path::PathBuf,
+        tokio::sync::oneshot::Receiver<(u32, String)>,
+    ) {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "agent-shell-sway-record-{}-{seq}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind fake ipc socket");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let (request_type, request_body) = read_message(&mut stream).await.expect("request");
+            let _ = tx.send((request_type, request_body));
+            write_reply(&mut stream, reply_type, reply).await;
+        });
+        (path, rx)
+    }
+
+    #[tokio::test]
+    async fn version_probe_uses_wire_type_7_and_parses_real_version_reply() {
+        let (path, request) = recording_server(
+            7,
+            r#"{"human_readable":"1.9","major":1,"minor":9,"patch":0,"loaded_config_file_name":"/tmp/sway.config"}"#,
+        )
+        .await;
+        let value = SwayIpc::with_socket_path(&path)
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect("valid version reply");
+        let (request_type, request_body) = request.await.expect("request metadata");
+        assert_eq!(
+            request_type, 7,
+            "GET_VERSION must use wire type 7, not command type 0"
+        );
+        assert_eq!(request_body, "");
+        assert_eq!(version_label(&value).as_deref(), Some("1.9"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn version_probe_rejects_command_result_reply() {
+        let (path, request) = recording_server(0, r#"[{"success":true}]"#).await;
+        let err = SwayIpc::with_socket_path(&path)
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect_err("command result array must not satisfy GET_VERSION");
+        let message = err.to_string();
+        assert!(
+            message.contains("reply type 0") && message.contains("expected 7"),
+            "error must name the wire type mismatch: {message}"
+        );
+        let (request_type, _) = request.await.expect("request metadata");
+        assert_eq!(request_type, 7);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn version_probe_rejects_version_payload_with_command_reply_type() {
+        let (path, _request) = recording_server(
+            0,
+            r#"{"human_readable":"1.9","major":1,"minor":9,"patch":0}"#,
+        )
+        .await;
+        let err = SwayIpc::with_socket_path(&path)
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect_err("version-shaped object on command reply type must be rejected");
+        assert!(
+            err.to_string().contains("reply type 0") && err.to_string().contains("expected 7"),
+            "error must be the reply type check: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn version_probe_rejects_non_version_payload_with_version_reply_type() {
+        let (path, _request) = recording_server(7, r#"[{"success":true}]"#).await;
+        let err = SwayIpc::with_socket_path(&path)
+            .roundtrip(IpcCommand::GetVersion, "")
+            .await
+            .expect_err("non-version payload must be rejected");
+        assert!(
+            err.to_string().contains("not a version object"),
+            "error must name the invalid version payload: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn version_label_requires_real_version_fields() {
+        assert_eq!(version_label(&serde_json::json!([{"success": true}])), None);
+        assert_eq!(version_label(&serde_json::json!({})), None);
+        assert_eq!(
+            version_label(&serde_json::json!({"human_readable": ""})),
+            None
+        );
+        assert_eq!(
+            version_label(&serde_json::json!({"human_readable": "1.9", "major": 1})).as_deref(),
+            Some("1.9")
+        );
+        assert_eq!(
+            version_label(&serde_json::json!({"major": 1, "minor": 9, "patch": 2})).as_deref(),
+            Some("1.9.2")
+        );
+    }
+
     #[tokio::test]
     async fn roundtrip_parses_json_reply() {
-        let path = one_shot_server(r#"{"major": 1, "minor": 9}"#).await;
+        let path = one_shot_server(
+            IpcCommand::GetVersion,
+            r#"{"human_readable":"1.9","major":1,"minor":9,"patch":0}"#,
+        )
+        .await;
         let ipc = SwayIpc::with_socket_path(&path);
         let value = ipc
             .roundtrip(IpcCommand::GetVersion, "")
@@ -318,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn roundtrip_invalid_json_is_other_error() {
-        let path = one_shot_server("not-json").await;
+        let path = one_shot_server(IpcCommand::GetVersion, "not-json").await;
         let ipc = SwayIpc::with_socket_path(&path);
         let err = ipc
             .roundtrip(IpcCommand::GetVersion, "")
@@ -351,7 +522,11 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_surfaces_sway_failure_text() {
-        let path = one_shot_server(r#"[{"success": false, "error": "No matching node."}]"#).await;
+        let path = one_shot_server(
+            IpcCommand::RunCommand,
+            r#"[{"success": false, "error": "No matching node."}]"#,
+        )
+        .await;
         let ipc = SwayIpc::with_socket_path(&path);
         let err = ipc
             .run_command("[con_id=\"7\"] focus")
@@ -365,14 +540,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_command_accepts_empty_and_non_array_replies() {
-        let empty = one_shot_server("[]").await;
+        let empty = one_shot_server(IpcCommand::RunCommand, "[]").await;
         SwayIpc::with_socket_path(&empty)
             .run_command("nop")
             .await
             .expect("empty array is success");
         let _ = std::fs::remove_file(&empty);
 
-        let null = one_shot_server("null").await;
+        let null = one_shot_server(IpcCommand::RunCommand, "null").await;
         SwayIpc::with_socket_path(&null)
             .run_command("nop")
             .await
@@ -382,7 +557,11 @@ mod tests {
 
     #[tokio::test]
     async fn ping_reports_nonnegative_elapsed_ms() {
-        let path = one_shot_server(r#"{"major": 1}"#).await;
+        let path = one_shot_server(
+            IpcCommand::GetVersion,
+            r#"{"human_readable":"1.9","major":1,"minor":9,"patch":0}"#,
+        )
+        .await;
         let ms = SwayIpc::with_socket_path(&path)
             .ping_ms()
             .await

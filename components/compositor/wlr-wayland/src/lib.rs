@@ -8,5 +8,8 @@
 pub mod compositor;
 pub mod wlr_protocols;
 
-pub use compositor::{WlrState, WlrWaylandCompositor};
+pub use compositor::{
+    shared_window_compiled, WlrState, WlrWaylandCompositor, SHARED_WINDOW_FEATURE,
+    SHARED_WINDOW_INTERFACE,
+};
 pub use wlr_protocols::{protocol_versions, WlrBindings};

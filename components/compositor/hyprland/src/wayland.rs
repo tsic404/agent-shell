@@ -9,7 +9,10 @@
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
+use std::time::Instant;
+
 use agent_shell_core::error::Result;
+use agent_shell_core::wayland_session;
 use agent_shell_displayserver_wayland::WaylandDisplayServer;
 
 use crate::protocol_gen::client::hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1;
@@ -93,6 +96,11 @@ impl HyprlandBindings {
     /// 由 [`super::HyprlandCompositor::connect`] 调用；wlr 标准协议由基类
     /// `WlrWaylandCompositor::connect_with` 先行绑定，本函数只叠加私有层。
     pub fn probe(wl: &WaylandDisplayServer) -> Result<Self> {
+        Self::probe_until(wl, Instant::now() + wayland_session::ASSEMBLY_BUDGET)
+    }
+
+    /// 在截止时间内探测私有协议；服务端静默时由核心关闭 socket 并回收 worker。
+    pub fn probe_until(wl: &WaylandDisplayServer, deadline: Instant) -> Result<Self> {
         let globals = wl.globals();
         let mut queue = wl.connection().new_event_queue::<HyprlandState>();
         let qh = &queue.handle();
@@ -133,11 +141,33 @@ impl HyprlandBindings {
         );
 
         // 冲刷初始 bind 序列并等待 compositor 确认（错误对象在此浮现）。
-        queue.roundtrip(&mut HyprlandState).map_err(|e| {
-            agent_shell_core::error::AgentShellError::BackendUnavailable(format!(
-                "hyprland roundtrip: {e}"
-            ))
-        })?;
+        let budget_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        let connection = wl.connection().clone();
+        let roundtrip = wayland_session::run_blocking_within(&connection, deadline, move || {
+            queue.roundtrip(&mut HyprlandState).map_err(|e| {
+                agent_shell_core::error::AgentShellError::BackendUnavailable(format!(
+                    "hyprland roundtrip: {e}"
+                ))
+            })?;
+            Ok(queue)
+        });
+        let queue = match roundtrip {
+            Some(Ok(queue)) => queue,
+            Some(Err(error)) => {
+                wayland_session::forget_session(&connection);
+                return Err(error);
+            }
+            None => {
+                wayland_session::forget_session(&connection);
+                return Err(
+                    agent_shell_core::error::AgentShellError::BackendUnavailable(format!(
+                        "hyprland roundtrip timed out after {budget_ms}ms"
+                    )),
+                );
+            }
+        };
 
         bindings.queue = std::sync::Mutex::new(Some(queue));
         Ok(bindings)
