@@ -18,6 +18,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use super::dispatcher::InputService;
+use super::keymap::LETTER_EVDEV;
 
 /// XTest 注入后端：持有独立 X11 连接。
 pub struct XTestInput {
@@ -269,7 +270,8 @@ fn char_keycode(c: char) -> Option<(u8, bool)> {
     };
     let lower = folded.to_ascii_lowercase();
     let code: u8 = match lower {
-        'a'..='z' => 38 + (lower as u8 - b'a'), // a=38..z=48
+        // X11 键码 = evdev + 8；字母按物理键位编号，不能按字母顺序递增。
+        'a'..='z' => (LETTER_EVDEV[(lower as u8 - b'a') as usize] + 8) as u8,
         '1'..='9' => 10 + (lower as u8 - b'1'), // 1=10..9=18
         '0' => 19,
         ' ' => 65,
@@ -397,6 +399,9 @@ mod tests {
         assert_eq!(named_keycode(KeyName::Return), Some(36));
         assert_eq!(named_keycode(KeyName::Escape), Some(9));
         assert_eq!(char_keycode('a'), Some((38, false)));
+        assert_eq!(char_keycode('b'), Some((56, false)));
+        assert_eq!(char_keycode('c'), Some((54, false)));
+        assert_eq!(char_keycode('z'), Some((52, false)));
         assert_eq!(char_keycode('A'), Some((38, true)));
         assert_eq!(char_keycode('1'), Some((10, false)));
         assert_eq!(char_keycode('!'), Some((10, true)));
@@ -812,6 +817,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn type_text_emits_us_keycodes_for_every_letter() {
+        let server = FakeXServer::start(true, false);
+        let xt = server.connect().expect("fake X");
+        xt.type_text("abcdefghijklmnopqrstuvwxyz", 0)
+            .await
+            .expect("type lowercase alphabet");
+        let keycodes = [
+            38, 56, 54, 40, 26, 41, 42, 43, 31, 44, 45, 46, 58, 57, 32, 33, 24, 27, 39, 28, 30, 55,
+            25, 53, 29, 52,
+        ];
+        let mut expected = Vec::with_capacity(keycodes.len() * 2);
+        for code in keycodes {
+            expected.push(XEvent::Key(code, true));
+            expected.push(XEvent::Key(code, false));
+        }
+        assert_eq!(
+            wait_x_events(&server.events, expected.len()).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
     async fn mouse_move_and_clicks_map_to_xtest_events() {
         let server = FakeXServer::start(true, false);
         let xt = server.connect().expect("fake X");
@@ -981,13 +1008,41 @@ mod tests {
     /// 键码与 shift 需求，不可键入字符返回 None（文本路径据此明确报错）。
     #[test]
     fn char_keycode_maps_letters_digits_punctuation_and_shift_symbols() {
-        // 小写 a..z 连续键码；大写复用同一键码并要求 shift。
-        for (i, c) in ('a'..='z').enumerate() {
-            let code = 38 + i as u8;
-            assert_eq!(char_keycode(c), Some((code, false)), "{c}");
+        // 字母按 US 键盘物理键位映射到 evdev+8 键码（a=38、b=56、c=54），
+        // 不是字母表顺序递增；大写复用同一键码并要求 shift。
+        let letters: &[(char, u8)] = &[
+            ('a', 38),
+            ('b', 56),
+            ('c', 54),
+            ('d', 40),
+            ('e', 26),
+            ('f', 41),
+            ('g', 42),
+            ('h', 43),
+            ('i', 31),
+            ('j', 44),
+            ('k', 45),
+            ('l', 46),
+            ('m', 58),
+            ('n', 57),
+            ('o', 32),
+            ('p', 33),
+            ('q', 24),
+            ('r', 27),
+            ('s', 39),
+            ('t', 28),
+            ('u', 30),
+            ('v', 55),
+            ('w', 25),
+            ('x', 53),
+            ('y', 29),
+            ('z', 52),
+        ];
+        for (c, code) in letters {
+            assert_eq!(char_keycode(*c), Some((*code, false)), "{c}");
             assert_eq!(
                 char_keycode(c.to_ascii_uppercase()),
-                Some((code, true)),
+                Some((*code, true)),
                 "{c}"
             );
         }

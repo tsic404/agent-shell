@@ -1,8 +1,8 @@
 //! 键码映射：core 类型 → evdev 键码（linux/input-event-codes.h）。
 //!
 //! ydotool 与 libei/EIS 共用 evdev 空间；XTest 后端使用 Xorg 默认 keymap
-//! （evdev+8），自行维护映射。US QWERTY 近似——完整 keysym/keycode 解析
-//! 需要 xkbcommon，后续任务接入。
+//! （evdev+8），字母键位复用 [`LETTER_EVDEV`]。US QWERTY 近似——完整
+//! keysym/keycode 解析需要 xkbcommon，后续任务接入。
 
 use agent_shell_core::types::{Key, KeyCombo, KeyName, MouseButton};
 
