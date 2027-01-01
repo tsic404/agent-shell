@@ -17,6 +17,7 @@ pub mod security;
 pub mod services;
 pub mod time;
 pub mod types;
+pub mod wayland_session;
 
 pub use component::{
     A11yComponent, AppearanceComponent, AudioServerComponent, BackendCapabilities,

@@ -28,7 +28,7 @@ impl DetectionReport {
     ///
     /// 会话口径经注入上下文判定，与 `report.de` 的信号源一致，doctor 可测。
     fn summary_with(&self, ctx: &dyn DetectionContext) -> String {
-        let session = if ctx.env("WAYLAND_DISPLAY").is_some() {
+        let session = if ctx.wayland_endpoint() {
             "Wayland"
         } else if ctx.env("DISPLAY").is_some() {
             "X11"
@@ -48,6 +48,12 @@ trait DetectionContext {
     /// X11 窗口管理器身份；None = 探测不到（xprop 缺失或无 EWMH 窗口管理器）。
     fn x11_wm(&self) -> Option<DesktopEnvironment>;
     fn is_tty(&self) -> bool;
+    /// 当前 Wayland 会话是否公告 C-036 共享窗口协议。
+    fn wl_shared_window_protocol(&self) -> bool;
+    /// 当前会话是否有 Wayland 显示端点（含继承的 `WAYLAND_SOCKET`）。
+    fn wayland_endpoint(&self) -> bool {
+        self.env("WAYLAND_DISPLAY").is_some() || self.env("WAYLAND_SOCKET").is_some()
+    }
 }
 
 /// 真实进程环境的检测上下文。
@@ -81,7 +87,25 @@ impl DetectionContext for SystemContext {
     fn is_tty(&self) -> bool {
         is_tty_session()
     }
+
+    fn wl_shared_window_protocol(&self) -> bool {
+        if !self.wayland_endpoint() {
+            return false;
+        }
+        crate::wayland_session::shared_window_protocol()
+    }
+
+    fn wayland_endpoint(&self) -> bool {
+        if env::var_os("WAYLAND_SOCKET").is_some() {
+            crate::wayland_session::mark_inherited_socket_seen();
+            return true;
+        }
+        self.env("WAYLAND_DISPLAY").is_some() || crate::wayland_session::inherited_socket_seen()
+    }
 }
+
+/// 共享窗口协议接口名（C-036）。
+const SHARED_WINDOW_PROTOCOL: &str = crate::wayland_session::SHARED_WINDOW_PROTOCOL;
 
 /// 检测桌面环境（设计 §16.1 判定顺序原样落地）。
 pub fn detect_desktop_environment() -> DesktopEnvironment {
@@ -119,7 +143,7 @@ fn detect_report(ctx: &dyn DetectionContext) -> DetectionReport {
     //    session bus 可达才探测——TTY/CI 无 user bus 时零子进程，避免无效
     //    fork+exec（busctl --user 经 $DBUS_SESSION_BUS_ADDRESS /
     //    $XDG_RUNTIME_DIR/bus 解析）。
-    let is_native_x11 = ctx.env("DISPLAY").is_some() && ctx.env("WAYLAND_DISPLAY").is_none();
+    let is_native_x11 = ctx.env("DISPLAY").is_some() && !ctx.wayland_endpoint();
     // WM 身份只探测一次：矛盾的总线命中被拒后，X11 分支复用同一结果。
     let mut wm_identity: Option<Option<DesktopEnvironment>> = None;
     if ctx.session_bus_reachable() {
@@ -134,8 +158,19 @@ fn detect_report(ctx: &dyn DetectionContext) -> DetectionReport {
         }
     }
 
-    // 4. X11 会话：检查 DISPLAY + WM
-    if ctx.env("DISPLAY").is_some() {
+    // 4. 通用 wlroots（C-030）：全部具名检测未命中后，当前 Wayland 会话公告
+    //    C-036 共享窗口协议才命中；仅有 Wayland 端点或无关协议不足以命中。
+    let wayland_session = ctx.wayland_endpoint();
+    if wayland_session && ctx.wl_shared_window_protocol() {
+        return DetectionReport {
+            de: DesktopEnvironment::WLRWayland,
+            source: SHARED_WINDOW_PROTOCOL,
+        };
+    }
+
+    // 5. X11 会话：检查 DISPLAY + WM。实际 Wayland 会话同时有 XWayland 的
+    //    X11 端点时不判作原生 X11（C-030）。
+    if ctx.env("DISPLAY").is_some() && !wayland_session {
         let de = wm_identity
             .unwrap_or_else(|| ctx.x11_wm())
             .unwrap_or(DesktopEnvironment::X11Generic);
@@ -145,11 +180,11 @@ fn detect_report(ctx: &dyn DetectionContext) -> DetectionReport {
         };
     }
 
-    // 5. 纯终端（TTY）：无 Wayland/X11，无 DE
+    // 6. 纯终端（TTY）：无 Wayland/X11，无 DE
     //    判据：stdin/stdout 是 tty 且无 WAYLAND_DISPLAY/DISPLAY
     //    注：此处 WAYLAND_DISPLAY/DISPLAY 检查相对上方分支冗余（照抄 §16.1
     //    原文），保留以保证本分支独立成立、不依赖上游分支顺序。
-    if ctx.is_tty() && ctx.env("WAYLAND_DISPLAY").is_none() && ctx.env("DISPLAY").is_none() {
+    if ctx.is_tty() && !wayland_session && ctx.env("DISPLAY").is_none() {
         return DetectionReport {
             de: DesktopEnvironment::Tty,
             source: "tty",
@@ -362,6 +397,7 @@ mod tests {
         bus_reachable: bool,
         tty: bool,
         x11_wm: Option<DesktopEnvironment>,
+        wl_shared: bool,
     }
 
     impl FakeCtx {
@@ -372,6 +408,7 @@ mod tests {
                 bus_reachable: false,
                 tty: false,
                 x11_wm: None,
+                wl_shared: false,
             }
         }
 
@@ -408,6 +445,10 @@ mod tests {
 
         fn is_tty(&self) -> bool {
             self.tty
+        }
+
+        fn wl_shared_window_protocol(&self) -> bool {
+            self.wl_shared
         }
     }
 
@@ -799,5 +840,105 @@ mod tests {
         let report = detect_report(&ctx);
         assert_eq!(report.de, DesktopEnvironment::Tty);
         assert_eq!(report.summary_with(&ctx), "Tty (TTY, tty)");
+    }
+
+    #[test]
+    fn wayland_shared_protocol_yields_generic_wlroots_summary() {
+        // C-030：具名检测全部未命中后，当前 Wayland 会话公告共享窗口协议
+        // 才判通用 wlroots，源码标明协议名，展示名固定为 wlroots。
+        let ctx = FakeCtx {
+            wl_shared: true,
+            ..FakeCtx::new(&[("WAYLAND_DISPLAY", "wayland-0")])
+        };
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::WLRWayland);
+        assert_eq!(report.source, SHARED_WINDOW_PROTOCOL);
+        assert_eq!(
+            report.summary_with(&ctx),
+            "wlroots (Wayland, zwlr_foreign_toplevel_manager_v1)"
+        );
+    }
+
+    #[test]
+    fn named_detection_wins_over_shared_window_protocol() {
+        // 具名桌面（XDG/签名/D-Bus）优先于通用协议兜底，共享协议不改变
+        // 具名会话结果。
+        let ctx = FakeCtx {
+            wl_shared: true,
+            ..FakeCtx::new(&[
+                ("XDG_CURRENT_DESKTOP", "sway"),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+            ])
+        };
+        assert_eq!(detect(&ctx), DesktopEnvironment::Sway);
+
+        let ctx = FakeCtx {
+            wl_shared: true,
+            ..FakeCtx::new(&[
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("HYPRLAND_INSTANCE_SIGNATURE", "sig_1"),
+            ])
+        };
+        assert_eq!(detect(&ctx), DesktopEnvironment::Hyprland);
+    }
+
+    #[test]
+    fn wayland_without_shared_protocol_is_not_generic_x11() {
+        // XWayland 会话同时有 DISPLAY 与 WAYLAND_DISPLAY：无共享协议、无具名
+        // 命中时既不得判原生 X11，也不得判 wlroots（C-030）。
+        let ctx = FakeCtx::new(&[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]);
+        assert_eq!(detect(&ctx), DesktopEnvironment::Unknown);
+    }
+
+    #[test]
+    fn wayland_socket_without_shared_protocol_is_not_generic_x11() {
+        // WAYLAND_SOCKET 同样是 Wayland 端点：即使有 XWayland DISPLAY，无命名
+        // 命中且无共享协议时也不得判成原生/通用 X11（C-030）。
+        let ctx = FakeCtx::new(&[("WAYLAND_SOCKET", "3"), ("DISPLAY", ":0")]);
+        assert_eq!(detect(&ctx), DesktopEnvironment::Unknown);
+    }
+
+    #[test]
+    fn wayland_socket_with_shared_protocol_yields_wlroots() {
+        let ctx = FakeCtx {
+            wl_shared: true,
+            ..FakeCtx::new(&[("WAYLAND_SOCKET", "3")])
+        };
+        assert_eq!(detect(&ctx), DesktopEnvironment::WLRWayland);
+    }
+
+    #[test]
+    fn wayland_socket_with_xwayland_display_keeps_named_dbus_priority() {
+        // 继承端点 + XWayland DISPLAY 仍是 Wayland 会话：具名 D-Bus 命中不被
+        // 当成原生 X11 而要求 WM 证实，摘要也报 Wayland。WM 故意回报冲突的
+        // X11 身份，确保旧的原生 X11 判定会让本断言失败。
+        let mut ctx = FakeCtx::new(&[("WAYLAND_SOCKET", "3"), ("DISPLAY", ":0")])
+            .with_dbus(&["org.gnome.Shell"]);
+        ctx.x11_wm = Some(DesktopEnvironment::X11Generic);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::GNOME);
+        assert_eq!(report.source, "dbus:org.gnome.Shell");
+        assert_eq!(
+            report.summary_with(&ctx),
+            "GNOME (Wayland, dbus:org.gnome.Shell)"
+        );
+    }
+
+    #[test]
+    fn wayland_socket_without_shared_protocol_reports_wayland_summary() {
+        let ctx = FakeCtx::new(&[("WAYLAND_SOCKET", "3"), ("DISPLAY", ":0")]);
+        let report = detect_report(&ctx);
+        assert_eq!(report.de, DesktopEnvironment::Unknown);
+        assert_eq!(report.summary_with(&ctx), "Unknown (Wayland, none)");
+    }
+
+    #[test]
+    fn shared_protocol_probe_outside_wayland_session_is_ignored() {
+        // 没有 Wayland 端点时即便探测到协议声明也不判 wlroots。
+        let ctx = FakeCtx {
+            wl_shared: true,
+            ..FakeCtx::new(&[("DISPLAY", ":0")])
+        };
+        assert_eq!(detect(&ctx), DesktopEnvironment::X11Generic);
     }
 }

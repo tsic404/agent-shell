@@ -10,8 +10,11 @@
 use agent_shell_a11y::{A11yOps, AtSpiComponent};
 use agent_shell_backend_dde::{Compositor, CompositorKind, DdeCompositor};
 use agent_shell_capture::CaptureDispatcher;
+use agent_shell_compositor_hyprland::HyprlandCompositor;
 use agent_shell_compositor_kwin::KWinCompositor;
 use agent_shell_compositor_mutter::{GnomePathKind, MutterCompositor};
+use agent_shell_compositor_sway::SwayCompositor;
+use agent_shell_compositor_wlr_wayland::WlrWaylandCompositor;
 use agent_shell_core::component::{
     BackendCapabilities, CompositorComponent, DesktopComponent, SystemComponent,
     WindowListProjection,
@@ -20,6 +23,10 @@ use agent_shell_core::types::{Rect, WindowInfo, WindowState, WorkspaceInfo};
 use agent_shell_power::{BrightnessController, BrightnessOps};
 use event::{EventHub, EventRing};
 use std::time::{Duration, Instant};
+
+use crate::wl_compositor::{
+    missing_features_message, wl_channel_plan, SharedWindowCompositor, WlChannelPlan, WlSessionKind,
+};
 /// 验收夹具合成器：以 trait 对象替换真实桌面通道。
 ///
 /// 只在 debug 构建编译。无图形 CI 无法连接 KWin/DDE/Mutter，
@@ -45,6 +52,9 @@ enum CompositorBackend {
     Kwin(Box<KWinCompositor>),
     Dde(Box<DdeCompositor>),
     Mutter(Box<MutterCompositor>),
+    Hyprland(Box<HyprlandCompositor>),
+    Sway(Box<SwayCompositor>),
+    Shared(Box<SharedWindowCompositor>),
     #[cfg(debug_assertions)]
     Acceptance(AcceptanceCompositor),
 }
@@ -62,12 +72,23 @@ enum RawSourceOutcome {
     Failed(String),
 }
 
+/// 单次合成器装配结果：成功、结构性空槽（C-033/C-031 结构性缺口）或失败。
+/// 结构性空槽终止按需重试，失败保留重试预算。
+enum CompositorAssembly {
+    Ready(CompositorBackend),
+    Structural(String),
+    Failed(String),
+}
+
 impl CompositorBackend {
     fn as_dyn(&self) -> &dyn CompositorComponent {
         match self {
             Self::Kwin(c) => c.as_ref(),
             Self::Dde(c) => c.as_ref(),
             Self::Mutter(c) => c.as_ref(),
+            Self::Hyprland(c) => c.as_ref(),
+            Self::Sway(c) => c.as_ref(),
+            Self::Shared(c) => c.as_ref(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c.component.as_ref(),
         }
@@ -80,6 +101,9 @@ impl CompositorBackend {
             Self::Kwin(_) => "kwin-compositor",
             Self::Dde(c) => c.name(),
             Self::Mutter(c) => c.name(),
+            Self::Hyprland(c) => c.name(),
+            Self::Sway(c) => c.name(),
+            Self::Shared(c) => c.name(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c.component.name(),
         }
@@ -138,6 +162,9 @@ impl CompositorBackend {
             },
             Self::Dde(c) => dde_event_source(c.compositor.kind()),
             Self::Mutter(c) => mutter_event_source(c.path_kind()),
+            Self::Hyprland(_) => event::EventSource::Hyprland,
+            Self::Sway(_) => event::EventSource::Sway,
+            Self::Shared(c) => c.event_source(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c.event_source.clone(),
         }
@@ -150,6 +177,9 @@ impl CompositorBackend {
             Self::Kwin(c) => c.doctor_lines_async().await,
             Self::Dde(c) => c.doctor_lines_async().await,
             Self::Mutter(c) => c.doctor_lines_async().await,
+            Self::Hyprland(c) => c.doctor_lines_async().await,
+            Self::Sway(c) => c.doctor_lines(),
+            Self::Shared(c) => c.doctor_lines(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c
                 .doctor_lines
@@ -167,6 +197,9 @@ impl CompositorBackend {
             Self::Kwin(_) => agent_shell_core::types::DesktopEnvironment::KDE,
             Self::Dde(c) => dde_de_type(c.compositor.kind()),
             Self::Mutter(_) => agent_shell_core::types::DesktopEnvironment::GNOME,
+            Self::Hyprland(_) => agent_shell_core::types::DesktopEnvironment::Hyprland,
+            Self::Sway(_) => agent_shell_core::types::DesktopEnvironment::Sway,
+            Self::Shared(c) => c.de_type(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c.de_type,
         }
@@ -188,6 +221,8 @@ impl CompositorBackend {
                 Compositor::X11(_) | Compositor::Treeland { .. } => false,
             },
             Self::Mutter(_) => true,
+            Self::Hyprland(_) | Self::Sway(_) => true,
+            Self::Shared(_) => false,
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c
                 .move_readback_is_comparable
@@ -207,7 +242,11 @@ impl CompositorBackend {
                 Ok(src) => RawSourceOutcome::Ready(src),
                 Err(e) => RawSourceOutcome::Failed(e.to_string()),
             },
-            Self::Dde(_) | Self::Mutter(_) => RawSourceOutcome::Unavailable,
+            Self::Dde(_)
+            | Self::Mutter(_)
+            | Self::Hyprland(_)
+            | Self::Sway(_)
+            | Self::Shared(_) => RawSourceOutcome::Unavailable,
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => match c
                 .raw_source
@@ -232,6 +271,9 @@ impl CompositorBackend {
             Self::Kwin(c) => c.window_list_projection(),
             Self::Dde(c) => c.window_list_projection(),
             Self::Mutter(c) => c.window_list_projection(),
+            Self::Hyprland(c) => c.window_list_projection(),
+            Self::Sway(c) => c.window_list_projection(),
+            Self::Shared(c) => c.window_list_projection(),
             #[cfg(debug_assertions)]
             Self::Acceptance(c) => c.component.window_list_projection(),
         }
@@ -414,6 +456,9 @@ pub struct Daemon {
     pub input_error: Option<String>,
     /// 合成器装配失败的最新根因（结构性空槽或就绪时为 None）。doctor 行透出。
     pub(crate) compositor_error: Option<String>,
+    /// 合成器空槽是否为结构性缺席（TTY / 通用 X11，C-031/C-033）：
+    /// 无恢复动作可给，doctor 只透出原因，不渲染装配失败恢复提示。
+    pub(crate) compositor_structural: bool,
     /// 合成器/输入空槽的按需重试状态（有界；见 [`AssemblyRetry`]）。
     pub(crate) compositor_retry: AssemblyRetry,
     pub(crate) input_retry: AssemblyRetry,
@@ -532,6 +577,7 @@ impl Daemon {
         let mut daemon = Self {
             compositor: None,
             compositor_error: None,
+            compositor_structural: false,
             compositor_retry: AssemblyRetry::new(ASSEMBLY_LAZY_RETRIES),
             input: None,
             input_error: None,
@@ -639,49 +685,62 @@ impl Daemon {
             }));
             return;
         }
-        let assembled = match session_kind().as_str() {
-            "kde" => if is_wayland_session() {
+        use agent_shell_core::types::DesktopEnvironment as DE;
+        let assembled = match agent_shell_core::de_detection::detect_desktop_environment() {
+            DE::KDE => if is_wayland_session() {
                 KWinCompositor::new_wayland().await
             } else {
                 KWinCompositor::new_x11().await
             }
             .map(Box::new)
             .map(CompositorBackend::Kwin)
-            .map(Some)
-            .map_err(|e| e.to_string()),
-            "dde" => DdeCompositor::connect()
+            .map(CompositorAssembly::Ready)
+            .unwrap_or_else(|e| CompositorAssembly::Failed(e.to_string())),
+            DE::DDE => DdeCompositor::connect()
                 .await
                 .map(Box::new)
                 .map(CompositorBackend::Dde)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-            "gnome" => if is_wayland_session() {
+                .map(CompositorAssembly::Ready)
+                .unwrap_or_else(|e| CompositorAssembly::Failed(e.to_string())),
+            DE::GNOME => if is_wayland_session() {
                 MutterCompositor::new_wayland().await
             } else {
                 MutterCompositor::new_x11().await
             }
             .map(Box::new)
             .map(CompositorBackend::Mutter)
-            .map(Some)
-            .map_err(|e| e.to_string()),
-            other => {
-                tracing::warn!(
-                    "no compositor component for {other:?} (implemented: KDE, DDE, GNOME)"
-                );
-                Ok(None)
-            }
+            .map(CompositorAssembly::Ready)
+            .unwrap_or_else(|e| CompositorAssembly::Failed(e.to_string())),
+            DE::Hyprland => assemble_wl_session(WlSessionKind::Hyprland).await,
+            DE::Sway => assemble_wl_session(WlSessionKind::Sway).await,
+            DE::WLRWayland => assemble_wl_session(WlSessionKind::Wlroots).await,
+            DE::Tty => CompositorAssembly::Structural(
+                "TTY session has no display server (C-033): no compositor channel".to_string(),
+            ),
+            DE::X11Generic => CompositorAssembly::Structural(
+                "generic X11 session has no compositor channel (C-031)".to_string(),
+            ),
+            DE::Unknown => CompositorAssembly::Structural(
+                "desktop environment unknown (C-030): no compositor component".to_string(),
+            ),
+            other => CompositorAssembly::Structural(format!(
+                "desktop environment not supported (C-031): {other}"
+            )),
         };
         match assembled {
-            Ok(Some(backend)) => self.install_compositor_backend(backend),
-            Ok(None) => {
+            CompositorAssembly::Ready(backend) => self.install_compositor_backend(backend),
+            CompositorAssembly::Structural(reason) => {
+                tracing::info!("compositor slot structurally empty: {reason}");
                 self.compositor = None;
-                self.compositor_error = None;
+                self.compositor_error = Some(reason);
+                self.compositor_structural = true;
                 self.compositor_retry.stop();
             }
-            Err(reason) => {
+            CompositorAssembly::Failed(reason) => {
                 tracing::warn!("compositor assemble failed: {reason}");
                 self.compositor = None;
                 self.compositor_error = Some(reason);
+                self.compositor_structural = false;
             }
         }
     }
@@ -752,6 +811,7 @@ impl Daemon {
     fn install_compositor_backend(&mut self, backend: CompositorBackend) {
         self.compositor = Some(std::sync::Arc::new(backend));
         self.compositor_error = None;
+        self.compositor_structural = false;
         self.compositor_retry.stop();
         self.cache.clear();
         self.cached_at = None;
@@ -1497,6 +1557,7 @@ impl Daemon {
     pub(crate) fn with_compositor_none(mut self) -> Self {
         self.compositor = None;
         self.compositor_error = None;
+        self.compositor_structural = false;
         self.compositor_retry.stop();
         self
     }
@@ -1549,6 +1610,7 @@ impl Daemon {
     ) {
         self.compositor = None;
         self.compositor_error = Some(boot_reason.to_string());
+        self.compositor_structural = false;
         self.compositor_retry = AssemblyRetry::new(ASSEMBLY_LAZY_RETRIES);
         self.pending_acceptance_compositor = Some((component, de_type, event_source));
         self.cache.clear();
@@ -1570,6 +1632,7 @@ impl Daemon {
     pub fn install_acceptance_compositor_unavailable(&mut self, reason: Option<&str>) {
         self.compositor = None;
         self.compositor_error = reason.map(str::to_string);
+        self.compositor_structural = false;
         self.compositor_retry.stop();
     }
 
@@ -1854,17 +1917,106 @@ fn window_rect(info: &WindowInfo) -> Rect {
     }
 }
 
-/// 当前会话的 DE 归类（与 core 检测同口径）。
-fn session_kind() -> String {
-    use agent_shell_core::de_detection::detect_desktop_environment;
-    use agent_shell_core::types::DesktopEnvironment::*;
-    match detect_desktop_environment() {
-        KDE => "kde".into(),
-        DDE => "dde".into(),
-        GNOME => "gnome".into(),
-        Tty | Unknown => "none".into(),
-        _ => "other".into(),
+/// Hyprland / Sway / 通用 wlroots 会话装配（C-031 / C-035 / C-036）。
+///
+/// 命名会话优先专用 IPC；IPC 未编入或不可达时按 C-035 退回共享窗口通道并
+/// 保留命名身份；通用 wlroots 只走共享通道（C-030 已排除命名会话）。
+async fn assemble_wl_session(kind: WlSessionKind) -> CompositorAssembly {
+    let ipc_compiled = match kind {
+        WlSessionKind::Hyprland => agent_shell_compositor_hyprland::ipc_compiled(),
+        WlSessionKind::Sway => agent_shell_compositor_sway::ipc_compiled(),
+        WlSessionKind::Wlroots => false,
+    };
+    let shared_compiled = agent_shell_compositor_wlr_wayland::shared_window_compiled();
+    match wl_channel_plan(kind, ipc_compiled, shared_compiled) {
+        WlChannelPlan::MissingFeatures(features) => {
+            CompositorAssembly::Failed(missing_features_message(&features))
+        }
+        WlChannelPlan::SharedOnly { reason } => {
+            assemble_shared_window(kind, Some(&reason), None).await
+        }
+        WlChannelPlan::NativeOnly => match assemble_native_wl(kind).await {
+            Ok(backend) => CompositorAssembly::Ready(backend),
+            Err(reason) => CompositorAssembly::Failed(reason),
+        },
+        WlChannelPlan::NativeThenShared => match assemble_native_wl(kind).await {
+            Ok(backend) => CompositorAssembly::Ready(backend),
+            Err(native_reason) => {
+                let switch_reason = format!("native IPC unavailable: {native_reason}");
+                assemble_shared_window(kind, Some(&switch_reason), Some(&native_reason)).await
+            }
+        },
     }
+}
+
+/// 专用 IPC 装配（Hyprland / Sway）。任何探测/连接失败都视为该通道不可达，
+/// 由调用方按 C-035 / C-034 决定退回共享通道或透出根因。
+async fn assemble_native_wl(kind: WlSessionKind) -> Result<CompositorBackend, String> {
+    match kind {
+        WlSessionKind::Hyprland => {
+            let deadline =
+                std::time::Instant::now() + agent_shell_core::wayland_session::ASSEMBLY_BUDGET;
+            let compositor =
+                tokio::task::spawn_blocking(move || HyprlandCompositor::connect_until(deadline))
+                    .await
+                    .map_err(|e| format!("hyprland connect task failed: {e}"))?
+                    .map_err(|e| format!("hyprland connect failed: {e}"))?;
+            compositor
+                .verify_ipc()
+                .await
+                .map_err(|e| format!("hyprland ipc unreachable: {e}"))?;
+            Ok(CompositorBackend::Hyprland(Box::new(compositor)))
+        }
+        WlSessionKind::Sway => {
+            let deadline =
+                std::time::Instant::now() + agent_shell_core::wayland_session::ASSEMBLY_BUDGET;
+            SwayCompositor::connect_until(deadline)
+                .await
+                .map(Box::new)
+                .map(CompositorBackend::Sway)
+                .map_err(|e| format!("sway connect failed: {e}"))
+        }
+        WlSessionKind::Wlroots => Err("generic wlroots has no dedicated IPC".to_string()),
+    }
+}
+
+/// 共享窗口通道装配（C-036：命名会话与通用 wlroots 都会在装配期尝试绑定）。
+/// 绑定失败必须带协议根因返回，不得装配出静默返回空列表的空槽。
+async fn assemble_shared_window(
+    kind: WlSessionKind,
+    switch_reason: Option<&str>,
+    native_failure: Option<&str>,
+) -> CompositorAssembly {
+    // 检测成功不代表装配期对端仍会回包：装配自身带截止时间，超时会关闭 socket
+    // 回收阻塞 worker 并带根因返回，不能让 daemon 无限期等待。
+    let deadline = std::time::Instant::now() + agent_shell_core::wayland_session::ASSEMBLY_BUDGET;
+    let base =
+        match tokio::task::spawn_blocking(move || WlrWaylandCompositor::connect_until(deadline))
+            .await
+        {
+            Ok(Ok(base)) => base,
+            Ok(Err(e)) => {
+                let shared_reason = format!("shared window channel connect failed: {e}");
+                return CompositorAssembly::Failed(match native_failure {
+                    Some(native) => format!("{native}; {shared_reason}"),
+                    None => shared_reason,
+                });
+            }
+            Err(e) => {
+                return CompositorAssembly::Failed(format!(
+                    "shared window channel connect task failed: {e}"
+                ))
+            }
+        };
+    if let Some(failure) = base.window_channel_failure() {
+        return CompositorAssembly::Failed(match native_failure {
+            Some(native) => format!("{native}; {failure}"),
+            None => failure,
+        });
+    }
+    CompositorAssembly::Ready(CompositorBackend::Shared(Box::new(
+        SharedWindowCompositor::new(base, kind, switch_reason),
+    )))
 }
 
 /// GNOME Wayland 全桌面绝对定位的布局来源：同一用户会话的 DisplayConfig 只读
@@ -2101,6 +2253,7 @@ mod tests {
         Daemon {
             compositor: None,
             compositor_error: None,
+            compositor_structural: false,
             compositor_retry: AssemblyRetry::new(0),
             cache: Vec::new(),
             cached_at: None,

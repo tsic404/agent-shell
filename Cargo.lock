@@ -410,6 +410,7 @@ dependencies = [
  "agent-shell-displayserver-wayland",
  "async-trait",
  "parking_lot",
+ "tempfile",
  "tokio",
  "tracing",
  "wayland-client",
@@ -441,6 +442,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -448,6 +450,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wayland-client",
 ]
 
 [[package]]
@@ -459,8 +462,11 @@ dependencies = [
  "agent-shell-backend-kde",
  "agent-shell-bluetooth",
  "agent-shell-capture",
+ "agent-shell-compositor-hyprland",
  "agent-shell-compositor-kwin",
  "agent-shell-compositor-mutter",
+ "agent-shell-compositor-sway",
+ "agent-shell-compositor-wlr-wayland",
  "agent-shell-core",
  "agent-shell-event",
  "agent-shell-input",

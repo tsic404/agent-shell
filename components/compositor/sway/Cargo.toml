@@ -19,5 +19,10 @@ tokio.workspace = true
 tracing.workspace = true
 parking_lot = "0.12"
 
+[features]
+default = ["sway-ipc"]
+# ADR-002：Sway 专用 IPC（i3 兼容 IPC）默认编入；关闭后改走共享窗口通道或报缺失特性。
+sway-ipc = []
+
 [dev-dependencies]
 wayland-client = { version = "0.31", features = ["log"] }

@@ -16,6 +16,7 @@ pub mod rootd_client;
 pub mod serve;
 pub mod single_instance;
 pub mod state;
+pub(crate) mod wl_compositor;
 
 #[cfg(test)]
 pub(crate) mod test_support;

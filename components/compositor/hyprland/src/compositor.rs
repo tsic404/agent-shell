@@ -20,6 +20,7 @@
 //! - **截图**：hyprland_toplevel_export（私有协议绑定就绪即上报能力）。
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -39,8 +40,17 @@ use agent_shell_core::event::EventStream;
 use agent_shell_core::types::{
     MonitorId, MonitorInfo, Rect, WindowId, WindowInfo, WindowState, WorkspaceId, WorkspaceInfo,
 };
+use agent_shell_core::wayland_session;
 use agent_shell_core::DesktopEnvironment;
 use agent_shell_displayserver_wayland::WaylandDisplayServer;
+
+/// C-032 重建提示中的专用 IPC 特性名。
+pub const IPC_FEATURE: &str = "hyprland-ipc";
+
+/// Hyprland 专用 IPC（hyprctl）是否已编入本构建（ADR-002）。
+pub fn ipc_compiled() -> bool {
+    cfg!(feature = "hyprland-ipc")
+}
 
 /// Hyprland 合成器组件（§9.5 核心结构体）。
 pub struct HyprlandCompositor {
@@ -78,24 +88,67 @@ impl HyprlandCompositor {
     /// 非 Hyprland 会话（无 HYPRLAND_INSTANCE_SIGNATURE）返回
     /// `BackendUnavailable`。私有协议全缺不致命（回退 hyprctl）；hyprctl
     /// socket 不存在则视为会话不可达。
+    #[cfg(feature = "hyprland-ipc")]
     pub fn connect() -> Result<Self> {
-        let ds = WaylandDisplayServer::connect()?;
-        Self::connect_with(ds)
+        Self::connect_until(Instant::now() + wayland_session::ASSEMBLY_BUDGET)
+    }
+
+    /// 与 [`connect`](Self::connect) 相同，但建连、基类绑定与私有协议探测共享截止时间。
+    #[cfg(feature = "hyprland-ipc")]
+    pub fn connect_until(deadline: Instant) -> Result<Self> {
+        let ds = WaylandDisplayServer::connect_until(deadline)?;
+        Self::connect_with_until(ds, deadline)
+    }
+
+    /// C-032：专用 IPC 未编入时报缺失特性与重建提示。
+    #[cfg(not(feature = "hyprland-ipc"))]
+    pub fn connect() -> Result<Self> {
+        Err(AgentShellError::UnsupportedDE(
+            "backend feature 'hyprland-ipc' not compiled in; rebuild with --features hyprland-ipc"
+                .into(),
+        ))
     }
 
     /// 基于既有显示服务器装配（子类叠加路径）。
+    #[cfg(feature = "hyprland-ipc")]
     pub fn connect_with(ds: WaylandDisplayServer) -> Result<Self> {
-        Self::assemble(ds, Hyprctl::new()?)
+        Self::connect_with_until(ds, Instant::now() + wayland_session::ASSEMBLY_BUDGET)
     }
 
-    fn assemble(ds: WaylandDisplayServer, hyprctl: Hyprctl) -> Result<Self> {
-        let base = WlrWaylandCompositor::connect_with(ds)?;
+    #[cfg(feature = "hyprland-ipc")]
+    pub fn connect_with_until(ds: WaylandDisplayServer, deadline: Instant) -> Result<Self> {
+        Self::assemble_until(ds, Hyprctl::new()?, deadline)
+    }
+
+    #[cfg(not(feature = "hyprland-ipc"))]
+    pub fn connect_with(_ds: WaylandDisplayServer) -> Result<Self> {
+        Self::connect()
+    }
+
+    /// 专用 IPC 连通性探测：daemon 装配期据此判断原生通道是否可达（C-035）。
+    pub async fn verify_ipc(&self) -> Result<()> {
+        self.hyprctl.ping_ms().await.map(|_| ())
+    }
+
+    #[cfg(feature = "hyprland-ipc")]
+    fn assemble_until(
+        ds: WaylandDisplayServer,
+        hyprctl: Hyprctl,
+        deadline: Instant,
+    ) -> Result<Self> {
+        // 共享绑定失败不阻断 hyprctl 原生 IPC（C-036）；根因保留在基类健康/doctor。
+        let (base, shared_failure) =
+            WlrWaylandCompositor::connect_with_until_degraded(ds, deadline);
         // 私有协议探测失败不阻断装配——hyprctl 是完整后备通道。
-        let bindings = match HyprlandBindings::probe(base.display_server()) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                tracing::info!("hyprland_* private protocols unavailable: {e}");
-                None
+        let bindings = if shared_failure.is_some() {
+            None
+        } else {
+            match HyprlandBindings::probe_until(base.display_server(), deadline) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    tracing::info!("hyprland_* private protocols unavailable: {e}");
+                    None
+                }
             }
         };
         Ok(Self {
@@ -195,6 +248,9 @@ impl HyprlandCompositor {
                 detail.join(", ")
             }
         ));
+        if let Some(reason) = self.base.window_channel_failure() {
+            lines.push(format!("⚠ 共享窗口通道   : {reason}"));
+        }
         lines
     }
 
@@ -365,9 +421,12 @@ impl DesktopComponent for HyprlandCompositor {
             (_, true) => {
                 ComponentHealth::Degraded("wlr protocols partial; hyprland private OK".into())
             }
-            (0, false) => {
-                ComponentHealth::Degraded("no wayland protocols; full portal fallback".into())
-            }
+            (0, false) => ComponentHealth::Degraded(format!(
+                "{}; full portal fallback",
+                self.base
+                    .window_channel_failure()
+                    .unwrap_or_else(|| "no wayland protocols".into())
+            )),
             _ => ComponentHealth::Degraded("private protocols unbound; hyprctl fallback".into()),
         }
     }
@@ -653,6 +712,18 @@ impl EventStream for HyprlandEventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "hyprland-ipc"))]
+    #[test]
+    fn compiled_out_ipc_reports_rebuild_hint() {
+        let err = HyprlandCompositor::connect().unwrap_err();
+        let AgentShellError::UnsupportedDE(message) = err else {
+            panic!("expected UnsupportedDE, got {err:?}");
+        };
+        assert!(message.contains("rebuild"), "{message}");
+        assert!(message.contains("'hyprland-ipc'"), "{message}");
+        assert!(message.contains("--features hyprland-ipc"), "{message}");
+    }
     use serde_json::json;
 
     /// 典型 clients -j JSON：at/size 数组、fullscreen=2、workspace 对象。
@@ -840,6 +911,98 @@ mod tests {
         client
     }
 
+    fn send_wayland_message(
+        sock: &mut std::os::unix::net::UnixStream,
+        object_id: u32,
+        opcode: u16,
+        payload: &[u8],
+    ) {
+        use std::io::Write as _;
+        let size = 8 + payload.len();
+        let mut msg = Vec::with_capacity(size);
+        msg.extend_from_slice(&object_id.to_le_bytes());
+        msg.extend_from_slice(&(((size as u32) << 16) | u32::from(opcode)).to_le_bytes());
+        msg.extend_from_slice(payload);
+        sock.write_all(&msg).expect("write wayland message");
+    }
+
+    fn send_wayland_global(
+        sock: &mut std::os::unix::net::UnixStream,
+        registry_id: u32,
+        name: u32,
+        interface: &str,
+        version: u32,
+    ) {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&name.to_le_bytes());
+        payload.extend_from_slice(&(interface.len() as u32 + 1).to_le_bytes());
+        payload.extend_from_slice(interface.as_bytes());
+        payload.push(0);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        payload.extend_from_slice(&version.to_le_bytes());
+        send_wayland_message(sock, registry_id, 0, &payload);
+    }
+
+    /// registry 两次同步正常、随后 wlr 绑定 roundtrip 静默的假端点。
+    fn spawn_wlr_bind_timeout_socket() -> std::os::unix::net::UnixStream {
+        use std::io::{Read as _, Write as _};
+        let (server, client) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(server.try_clone().expect("clone"));
+            let mut writer = server;
+            let mut registry_syncs = 0usize;
+            loop {
+                let mut header = [0u8; 8];
+                if reader.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let object = u32::from_le_bytes(header[0..4].try_into().expect("object"));
+                let word = u32::from_le_bytes(header[4..8].try_into().expect("word"));
+                let size = (word >> 16) as usize;
+                let opcode = word & 0xffff;
+                let mut body = vec![0u8; size.saturating_sub(8)];
+                if reader.read_exact(&mut body).is_err() {
+                    break;
+                }
+                match (object, opcode) {
+                    (1, 1) => {
+                        let registry_id =
+                            u32::from_le_bytes(body[0..4].try_into().expect("registry id"));
+                        let _ = send_wayland_global(
+                            &mut writer,
+                            registry_id,
+                            1,
+                            "zwlr_foreign_toplevel_manager_v1",
+                            3,
+                        );
+                        let _ = send_wayland_global(&mut writer, registry_id, 2, "wl_seat", 9);
+                    }
+                    (1, 0) if body.len() >= 4 => {
+                        if registry_syncs >= 2 {
+                            continue;
+                        }
+                        registry_syncs += 1;
+                        let callback = u32::from_le_bytes(body[0..4].try_into().expect("id"));
+                        let mut out = Vec::with_capacity(24);
+                        out.extend_from_slice(&callback.to_le_bytes());
+                        out.extend_from_slice(&((12u32 << 16) | 0).to_le_bytes());
+                        out.extend_from_slice(&1u32.to_le_bytes());
+                        out.extend_from_slice(&1u32.to_le_bytes());
+                        out.extend_from_slice(&((12u32 << 16) | 1).to_le_bytes());
+                        out.extend_from_slice(&callback.to_le_bytes());
+                        if writer.write_all(&out).is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        client
+    }
+
     const CLIENTS_JSON: &str = r#"[{"address":"0xabc123","title":"Terminal","class":"foot","initialClass":"foot","pid":42,"at":[10,20],"size":[800,600],"workspace":{"id":2,"name":"web"},"monitor":0,"fullscreen":2,"mapped":true,"pinned":true}]"#;
     const ACTIVE_JSON: &str = r#"{"address":"0xabc123","title":"Terminal","class":"foot","pid":42,"at":[10,20],"size":[800,600],"workspace":{"id":2},"monitor":0,"fullscreen":0,"mapped":true}"#;
     const MONITORS_JSON: &str = r#"[{"id":0,"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.5,"focused":true,"activeWorkspace":{"id":2}}]"#;
@@ -927,6 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "hyprland-ipc")]
     async fn compositor_end_to_end_over_fake_hyprctl_sockets() {
         let base =
             std::env::temp_dir().join(format!("agent-shell-hypr-e2e-{}", std::process::id()));
@@ -1125,6 +1289,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[tokio::test]
+    #[cfg(feature = "hyprland-ipc")]
+    async fn shared_bind_failure_keeps_hyprctl_list_and_focus_available() {
+        let base =
+            std::env::temp_dir().join(format!("agent-shell-hypr-bindfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let requests = start_fake_hypr_sockets(&base, "bindfail");
+        let instance = base.join("hypr").join("bindfail");
+        let hyprctl = Hyprctl::with_paths(
+            instance.join(".socket.sock"),
+            instance.join(".socket2.sock"),
+            "bindfail".into(),
+        );
+        let conn = wayland_client::Connection::from_socket(spawn_wlr_bind_timeout_socket())
+            .expect("client connection");
+        let ds = WaylandDisplayServer::connect_with(conn).expect("registry init");
+
+        let started = Instant::now();
+        let comp = HyprlandCompositor::assemble_until(
+            ds,
+            hyprctl,
+            Instant::now() + wayland_session::ASSEMBLY_BUDGET,
+        )
+        .expect("shared bind failure must not abort hyprctl assembly");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(800)
+                && elapsed < std::time::Duration::from_millis(3000),
+            "shared bind attempt must stay bounded: {elapsed:?}"
+        );
+        let lines = comp.doctor_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("共享窗口通道") && l.contains("wlr roundtrip timed out")),
+            "doctor must preserve the shared bind root cause: {lines:?}"
+        );
+        assert!(matches!(comp.health().await, ComponentHealth::Degraded(_)));
+        let windows = comp.list_windows().await.expect("list via hyprctl");
+        assert!(
+            windows.iter().any(|w| w.id.native_id == "abc123"),
+            "{windows:?}"
+        );
+        comp.focus_window(&hypr_id("abc123"))
+            .await
+            .expect("focus via hyprctl");
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("dispatch focuswindow address:0xabc123")),
+            "focus must dispatch through hyprctl: {:?}",
+            requests.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 可变 clients 列表的假 hyprctl：`closewindow` 把目标地址移出列表，
     /// 可切换成非数组响应模拟坏载荷。
     struct MutableHyprctl {
@@ -1220,7 +1442,12 @@ mod tests {
                 self.event_socket_path.clone(),
                 "presence".into(),
             );
-            HyprlandCompositor::assemble(ds, hyprctl).expect("assemble compositor")
+            HyprlandCompositor::assemble_until(
+                ds,
+                hyprctl,
+                Instant::now() + wayland_session::ASSEMBLY_BUDGET,
+            )
+            .expect("assemble compositor")
         }
     }
 

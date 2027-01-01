@@ -359,7 +359,11 @@ async fn doctor(d: &mut Daemon) -> RpcResult {
         Err(()) => {
             lines.push(format!("✗ 合成器         : {}", d.compositor_report()));
             if let Some(reason) = d.compositor_error.as_deref() {
-                lines.push(format!("    装配失败：{reason}；{ASSEMBLY_RECOVERY_HINT}"));
+                if d.compositor_structural {
+                    lines.push(format!("    结构性不可用：{reason}"));
+                } else {
+                    lines.push(format!("    装配失败：{reason}；{ASSEMBLY_RECOVERY_HINT}"));
+                }
             }
         }
     }

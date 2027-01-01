@@ -12,7 +12,7 @@ pub mod protocol_gen;
 pub mod wayland;
 
 pub use cache::WindowCache;
-pub use compositor::HyprlandCompositor;
+pub use compositor::{ipc_compiled, HyprlandCompositor, IPC_FEATURE};
 pub use event_socket::EventTaskHandle;
 pub use hyprctl::Hyprctl;
 pub use wayland::{protocol_versions, HyprlandBindings, HyprlandState};

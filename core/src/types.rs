@@ -342,7 +342,11 @@ impl DesktopEnvironment {
 
 impl std::fmt::Display for DesktopEnvironment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            // C-030 对外报告名：通用 wlroots 路径的 DE 标识。
+            Self::WLRWayland => write!(f, "wlroots"),
+            other => write!(f, "{other:?}"),
+        }
     }
 }
 
